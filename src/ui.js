@@ -732,6 +732,24 @@ function setTitle({name = '', emoji = ''} = {}) {
   document.title = name ? `${name} · Wings` : 'Wings';
 }
 
+// Browser Back has no input event. Remember navigation input, not draft typing.
+let pointerNavigation = false;
+app.addEventListener(
+  'click',
+  event => {
+    // Keyboard and assistive activations can click without a pointer.
+    pointerNavigation = event.detail > 0;
+  },
+  true
+);
+app.addEventListener(
+  'keydown',
+  event => {
+    if (event.key === 'Tab') pointerNavigation = false;
+  },
+  true
+);
+
 function showRoute(id, focus = false) {
   const topic = topics.get(id);
   if ((current?.id ?? null) === id) {
@@ -759,9 +777,10 @@ function showRoute(id, focus = false) {
   if (current) refreshCurrent();
   controls();
   if (focus) {
+    const restoreRow = !(compact.matches && pointerNavigation);
     const destination = current
       ? $('#feed')
-      : (topics.has(previous) && topicButtons.get(previous)) ||
+      : (restoreRow && topics.has(previous) && topicButtons.get(previous)) ||
         $('#topics-title');
     destination.focus({preventScroll: true});
   }

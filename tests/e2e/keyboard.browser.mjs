@@ -24,6 +24,11 @@ await run('keyboard', async ({page}) => {
   const press = key => page.keyboard.press(key);
   const focused = target =>
     target.evaluate(el => document.activeElement === el);
+  const outlined = target =>
+    target.evaluate(el => {
+      const {outlineStyle, outlineWidth} = getComputedStyle(el);
+      return outlineStyle === 'solid' && parseFloat(outlineWidth) >= 2;
+    });
   if (process.argv[2] === 'phone') {
     await gear.tap();
     await page.getByRole('dialog', {name: 'App settings'}).waitFor();
@@ -83,15 +88,72 @@ await run('keyboard', async ({page}) => {
     await middle.tap();
     await status(page, 'Ready');
     assert.equal(await message.inputValue(), 'Draft on phone');
+
+    const back = button(page, 'Back to Topics');
+    const list = page.getByRole('navigation', {name: 'Topics'});
+    const heading = list.getByRole('heading', {name: 'Topics'});
+    const row = button(page, 'Research notes 12');
+    const scrollTop = () => list.evaluate(el => el.scrollTop);
+    const returnedByPointer = async topic => {
+      await page.waitForURL(`${origin}/#/topics`);
+      assert.equal(await focused(heading), true);
+      assert.equal(await outlined(topic), false);
+      assert.equal(await topic.getAttribute('aria-current'), null);
+      assert.equal(await unread.isVisible(), true);
+    };
+    // Tapping Back can leave its existing keyboard focus indicator active.
+    await back.focus();
+    await press('Shift+Tab');
+    await press('Tab');
+    assert.equal(await focused(back), true);
+    assert.equal(await outlined(back), true);
+    await back.tap();
+    await returnedByPointer(middle);
+    await press('Tab');
+    assert.equal(await focused(first), true);
+    assert.equal(await outlined(first), true);
+
+    await list.evaluate(el => (el.scrollTop = 360));
+    const scroll = await scrollTop();
+    await row.tap();
+    await status(page, 'Ready');
+    await message.tap();
+    await press('a');
+    await page.goBack();
+    await returnedByPointer(row);
+    assert.equal(await scrollTop(), scroll);
+
+    await row.focus();
+    await press('Enter');
+    await status(page, 'Ready');
+    await back.focus();
+    await press('Enter');
+    await page.waitForURL(`${origin}/#/topics`);
+    assert.equal(await focused(row), true);
+    assert.equal(await outlined(row), true);
+    assert.equal(await scrollTop(), scroll);
+
+    await press('Enter');
+    await status(page, 'Ready');
+    await page.goBack();
+    await page.waitForURL(`${origin}/#/topics`);
+    assert.equal(await focused(row), true);
+    assert.equal(await outlined(row), true);
+    assert.equal(await unread.isVisible(), true);
+
+    // A zero-detail activation represents the non-pointer Back click from AT.
+    await row.tap();
+    await status(page, 'Ready');
+    await back.evaluate(el => el.click());
+    await page.waitForURL(`${origin}/#/topics`);
+    assert.equal(await focused(row), true);
+
     return [
-      'Compact shortcuts and help are off; tap navigation and drafts are unchanged'
+      'Compact shortcuts and help are off; tap navigation and drafts are unchanged',
+      'Touch return focuses Topics without outlining a row or changing scroll or unread state',
+      'Keyboard and non-pointer Back restore the originating row'
     ];
   }
-  const outlined = target =>
-    target.evaluate(el => {
-      const {outlineStyle, outlineWidth} = getComputedStyle(el);
-      return outlineStyle === 'solid' && parseFloat(outlineWidth) >= 2;
-    });
   const message = draft(page);
   const feed = page.getByRole('region', {name: 'Message history'});
   await middle.click();
