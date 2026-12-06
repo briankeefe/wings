@@ -102,6 +102,8 @@ cd "$WINGS_ROOT/wings"
 
 Open [http://wings.localhost:8500/](http://wings.localhost:8500/) and sign in as `owner` on Hermes's `/login` page. Choose **New topic** and send a message. Reload to check that the same URL opens the conversation. Use Ctrl+C to stop the foreground processes and keep the same profile and registry paths when restarting.
 
+When a scheduled result arrives, its timestamp updates the topic order even if Wings is closed. Pinned topics stay above unpinned topics.
+
 To remove a topic, open **Topic settings** → **Delete topic** and confirm. Wings removes the topic, its settings and unread state, and its links to Hermes sessions. Its bookmark stops working, and imported topics do not come back on refresh. This cannot be undone in Wings. Hermes keeps its sessions, transcripts, and files; any running reply continues there.
 
 To attach a copied PNG, JPEG, GIF, or WebP image, paste it into the message field. Review or remove the preview before choosing **Send**. If your browser or paste menu doesn't provide the image, use **Attach files**.

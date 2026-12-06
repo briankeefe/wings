@@ -906,6 +906,7 @@ class MatrixIndex:
                         and isinstance(row[1], str)
                         and re.fullmatch(SUBMISSION, row[1])
                         and type(row[2]) in (float, int)
+                        and 0 <= row[2] < float('inf')
                         for row in cron
                     )
                 ):
@@ -1073,6 +1074,11 @@ class Topics:
                         (event, stamp, sid, sid),
                     ).fetchone()
                     if row:
+                        if not event.startswith('reply:'):
+                            self.db.execute(
+                                'UPDATE topics SET recent=? WHERE id=? AND recent<?',
+                                (stamp, row[0], stamp),
+                            )
                         self.unread_changes.add(row[0])
             self.imported_stamp = index.stamp
         return True

@@ -246,6 +246,46 @@ class PushTest(IsolatedAsyncioTestCase):
             finally:
                 topics.close()
 
+    def test_scheduled_results_advance_topic_recency_once(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            state = profile / 'links.sqlite'
+            index = SimpleNamespace(
+                refresh=lambda: True, stamp=1, rows={}, cron=[], replies=[]
+            )
+            topics = Topics(state, None, profile)
+            topics.matrix = index
+            root = topics.create('Weather', 'weather')['session_id']
+            session = 'local-' + 'a' * 64
+            with topics.db:
+                topics.db.execute('UPDATE topics SET recent=10 WHERE id=?', (root,))
+                topics.db.execute('INSERT INTO segments VALUES (?,?,5)', (root, session))
+            first = 'b' * 32
+            index.cron = [(session, first, 20), (session, 'a' * 32, 9)]
+            topics.refresh()
+            self.assertEqual(topics.rows()[0]['last_active_at'], 20)
+            topics.close()
+
+            topics = Topics(state, None, profile)
+            topics.matrix = index
+            try:
+                self.assertEqual(topics.rows()[0]['last_active_at'], 20)
+                index.stamp += 1
+                index.cron = [(session, first, 25), (session, 'c' * 32, 19)]
+                topics.refresh()
+                self.assertEqual(topics.rows()[0]['last_active_at'], 20)
+                with topics.db:
+                    topics.db.execute('UPDATE topics SET recent=40 WHERE id=?', (root,))
+                index.stamp += 1
+                index.cron = [(session, 'd' * 32, 30)]
+                index.replies = [(session, 'reply:1', 50)]
+                topics.refresh()
+                row = topics.rows()[0]
+                self.assertEqual(row['last_active_at'], 40)
+                self.assertEqual(row['unread'], 'reply:1')
+            finally:
+                topics.close()
+
     async def test_notification_requests_require_auth_and_preserve_newer_unread(self):
         async def identity(request):
             if request.cookies.get('session') != 'fixture':
