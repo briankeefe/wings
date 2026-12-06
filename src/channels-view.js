@@ -1,4 +1,4 @@
-import {renderReplyMarkdown} from './reply-markdown.mjs';
+import {isQuotableReplyLine, renderReplyMarkdown} from './reply-markdown.mjs';
 
 const $ = selector => document.querySelector(selector);
 const screen = $('.screen'),
@@ -310,12 +310,9 @@ function addMessageActions(article, message) {
     !message.text
   )
     return;
-  // Copy and quote display text only. Leave path-bearing lines out.
   const safe = message.text
     .split(/\r?\n/)
-    .filter(
-      line => !/(?:\bMEDIA:|::preview\b|@file:|\bfile:|[/\\]\S)/i.test(line)
-    )
+    .filter(isQuotableReplyLine)
     .join('\n')
     .trim();
   if (!safe) return;

@@ -35,6 +35,7 @@ SUITES = (
 SUITES += (
     'reply-attachments',
     'reply-to-message',
+    'link-reply-actions',
     'clipboard-paste',
     'topic-delete',
     'tool-labels',
@@ -372,6 +373,18 @@ for path, colors in zip(sys.argv[1:], (
                                 '[Ordinary link](https://example.invalid/example.jpg)\n\n'
                                 '![Remote image](https://example.invalid/image.jpg)'
                             )
+                elif suite == 'link-reply-actions':
+                    if 'Show the links' in last_user:
+                        reply = (
+                            '[Download the illustrated field guide for the northern observatory]'
+                            '(https://example.invalid/north/field-guide?format=pdf)\n\n'
+                            '[Download the illustrated field guide for the southern observatory]'
+                            '(https://example.invalid/south/field-guide?format=pdf)'
+                        )
+                    else:
+                        reply = (
+                            'Earlier observations.\n\n' + 'An older field note.\n' * 40
+                        )
                 live = suite == 'live-reply' and 'field notes' in last_user
                 if live:
                     chunks = [

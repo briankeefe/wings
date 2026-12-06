@@ -35,6 +35,20 @@ for (const rule of ['th_open', 'td_open']) {
   };
 }
 
+export function isQuotableReplyLine(line) {
+  if (/\bMEDIA:|::preview\b|@file:|\bfile:/i.test(line)) return false;
+  const path = /[/\\]\S/;
+  if (!path.test(line)) return true;
+  // Ignore validated web URL spans, not paths elsewhere on the same line.
+  let start = 0;
+  for (const link of markdown.linkify.match(line) ?? []) {
+    if (link.raw.includes('\\') || !markdown.validateLink(link.raw)) continue;
+    if (path.test(line.slice(start, link.index + 1))) return false;
+    start = link.lastIndex;
+  }
+  return !path.test(line.slice(start));
+}
+
 export function renderReplyMarkdown(text) {
   return markdown.render(text);
 }

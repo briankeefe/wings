@@ -53,6 +53,8 @@ Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to
 
 Use [`--suite reply-to-message`](../tests/e2e/reply-to-message.browser.mjs) to check the exact quoted prompt at the model after **Start fresh**, plus cancel, failed upload, topic switching, and the no-Steer guard.
 
+Use `--suite link-reply-actions` to check a wrapped, link-only reply at the bottom of a scrollable transcript: default action visibility, link activation, exact Markdown on the clipboard, and Reply focus on phone and desktop.
+
 Use `--suite clipboard-paste` for Chromium clipboard and Ctrl+V checks, synthetic mixed and over-limit payloads, and deliberate sending through stock Hermes on both layouts.
 
 Use `--suite tool-labels` for live and expanded vision and MCP labels, matching accessible status, and separate groups for tool IDs that produce the same readable label.

@@ -41,6 +41,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   const phone = process.argv[2] === 'phone';
   const touch = phone ? await context.newCDPSession(page) : null;
   async function hold({move = false, select = false, duration = 650} = {}) {
+    await original.scrollIntoViewIfNeeded();
     const box = await original.boundingBox();
     const start = {
       x: Math.round(box.x + box.width - 12),

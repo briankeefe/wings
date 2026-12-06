@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {renderReplyMarkdown} from '../src/reply-markdown.mjs';
+import {
+  isQuotableReplyLine,
+  renderReplyMarkdown
+} from '../src/reply-markdown.mjs';
 
 test('formats assistant Markdown without loading remote media or rendering raw HTML', () => {
   const html = renderReplyMarkdown(
@@ -47,4 +50,19 @@ test('keeps table alignment under the app CSP without inline styles', () => {
   assert.ok(html.includes('<td class="align-right">42</td>'));
   assert.ok(html.includes('<td class="align-center">Pass</td>'));
   assert.doesNotMatch(html, /style=/);
+});
+
+test('retains web links but excludes lines containing local paths or internal directives', () => {
+  const link = '[Guide](https://example.org/docs/field_(north)?format=pdf)';
+  assert.equal(isQuotableReplyLine(link), true);
+  for (const line of [
+    `${link} /private/report.txt`,
+    String.raw`C:\private\report.txt ${link}`,
+    `@file:${link}`,
+    '[Local](/private/report.txt)',
+    '[Malformed](http:///private/report.txt)',
+    '[Credentialed](https://user:password@example.org/docs)'
+  ]) {
+    assert.equal(isQuotableReplyLine(line), false, line);
+  }
 });
