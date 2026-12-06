@@ -36,6 +36,7 @@
 }
 #topic-rows .channel-item {
   --status-inset: max(8px, env(safe-area-inset-right));
+  --unread-badge-size: 1.125rem;
   position: relative;
   padding-inline-end: calc(var(--status-inset) + 20px);
 }
@@ -52,6 +53,9 @@
 #topics-rows-state[aria-busy='true'] .running-mark {
   display: none;
 }
+.unread-slot {
+  display: contents;
+}
 .unread-mark {
   display: flex;
   flex: none;
@@ -60,8 +64,8 @@
 .unread-count {
   display: grid;
   place-items: center;
-  inline-size: 1.125rem;
-  block-size: 1.125rem;
+  inline-size: var(--unread-badge-size);
+  block-size: var(--unread-badge-size);
   border-radius: 50%;
   background: var(--accent);
   color: var(--on-accent);
@@ -70,7 +74,7 @@
 .unread-count:empty {
   inline-size: 8px;
   block-size: 8px;
-  margin-inline: calc((1.125rem - 8px) / 2);
+  margin-inline: calc((var(--unread-badge-size) - 8px) / 2);
 }
 #topics-status,
 #topics-empty {
@@ -555,6 +559,14 @@ dialog .scope-bar button:not(.primary) {
 }
 #topic-actions button:focus-visible {
   outline-offset: -2px;
+}
+
+@media (width > 740px) and (height > 600px),
+  (width > 740px) and (orientation: portrait) {
+  .unread-slot {
+    display: block;
+    flex: 0 0 var(--unread-badge-size);
+  }
 }
 
 @media (max-width: 740px), (orientation: landscape) and (max-height: 600px) {
