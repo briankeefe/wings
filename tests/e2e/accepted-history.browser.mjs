@@ -86,7 +86,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const arrivals = await trackMessageArrivals(page);
   const attempts = [];
   let fault;
-  let refuse;
+  let refuse, releaseAck;
   await page.routeWebSocket('**/api/ws?*', browser => {
     const stock = browser.connectToServer();
     const pending = new Map();
@@ -130,6 +130,10 @@ await run('accepted-history', async ({context, page, screenshot}) => {
           });
           return;
         }
+        if (attempt.fault.holdAck) {
+          releaseAck = () => browser.send(raw);
+          return;
+        }
       }
       if (fault && fault.mode !== 'pass' && frame.method) return;
       if (fault && fault.mode !== 'pass' && Array.isArray(frame.result?.rows)) {
@@ -171,8 +175,8 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     exact: true
   });
 
-  async function submit(title, text, dropAck = false) {
-    fault = {mode: 'hide', dropAck, filtered: 0};
+  async function submit(title, text, {dropAck, holdAck} = {}) {
+    fault = {mode: 'hide', dropAck, holdAck, filtered: 0};
     await createTopic(page, title);
     await draft(page).fill(text);
     await send.click();
@@ -222,10 +226,26 @@ await run('accepted-history', async ({context, page, screenshot}) => {
 
   const delayed = await submit(
     'Accepted delayed history',
-    'Accepted turn with delayed history'
+    'Accepted turn with delayed history',
+    {holdAck: true}
   );
+  assert.ok(releaseAck, 'A real Hermes acknowledgement is held');
+  assert.equal(await draft(page).inputValue(), '');
+  assert.equal(
+    await draft(page).evaluate(element => element === document.activeElement),
+    true
+  );
+  await pending.waitFor();
+  await draft(page).fill('Do not replay this next draft');
+  await draft(page).press('Enter');
+  assert.equal(await button(page, 'Sending message').isEnabled(), false);
+  assert.equal(attempts.length, 1);
+  releaseAck();
   await status(page, 'Waiting for history…');
-  assert.equal(await notice.textContent(), '');
+  assert.doesNotMatch(
+    await notice.textContent(),
+    /isn’t in history|wasn’t confirmed/
+  );
   assert.equal(await resume.isVisible(), false);
   assert.equal(await user.count(), 0);
   assert.match(
@@ -254,7 +274,6 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     await notice.textContent(),
     /Hermes accepted the message, but it isn’t in history/
   );
-  await draft(page).fill('Do not replay this next draft');
   assert.equal(await send.isEnabled(), false);
   await screenshot('accepted-missing');
   fault.mode = 'pass';
@@ -262,6 +281,8 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await resume.waitFor({state: 'hidden'});
   assert.equal(await pending.count(), 0);
   assert.equal(await user.count(), 1);
+  // The next draft was written before the first binding was known.
+  await button(page, 'Use draft in this context').click();
   assert.equal(await notice.textContent(), '');
   assert.equal(await draft(page).inputValue(), 'Do not replay this next draft');
   assert.equal(await send.isEnabled(), true);
@@ -275,11 +296,11 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const uncertain = await submit(
     'Lost admission acknowledgment',
     'Accepted turn with lost acknowledgment',
-    true
+    {dropAck: true}
   );
   await resume.waitFor();
   assert.match(await notice.textContent(), /Delivery wasn’t confirmed/);
-  assert.equal(await draft(page).inputValue(), uncertain.params.text);
+  assert.equal(await draft(page).inputValue(), '');
   assert.equal(await send.isEnabled(), false);
   const uncertainProof = await evidence(uncertain);
   await screenshot('unconfirmed');
