@@ -113,6 +113,16 @@
     position-try-fallbacks: flip-block, flip-inline;
   }
 }
+@media (max-width: 740px), (pointer: coarse) {
+  .msg:has(.reply-copy a) .message-actions-trigger {
+    opacity: 1;
+  }
+  @supports (position-area: top span-right) {
+    .msg:has(.reply-copy a) .message-actions-popup {
+      position-area: top span-right;
+    }
+  }
+}
 :is(.message-actions-popup, .message-actions-inline) button {
   display: flex;
   align-items: center;
