@@ -83,7 +83,8 @@ const topicSettings = $('#topic-settings'),
   openTopicSettings = $('#open-topic-settings'),
   settingsTitle = $('#topic-settings-title');
 const pin = $('#topic-pin'),
-  review = $('#review-draft');
+  review = $('#review-draft'),
+  recoverDraft = $('#recover-draft');
 const effortLabels = {
   none: 'Off',
   low: 'Low',
@@ -216,6 +217,8 @@ const topicsHash = '#/topics',
 const drafts = new Map(),
   topicButtons = new Map(),
   operations = new Map();
+const submittedDrafts = new Map(),
+  unsentDrafts = new Map();
 const deliveryMarkers = new Map(),
   stopRequested = new Set(),
   notices = new Map();
@@ -286,14 +289,41 @@ function markDelivery(id, submissionId, admitted = false) {
   } catch {} // The in-document guard still applies if tab storage is unavailable.
 }
 
-function clearDraft(id) {
-  for (const item of drafts.get(id)?.images ?? [])
+function releaseDraft(composition) {
+  for (const item of composition?.images ?? [])
     if (item.url) URL.revokeObjectURL(item.url);
-  drafts.delete(id);
+}
+
+function showDraft(id) {
   if (current?.id === id) {
-    draft.value = '';
+    draft.value = drafts.get(id)?.value ?? '';
     renderDraftImages();
   }
+}
+
+function clearDraft(id) {
+  releaseDraft(drafts.get(id));
+  drafts.delete(id);
+  showDraft(id);
+}
+
+function restoreDraft(id, composition) {
+  if (drafts.has(id)) {
+    const queued = unsentDrafts.get(id) ?? [];
+    queued.push(composition);
+    unsentDrafts.set(id, queued);
+  } else {
+    drafts.set(id, composition);
+    showDraft(id);
+  }
+}
+
+function settleSubmittedDraft(id, restore = false) {
+  const composition = submittedDrafts.get(id);
+  if (!composition) return;
+  submittedDrafts.delete(id);
+  if (restore) restoreDraft(id, composition);
+  else releaseDraft(composition);
 }
 
 function renderDraftImages() {
@@ -309,7 +339,7 @@ function renderDraftImages() {
       thumb.src = item.url;
       thumb.onerror = () => {
         item.invalid = true;
-        if (current === owner && composition.images.includes(item)) {
+        if (current === owner && drafts.get(owner.id) === composition) {
           notices.set(
             operationKey(owner.id),
             'This image can’t be previewed. Remove it to send the draft.'
@@ -329,7 +359,6 @@ function renderDraftImages() {
     remove.onclick = () => {
       if (current !== owner || draft.readOnly) return;
       composition.images.splice(composition.images.indexOf(item), 1);
-      delete composition.submissionId;
       if (item.url) URL.revokeObjectURL(item.url);
       if (
         !composition.value &&
@@ -370,7 +399,7 @@ function controls() {
   const staleDraft =
     composition && topic.snapshot && composition.fence !== topic.snapshot.fence;
   draft.disabled = !topic?.snapshot;
-  draft.readOnly = op === 'send' || op === 'steer';
+  draft.readOnly = op === 'steer';
   addImage.disabled = !topic?.snapshot || draft.readOnly;
   for (const button of draftImages.querySelectorAll('button'))
     button.disabled = draft.readOnly;
@@ -548,6 +577,7 @@ function controls() {
     : unresolved && !delivery.admitted
       ? 'Delivery wasn’t confirmed. Check the message history before resuming. Nothing will be resent.'
       : '';
+  const hasUnsent = Boolean(topic && unsentDrafts.has(topic.id));
   text(
     $('#notice'),
     [
@@ -556,6 +586,9 @@ function controls() {
           ? 'Could not load this conversation. Try again.'
           : key && notices.get(key)),
       deliveryNotice,
+      hasUnsent && composition
+        ? 'Send or clear the current draft to recover the earlier draft.'
+        : '',
       reply && busy && !op ? 'Send your reply when Hermes is idle.' : '',
       ready && topicsNote,
       staleDraft
@@ -565,6 +598,9 @@ function controls() {
       .filter(Boolean)
       .join(' ')
   );
+  recoverDraft.hidden = !hasUnsent;
+  recoverDraft.disabled =
+    !topic?.snapshot || Boolean(composition) || draft.readOnly;
   $('#resume-sending').hidden =
     !confirmed ||
     busy ||
@@ -771,8 +807,11 @@ function showRoute(id, focus = false) {
   setTopicSwitch(false);
   app.dataset.page = current ? 'chat' : 'topics';
   setTitle(topic);
-  draft.value = drafts.get(id)?.value ?? '';
-  renderDraftImages();
+  if (current) showDraft(id);
+  else {
+    draft.value = '';
+    renderDraftImages();
+  }
   updateCurrentRow();
   if (current) refreshCurrent();
   controls();
@@ -1056,7 +1095,7 @@ function reconcileDelivery(owner, target) {
     )
   ) {
     markDelivery(id, null);
-    if (drafts.get(id)?.submissionId === delivery.submissionId) clearDraft(id);
+    settleSubmittedDraft(id);
   }
   if (marker(id) !== delivery || snapshot.busy) {
     clearTimeout(target.historyCheck);
@@ -1129,6 +1168,10 @@ function clearAccount() {
   topicsNote = '';
   backPending = false;
   for (const id of drafts.keys()) clearDraft(id);
+  for (const id of submittedDrafts.keys()) settleSubmittedDraft(id);
+  for (const queued of unsentDrafts.values())
+    for (const composition of queued) releaseDraft(composition);
+  unsentDrafts.clear();
   renderDraftImages();
   pickerOwner = undefined;
   picker.value = '';
@@ -1808,6 +1851,10 @@ deleteButton.onclick = async event => {
     await connection.client.deleteTopic(id, fence);
     if (account !== actor) return;
     clearDraft(id);
+    settleSubmittedDraft(id);
+    for (const composition of unsentDrafts.get(id) ?? [])
+      releaseDraft(composition);
+    unsentDrafts.delete(id);
     markDelivery(id);
     deliveryMarkers.delete(id);
     notices.delete(key);
@@ -1949,12 +1996,16 @@ async function chatAction(action) {
   const submissionId = action === 'send' ? requestId() : null;
   operations.set(key, action);
   notices.delete(key);
-  if (action === 'steer' && document.activeElement === send)
+  if (action !== 'stop' && document.activeElement === send)
     draft.focus({preventScroll: true});
+  if (submissionId) {
+    submittedDrafts.set(id, composition);
+    drafts.delete(id);
+    showDraft(id);
+  }
   controls();
   try {
     if (submissionId) {
-      composition.submissionId = submissionId;
       const body = composition.value.trim();
       const reply = composition.reply;
       const message = {
@@ -1981,16 +2032,18 @@ async function chatAction(action) {
       if (account === actor) {
         if (marker(id)?.submissionId === submissionId)
           markDelivery(id, admitted ? submissionId : null, admitted);
-        if (!admitted && current?.id === id)
-          renderMessages(current.snapshot.messages, false);
-        if (!admitted)
+        if (admitted) settleSubmittedDraft(id);
+        else {
+          settleSubmittedDraft(id, true);
+          if (current?.id === id && current.snapshot)
+            renderMessages(current.snapshot.messages, false);
           notices.set(
             key,
             reply
-              ? 'Hermes didn’t accept the reply. Your draft is intact.'
-              : 'Hermes didn’t accept the message. Your draft is intact.'
+              ? 'Hermes didn’t accept the reply.'
+              : 'Hermes didn’t accept the message.'
           );
-        else if (drafts.get(id) === composition) clearDraft(id);
+        }
       }
     } else if (action === 'steer') {
       const text = composition.value.trim();
@@ -2044,7 +2097,9 @@ async function chatAction(action) {
   } catch (error) {
     if (submissionId && error?.notSubmitted === true && account === actor) {
       markDelivery(id, null);
-      if (current?.id === id) renderMessages(current.snapshot.messages, false);
+      settleSubmittedDraft(id, true);
+      if (current?.id === id && current.snapshot)
+        renderMessages(current.snapshot.messages, false);
       notices.set(
         key,
         error.modelNotice ??
@@ -2094,7 +2149,6 @@ $('#thread').addEventListener('message-reply', event => {
     images: []
   };
   composition.reply = event.detail;
-  delete composition.submissionId;
   drafts.set(current.id, composition);
   controls();
   draft.focus({preventScroll: true});
@@ -2103,7 +2157,6 @@ removeReply.onclick = () => {
   const composition = drafts.get(current?.id);
   if (!composition?.reply || draft.readOnly) return;
   delete composition.reply;
-  delete composition.submissionId;
   if (!composition.value && !composition.images.length)
     drafts.delete(current.id);
   controls();
@@ -2177,7 +2230,6 @@ function stageAttachments(picked) {
         file,
         url: IMAGE_TYPES.includes(file.type) ? URL.createObjectURL(file) : null
       });
-    delete composition.submissionId;
     drafts.set(current.id, composition);
     notices.delete(key);
     renderDraftImages();
@@ -2191,7 +2243,6 @@ draft.oninput = () => {
       images: []
     };
     composition.value = draft.value;
-    delete composition.submissionId;
     if (draft.value || composition.images.length || composition.reply)
       drafts.set(current.id, composition);
     else drafts.delete(current.id);
@@ -2249,7 +2300,6 @@ review.onclick = () => {
   if (review.hidden) return;
   const composition = drafts.get(current.id);
   composition.fence = current.snapshot.fence;
-  delete composition.submissionId;
   notices.delete(operationKey(current.id));
   controls();
   draft.focus();
@@ -2257,9 +2307,19 @@ review.onclick = () => {
 $('#resume-sending').onclick = () => {
   if (!current || $('#resume-sending').hidden) return;
   markDelivery(current.id, null);
+  settleSubmittedDraft(current.id, true);
   renderMessages(current.snapshot.messages, false);
   controls();
   draft.focus();
+};
+recoverDraft.onclick = () => {
+  if (recoverDraft.hidden || recoverDraft.disabled) return;
+  const {id} = current;
+  const queued = unsentDrafts.get(id);
+  restoreDraft(id, queued.shift());
+  if (!queued.length) unsentDrafts.delete(id);
+  controls();
+  draft.focus({preventScroll: true});
 };
 
 const topicsPreference = 'channels.topics-collapsed';

@@ -181,6 +181,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   await message.fill('Timeline first turn, held by the fixture');
   await send.click();
   await status(page, 'Receiving reply');
+  await original.scrollIntoViewIfNeeded();
   await selectReply();
   await message.fill(followup);
   assert.equal(await excerpt.textContent(), definition);
@@ -218,7 +219,14 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   assert.equal(await message.inputValue(), followup);
   assert.equal(await original.getAttribute('data-id'), rowId);
 
-  await page.route('**/media/file-uploads/*', route => route.abort());
+  let rejectUpload;
+  const uploading = new Promise(resolve => {
+    rejectUpload = resolve;
+  });
+  await page.route(
+    '**/media/file-uploads/*',
+    route => new Promise(resolve => rejectUpload(() => resolve(route.abort())))
+  );
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
     button(page, 'Attach files').click()
@@ -229,6 +237,22 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
     buffer: Buffer.from('Fixture')
   });
   await send.click();
+  const reject = await uploading;
+  const pending = page.getByRole('article', {name: 'Unconfirmed user message'});
+  assert.match(await pending.textContent(), /note\.txt/);
+  assert.equal(await message.inputValue(), '');
+  assert.equal(await excerpt.isVisible(), false);
+  assert.equal(await button(page, 'Remove note.txt').isVisible(), false);
+  await message.fill('Newer draft in the original topic');
+  if (phone) await button(page, 'Back to Topics').click();
+  await other.click();
+  await status(page, 'Ready');
+  await message.fill('Unrelated topic draft');
+  reject();
+  assert.equal(await message.inputValue(), 'Unrelated topic draft');
+  assert.equal(await button(page, 'Recover unsent draft').isVisible(), false);
+  if (phone) await button(page, 'Back to Topics').click();
+  await button(page, 'Vocabulary fixture').click();
   await eventually(
     async () =>
       (await page.locator('#notice').textContent()).includes(
@@ -236,13 +260,15 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
       ),
     'Expected a definite send failure from the attachment upload'
   );
+  const recover = button(page, 'Recover unsent draft');
+  assert.equal(await message.inputValue(), 'Newer draft in the original topic');
+  assert.equal(await recover.isEnabled(), false);
+  await message.fill('');
+  await recover.click();
   assert.equal(await message.inputValue(), followup);
   assert.equal(await excerpt.textContent(), definition);
   assert.equal(submissions.length, 2);
-  assert.equal(
-    await page.getByRole('article', {name: 'Unconfirmed user message'}).count(),
-    0
-  );
+  assert.equal(await pending.count(), 0);
   await button(page, 'Remove note.txt').click();
   await remove.click();
 
