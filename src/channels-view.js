@@ -291,6 +291,7 @@ function sameMessage(a, b) {
   }
   return (
     a.role === b.role &&
+    a.cached === b.cached &&
     a.text === b.text &&
     a.files.length === b.files.length &&
     (a.fileNames?.length ?? 0) === (b.fileNames?.length ?? 0) &&
@@ -306,6 +307,7 @@ function sameMessage(a, b) {
 function addMessageActions(article, message) {
   if (
     message.role !== 'assistant' ||
+    message.cached ||
     !Number.isSafeInteger(message.id) ||
     !message.text
   )
@@ -837,19 +839,26 @@ function animateArrival(element, sent = false) {
   ).id = 'message-arrival';
 }
 
-export function renderMessages(messages, live, pending, sent = false) {
+export function renderMessages(
+  messages,
+  live,
+  pending,
+  sent = false,
+  settlingCache = false
+) {
   const motion =
     loaded &&
     !reducedMotion.matches &&
     !document.hidden &&
     !conversation.hidden;
   const animate = live && motion;
+  const followingUpdate = live || settlingCache;
   // Stock's persisted message IDs increase; an older page may insert rows but cannot advance this watermark.
   const previousNewest = newestRow;
   const arrivals = animate ? [] : null;
   let steerArrived = false;
   if (bottomPosition !== undefined) {
-    if (!live && !sent) stopBottom();
+    if (!followingUpdate && !sent) stopBottom();
     else if (movedUp()) stopBottom(true);
   }
   if (sent && pending) {
@@ -859,7 +868,8 @@ export function renderMessages(messages, live, pending, sent = false) {
     sendObserver.observe(thread);
     sendObserver.observe(feed);
   }
-  const atTail = live && loaded && feed.clientHeight && bottomGap() < 36;
+  const atTail =
+    followingUpdate && loaded && feed.clientHeight && bottomGap() < 36;
   let follow = atTail && !sendAnchor && !sendRoom && !followPaused;
   const previousTail = follow ? thread.lastElementChild : null;
   const hadPreview = thread.lastElementChild?.hasAttribute('data-provisional');
@@ -874,6 +884,17 @@ export function renderMessages(messages, live, pending, sent = false) {
   const next = new Map();
   let changed = !loaded || unique.size !== rows.size;
   const former = rows.keys();
+  // The cache omits actions and attachments, so its elements may be replaced.
+  const cachedAnchor =
+    settlingCache && !follow
+      ? [...thread.children].find(
+          element =>
+            unique.has(element.dataset.id) &&
+            element.getBoundingClientRect().bottom >
+              feed.getBoundingClientRect().top
+        )
+      : undefined;
+  const cachedTop = cachedAnchor?.getBoundingClientRect().top;
   let anchoredRow,
     nextSend = false;
   for (const [id, message] of unique) {
@@ -975,6 +996,9 @@ export function renderMessages(messages, live, pending, sent = false) {
     if (anchor) {
       const shift = anchor.getBoundingClientRect().top - before;
       if (shift) feed.scrollTop += shift;
+    } else if (cachedAnchor) {
+      const element = next.get(cachedAnchor.dataset.id).element;
+      feed.scrollTop += element.getBoundingClientRect().top - cachedTop;
     }
     if (page === 'files') renderFiles();
   }

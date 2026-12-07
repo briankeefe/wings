@@ -16,6 +16,14 @@ import {
   setWorkspaceTopicName
 } from './channels-view.js';
 import {loadPushSettings} from './push-settings.js';
+import {
+  clearTopicCache,
+  pruneTopicCache,
+  readTopicCache,
+  rememberTopicHistory,
+  topicCacheKey,
+  writeTopicCache
+} from './topic-cache.js';
 
 const $ = selector => document.querySelector(selector);
 const app = $('#app'),
@@ -79,6 +87,8 @@ const taskDialog = $('#topic-task'),
 const taskSubmit = $('#topic-submit'),
   newTopic = $('#new-topic'),
   settings = $('#options');
+const keepHistory = $('#keep-topic-history');
+let cacheScope;
 const topicSettings = $('#topic-settings'),
   openTopicSettings = $('#open-topic-settings'),
   settingsTitle = $('#topic-settings-title');
@@ -230,7 +240,7 @@ let topics = new Map(),
   routeReady = false,
   current,
   connection,
-  account,
+  account = null,
   client;
 let phase = 'disconnected',
   topicsNote = '',
@@ -929,7 +939,11 @@ async function refreshTopics() {
       const listing = await owner.client.listTopics();
       if (connection !== owner || owner.listDirty) continue;
       const previousUnread = current?.topic.unread;
+      const previousSize = topics.size;
+      const replacedTopic = listing.some(topic => !topics.has(topic.id));
       topics = new Map(listing.map(topic => [String(topic.id), topic]));
+      if (listing.length !== previousSize || replacedTopic)
+        pruneTopicCache(cacheScope, id => topics.has(id));
       syncUnreadBadge(listing);
       topicsNote = '';
       if (!backPending)
@@ -960,6 +974,33 @@ function refreshCurrent() {
   controls();
   void readCurrent(connection);
 }
+
+function discardCachedHistory(target = current) {
+  if (!target?.cachedHistory) return;
+  delete target.cachedHistory;
+  clearView();
+}
+
+function updateCacheSetting() {
+  const enabled = Boolean(cacheScope && readTopicCache(cacheScope));
+  keepHistory.setAttribute('aria-checked', String(enabled));
+  if (!enabled) discardCachedHistory();
+}
+keepHistory.onclick = () => {
+  if (!cacheScope || phase !== 'ready') return;
+  const on = !readTopicCache(cacheScope);
+  const saved = on ? writeTopicCache(cacheScope, []) : clearTopicCache();
+  text(
+    $('#topic-cache-status'),
+    saved ? '' : 'Browser storage is unavailable.'
+  );
+  updateCacheSetting();
+  if (saved && on) refreshCurrent();
+};
+window.addEventListener('storage', event => {
+  if (event.key === null || event.key === topicCacheKey) updateCacheSetting();
+});
+
 async function readCurrent(owner) {
   if (owner.reading) return;
   owner.reading = true;
@@ -968,13 +1009,60 @@ async function readCurrent(owner) {
       const target = current;
       target.dirty = false;
       try {
-        const snapshot = await owner.client.openTopic(target.topic.id);
+        const scope = cacheScope;
+        const cached = scope && readTopicCache(scope);
+        const snapshot = await owner.client.openTopic(
+          target.topic.id,
+          cached && {
+            entry: cached.find(entry => entry?.id === target.id),
+            paint(rows) {
+              if (connection !== owner || current !== target) return;
+              if (!rows) {
+                pruneTopicCache(scope, id => id !== target.id);
+                discardCachedHistory(target);
+                return;
+              }
+              if (
+                target.snapshot ||
+                target.cachedHistory ||
+                target.scheduled !== undefined ||
+                !readTopicCache(scope)
+              )
+                return;
+              target.cachedHistory = true;
+              renderMessages(
+                rows
+                  .filter(row =>
+                    row?.role === 'separator'
+                      ? typeof row.id === 'string' &&
+                        row.content === 'Fresh context'
+                      : Number.isSafeInteger(row?.id) &&
+                        ['user', 'assistant', 'cron'].includes(row.role) &&
+                        typeof row.text === 'string'
+                  )
+                  .map(({id, role, text, content}) => ({
+                    id,
+                    role,
+                    text,
+                    content,
+                    files: [],
+                    cached: true
+                  })),
+                false
+              );
+            }
+          }
+        );
         if (connection !== owner || current !== target) continue;
         if (!snapshot) {
           target.dirty = true;
           continue;
         }
         const previous = target.snapshot;
+        const settlingCache = target.cachedHistory;
+        delete target.cachedHistory;
+        const history = snapshot.history;
+        delete snapshot.history;
         target.snapshot = snapshot;
         // A change during a read requires another read before enabling Send.
         target.fresh = !target.dirty;
@@ -982,6 +1070,8 @@ async function readCurrent(owner) {
         if (target.fresh && !snapshot.busy)
           stopRequested.delete(operationKey(target.id));
         if (target.fresh) reconcileDelivery(owner, target);
+        if (target.fresh && !snapshot.busy && history)
+          rememberTopicHistory(scope, target.id, history);
         // A notification landing needs a settled snapshot before painting its target.
         if (target.scheduled === undefined || target.fresh) {
           // A new connection or a replay-gap remount catches up history without motion.
@@ -990,7 +1080,8 @@ async function readCurrent(owner) {
             target.scheduled === undefined &&
               target.liveHistory &&
               (previous.fence !== snapshot.fence ||
-                previous.subscription === snapshot.subscription)
+                previous.subscription === snapshot.subscription),
+            settlingCache
           );
           target.liveHistory = true;
           if (target.scheduled !== undefined) {
@@ -1009,8 +1100,15 @@ async function readCurrent(owner) {
         ) {
           void owner.client.readTopic(target.id, unread).catch(() => {});
         }
-      } catch {
+      } catch (error) {
         if (connection !== owner || current !== target) continue;
+        discardCachedHistory(target);
+        if (
+          ['not_found', 'topic_not_listed', 'binding_changed'].includes(
+            error.reason
+          )
+        )
+          pruneTopicCache(cacheScope, id => id !== target.id);
         target.fresh = false;
         target.readFailed = !target.dirty;
       }
@@ -1029,7 +1127,7 @@ async function readCurrent(owner) {
     owner.reading = false;
   }
 }
-function renderTopicMessages(target, live) {
+function renderTopicMessages(target, live, settlingCache) {
   const {snapshot, id} = target;
   let messages = snapshot.messages;
   const group = acknowledgedSteers.get(id);
@@ -1082,7 +1180,7 @@ function renderTopicMessages(target, live) {
   const preview = snapshot.reply?.();
   target.previewVisible = Boolean(preview);
   if (preview) messages = [...messages, preview];
-  renderMessages(messages, live, pendingMessages.get(id));
+  renderMessages(messages, live, pendingMessages.get(id), false, settlingCache);
 }
 
 function reconcileDelivery(owner, target) {
@@ -1134,6 +1232,7 @@ function closeConnection() {
   }
   owner?.auth.abort();
   owner?.client?.disconnect();
+  discardCachedHistory();
 }
 function disconnected() {
   if (!navigator.onLine) {
@@ -1163,6 +1262,9 @@ function clearAccount() {
   acknowledgedSteers.clear();
   current = null;
   account = null;
+  cacheScope = undefined;
+  $('#topic-cache').hidden = true;
+  text($('#topic-cache-status'), '');
   registryKnown = false;
   topics = new Map();
   topicsNote = '';
@@ -1211,6 +1313,7 @@ async function connect() {
     });
     if (connection !== owner) return;
     if (response.status === 401 || response.status === 403) {
+      clearTopicCache();
       clearAccount();
       setUnreadBadge(0);
       const next = `${location.pathname}${location.search}${location.hash}`;
@@ -1226,7 +1329,10 @@ async function connect() {
       identity.org_id,
       identity.user_id
     ]);
-    if (account !== null && account !== verified) clearAccount();
+    if (account !== null && account !== verified) {
+      clearTopicCache();
+      clearAccount();
+    }
     account = verified;
     $('#account').hidden = false;
     if (!client) {
@@ -1264,12 +1370,22 @@ async function connect() {
     owner.client = client;
     await owner.client.connect();
     if (connection !== owner) return;
+    cacheScope = JSON.stringify([
+      location.origin,
+      verified,
+      owner.client.profile
+    ]);
+    // A verified account/profile change invalidates consent as well as content.
+    if (!readTopicCache(cacheScope)) clearTopicCache();
+    $('#topic-cache').hidden = false;
+    updateCacheSetting();
     const listing = await owner.client.listTopics();
     if (connection !== owner) return;
     topics = new Map(listing.map(topic => [String(topic.id), topic]));
     syncUnreadBadge(listing);
     for (const [id, topic] of owner.created) topics.set(id, topic);
     owner.created.clear();
+    pruneTopicCache(cacheScope, id => topics.has(id));
     registryKnown = true;
     topicsNote = '';
     phase = 'ready';
@@ -1278,7 +1394,11 @@ async function connect() {
     renderTopics();
     applyLocation();
     if (current && current === previous) refreshCurrent();
-  } catch {
+  } catch (error) {
+    if (connection === owner && error.reason === 'profile_changed') {
+      clearTopicCache();
+      clearAccount();
+    }
     if (connection === owner) disconnected();
   }
 }
@@ -1291,7 +1411,12 @@ $('#topics-resume').onclick = refreshTopics;
 setInterval(() => {
   if (!document.hidden && topics.size && !connection?.listing) refreshTopics();
 }, 5000);
-$('#account').addEventListener('submit', () => setUnreadBadge(0));
+$('#account').addEventListener('submit', () => {
+  clearTopicCache();
+  closeConnection();
+  clearAccount();
+  setUnreadBadge(0);
+});
 window.addEventListener('focus', () => {
   if (phase === 'disconnected') void connect();
   refreshTopics();
@@ -1850,6 +1975,7 @@ deleteButton.onclick = async event => {
   try {
     await connection.client.deleteTopic(id, fence);
     if (account !== actor) return;
+    pruneTopicCache(cacheScope, topicId => topicId !== id);
     clearDraft(id);
     settleSubmittedDraft(id);
     for (const composition of unsentDrafts.get(id) ?? [])

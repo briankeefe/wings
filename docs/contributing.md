@@ -61,6 +61,11 @@ Use `--suite tool-labels` for live and expanded vision and MCP labels, matching 
 
 Use `--suite topic-delete` (Node 22.13+ for built-in SQLite) to check cancel, a real registry write failure and retry, old bookmarks, and reprojected imports on both layouts. The disposable Hermes fixture verifies that the deleted topic’s session, transcript, and uploaded image survive.
 
+Use `--suite topic-cache` to measure transcript RPC counts and bytes with
+cache off and on, hold a warm read while checking the cached timeline and
+disabled composer, and exercise appends, rewrites, reload, Start fresh,
+deletion, and sign-out on both layouts.
+
 For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Desktop reserves badge space even when there are no unread replies; the compact list does not.
 
 On Linux x86-64, if Playwright downloads Chromium but stalls extracting it, unpack the pinned [Chrome Headless Shell archive](https://cdn.playwright.dev/builds/cft/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip) with `unzip -o <archive> -d "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217"` and rerun the Python command.

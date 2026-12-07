@@ -41,6 +41,7 @@ SUITES += (
     'tool-labels',
     'topic-running',
     'internal-transcript',
+    'topic-cache',
     'live-reply',
 )
 
@@ -618,6 +619,15 @@ server.run()'''
                 env={**stock_env, 'PYTHONPATH': str(hermes)},
                 check=True,
             )
+        if suite == 'topic-cache':
+            session_id = 'local-' + '9' * 64
+            cache_env = {**stock_env, 'PYTHONPATH': str(hermes)}
+            subprocess.run(
+                [python, '-B', str(HERE / 'topic-cache.seed.py'), session_id, 'seed'],
+                cwd=hermes,
+                env=cache_env,
+                check=True,
+            )
         index = home / 'matrix.json'
         index.write_text(
             json.dumps(
@@ -703,7 +713,7 @@ server.run()'''
                 ):
                     raise RuntimeError('Disposable stock Webapp did not start')
                 time.sleep(0.1)
-            if suite == 'internal-transcript':
+            if suite in ('internal-transcript', 'topic-cache'):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
                     registry.execute(
                         'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
@@ -741,6 +751,13 @@ server.run()'''
             }
             if suite in ('topic-delete', 'internal-transcript'):
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
+            if suite == 'topic-cache':
+                browser_env.update(
+                    CHANNELS_CACHE_PROFILE=str(profile),
+                    CHANNELS_CACHE_PYTHON=str(python),
+                    CHANNELS_CACHE_HERMES=str(hermes),
+                    CHANNELS_CACHE_SESSION=session_id,
+                )
             subprocess.run(
                 ['node', str(HERE / f'{suite}.browser.mjs'), device],
                 cwd=ROOT,

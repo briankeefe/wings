@@ -72,6 +72,23 @@ The proxy serves an allowlist of static assets. The HTML shell contains no sessi
 
 Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local session, transcript, receipt, and admission operations. The browser can't choose a Telegram chat, thread, or arbitrary Hermes session. Access is scoped to the signed-in Hermes operator.
 
+### Recent history on a trusted device
+
+**App settings → Save history on this device** is off by default. When enabled,
+Wings saves text from topics you open in this browser, not media bytes. It
+shows up to 60 recent entries after verifying your sign-in, Hermes profile,
+and topic binding. Turning the setting off, signing out, or changing accounts
+or profiles clears the local copy. Deleting a topic clears its entry. This is
+not offline access; sending and read receipts still require live history.
+
+Wings keeps at most 300 projected rows and 256 KiB per topic, with a 2 MiB
+browser budget that evicts the least recently opened entries first. Stock
+Hermes's forward transcript cursor can confirm that a complete cached segment
+is unchanged or return only its appended rows. Oversize segments still reread
+history: a newest-first cursor can page backward but cannot validate a saved
+tail. Reconnect and reload still make a stock resume request, which may
+include its own archive for subscription and attachment reconciliation.
+
 ### Session rotation and media
 
 Stock reset can retain a logical ID but lose its prior display projection and pin. Compression continues the same conversation. Wings uses an idempotent stock request, verifies the new GUI session is empty, then appends its binding in a SQLite transaction. The immutable current binding ID identifies a generation. Admission, interrupt, and rotation check the binding under the same lock.
