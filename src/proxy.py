@@ -44,6 +44,7 @@ ASSETS = {
     'ui.js',
     'channels-view.js',
     'hermes-client.js',
+    'topic-cache.js',
     'appearance.js',
     'reply-markdown.mjs',
     'markdown-it.mjs',

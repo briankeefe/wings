@@ -1,3 +1,5 @@
+import {topicCacheRows} from './topic-cache.js';
+
 const PROTOCOL = 'hermes-gateway-v1';
 const TIMEOUT = 30_000;
 const ADMISSION_ID = /^[a-f0-9]{32}$/;
@@ -106,6 +108,58 @@ function isInternalInput(row) {
     row.display_kind === 'async_delegation_complete'
   );
 }
+
+// Store only the display projection used below, not raw tool output or inputs.
+function cacheRow(row) {
+  if (row.row_kind !== 'message') return null;
+  const {row_kind, role, row_id, display_kind, display_metadata, truncated} =
+    row;
+  if (role === 'tool')
+    return {
+      row_kind,
+      role,
+      tool_call_id: row.tool_call_id,
+      name: row.name,
+      failed: toolFailed(row.content)
+    };
+  if (
+    (role !== 'user' && role !== 'assistant') ||
+    !rowId(row_id) ||
+    typeof row.text !== 'string'
+  )
+    return null;
+  const {completion_note, completion_admission, delegation_id, submission_id} =
+    display_metadata ?? {};
+  return {
+    row_kind,
+    role,
+    row_id,
+    display_kind,
+    display_metadata: {
+      completion_note: isCronNote(row)
+        ? ['["cron"]']
+        : Array.isArray(completion_note)
+          ? []
+          : undefined,
+      completion_admission,
+      delegation_id,
+      submission_id
+    },
+    truncated,
+    silent: role === 'assistant' ? row.text.trim() === '[SILENT]' : undefined,
+    text:
+      role === 'assistant'
+        ? assistantText(row.text)
+        : isInternalInput(row) && !isCronNote(row)
+          ? ''
+          : row.text,
+    channel_images: row.channel_images,
+    channel_file_names: row.channel_file_names
+  };
+}
+
+const assistantText = text =>
+  text.replace(/^MEDIA:[^\r\n]*(?:\r?\n|$)/gm, '').trimEnd();
 
 const previewDirectives = [
   'MEDIA:',
@@ -287,6 +341,10 @@ export class HermesClient {
     this.#onDisconnect = onDisconnect;
   }
 
+  get profile() {
+    return this.#profile;
+  }
+
   async connect() {
     if (this.#link) return this.#link.connected;
     const link = {
@@ -353,13 +411,12 @@ export class HermesClient {
     if (socket.protocol !== PROTOCOL)
       throw new Error('Hermes did not negotiate the gateway protocol.');
     const {profile_id: profile} = await this.#call(link, 'runtime.describe');
-    if (
-      typeof profile !== 'string' ||
-      !profile.startsWith('/') ||
-      (this.#profile && this.#profile !== profile)
-    ) {
+    if (typeof profile !== 'string' || !profile.startsWith('/'))
       throw new Error('Unexpected Hermes profile.');
-    }
+    if (this.#profile && this.#profile !== profile)
+      throw Object.assign(new Error('Hermes profile changed.'), {
+        reason: 'profile_changed'
+      });
     this.#profile = profile;
     link.ready = true;
     // The UI reloads previous views on this fresh socket; each view reattaches on demand.
@@ -865,7 +922,7 @@ export class HermesClient {
     }
   }
 
-  async openTopic(id) {
+  async openTopic(id, cache) {
     const link = await this.#connected();
     const {segments, target} = await this.#call(link, 'topic.history', {
       session_id: id
@@ -877,13 +934,28 @@ export class HermesClient {
     )
       throw new Error('Invalid topic segments.');
     if (!segments.length && EMPTY_TARGET.test(target))
-      return {messages: [], busy: false, fence: target};
+      return {
+        messages: [],
+        busy: false,
+        fence: target,
+        history: cache && {target, segments, parts: [], preview: []}
+      };
     if (!segments.length || target !== segments.at(-1))
       throw new Error('Invalid topic target.');
+    const saved = cache?.entry;
+    const matches =
+      saved?.target === target &&
+      Array.isArray(saved.segments) &&
+      saved.segments.length === segments.length &&
+      segments.every((segment, i) => segment === saved.segments[i]);
+    if (matches && Array.isArray(saved.preview)) cache.paint(saved.preview);
+    if (saved && !matches) cache.paint(null);
+    const parts = [];
     const messages = [];
     let active;
+    let heldRows = 0;
     let reply;
-    for (const segment of segments) {
+    for (const [index, segment] of segments.entries()) {
       active = await this.#mount(link, segment, id);
       if (segment !== segments[0])
         messages.push({
@@ -892,11 +964,29 @@ export class HermesClient {
           content: 'Fresh context'
         });
       const revision = active.historyRevision;
+      const history = cache
+        ? await this.#pollMessages(
+            link,
+            segment,
+            matches ? saved.parts?.[index] : undefined,
+            () => cache.paint(null)
+          )
+        : null;
+      if (cache) {
+        const part = history?.part;
+        parts.push(part ?? null);
+        heldRows += part?.rows.length ?? 0;
+        for (let i = 0; heldRows > topicCacheRows; i++) {
+          heldRows -= parts[i]?.rows.length ?? 0;
+          parts[i] = null;
+        }
+      }
       const result = await this.#messages(
         link,
         active,
         segment,
-        segment === target
+        segment === target,
+        history?.pages
       );
       if (segment === target) {
         // A saved-row read racing completion is not a settlement snapshot.
@@ -907,6 +997,21 @@ export class HermesClient {
     }
     return {
       messages,
+      history: cache && {
+        target,
+        segments,
+        parts,
+        preview: messages
+          .filter(
+            row =>
+              row.role === 'user' ||
+              row.role === 'assistant' ||
+              row.role === 'cron' ||
+              row.role === 'separator'
+          )
+          .slice(-60)
+          .map(({id, role, text, content}) => ({id, role, text, content}))
+      },
       busy: active.busy,
       fence: target,
       subscription: active.mount?.subscription,
@@ -918,9 +1023,73 @@ export class HermesClient {
     };
   }
 
-  async #messages(link, topic, session_id, current) {
+  // Only the stock oldest-order cursor proves the covered prefix was unchanged.
+  // ponytail: an over-limit segment keeps a preview, but reads its whole history
+  // again; the stock API has no cursor to validate a latest-order tail in place.
+  async #pollMessages(link, session_id, held, reset) {
+    let cursor =
+      typeof held?.cursor === 'string' && Array.isArray(held.rows)
+        ? held.cursor
+        : undefined;
+    let pages = cursor ? [held.rows] : [];
+    let size = pages[0]?.length ?? 0;
+    let first = true;
+    for (;;) {
+      let page;
+      try {
+        page = await this.#call(link, 'session.transcript', {
+          session_id,
+          order: 'oldest',
+          limit: 100,
+          ...(cursor && {cursor})
+        });
+      } catch (error) {
+        if (error.reason !== 'invalid_params') throw error;
+        reset();
+        return null;
+      }
+      if (
+        page.session_id !== session_id ||
+        !Array.isArray(page.rows) ||
+        !present(page.next_cursor) ||
+        typeof page.reset !== 'boolean'
+      ) {
+        reset();
+        return null;
+      }
+      if (cursor && page.reset) {
+        reset();
+        if (!first) return null;
+        pages = [];
+        size = 0;
+      }
+      first = false;
+      if (!page.rows.length) {
+        const part =
+          size <= topicCacheRows &&
+          !pages.some(rows =>
+            rows.some(row => row.display_kind === 'auto_continue')
+          )
+            ? {
+                cursor: page.next_cursor,
+                rows: pages.flatMap(rows =>
+                  rows === held?.rows
+                    ? rows
+                    : rows.map(cacheRow).filter(Boolean)
+                )
+              }
+            : null;
+        return {pages, part};
+      }
+      if (!page.reset && page.next_cursor === cursor) return null;
+      pages.push(page.rows);
+      size += page.rows.length;
+      cursor = page.next_cursor;
+    }
+  }
+
+  async #latestMessages(link, session_id) {
     const pages = [];
-    const rows = new Map();
     let cursor;
     do {
       const page = await this.#call(link, 'session.transcript', {
@@ -938,6 +1107,12 @@ export class HermesClient {
       pages.push(page.rows);
       cursor = page.next_cursor;
     } while (cursor);
+    return pages.reverse();
+  }
+
+  async #messages(link, topic, session_id, current, pages) {
+    pages ??= await this.#latestMessages(link, session_id);
+    const rows = new Map();
     const messages = [];
     const traces = new Map();
     let tools = new Map(),
@@ -960,15 +1135,16 @@ export class HermesClient {
       tools = new Map();
       answer = undefined;
     };
-    for (let i = pages.length - 1; i >= 0; i--) {
-      for (const row of pages[i]) {
+    for (const page of pages) {
+      for (const row of page) {
         if (row.row_kind !== 'message') continue;
         if (row.role === 'tool' && present(row.tool_call_id)) {
           const call = topic.tools.get(row.tool_call_id);
           tools.set(row.tool_call_id, {
             name: toolName(row.name),
             state:
-              call?.state === 'failed' || toolFailed(row.content)
+              call?.state === 'failed' ||
+              (row.failed ?? toolFailed(row.content))
                 ? 'failed'
                 : 'finished'
           });
@@ -982,10 +1158,7 @@ export class HermesClient {
         )
           continue;
         const role = row.role === 'user' && isCronNote(row) ? 'cron' : row.role;
-        const text =
-          role === 'assistant'
-            ? row.text.replace(/^MEDIA:[^\r\n]*(?:\r?\n|$)/gm, '').trimEnd()
-            : row.text;
+        const text = role === 'assistant' ? assistantText(row.text) : row.text;
         if (row.role === 'user') {
           // Stock Hermes stores automation inputs as user rows. A completion
           // note is inserted between turns; it has no assistant reply.
@@ -1025,7 +1198,11 @@ export class HermesClient {
             continue;
           }
         } else if (role === 'assistant') {
-          if (internalTurn && !row.truncated && row.text.trim() === '[SILENT]')
+          if (
+            internalTurn &&
+            !row.truncated &&
+            (row.silent ?? row.text.trim() === '[SILENT]')
+          )
             continue;
           answer = messages.length;
         }
