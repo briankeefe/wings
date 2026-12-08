@@ -507,6 +507,27 @@ body:has(dialog[open]) #typing-indicator {
   overflow: auto;
   max-height: 30dvh;
 }
+#background-status:not(:empty) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-block: 4px;
+  font: 400 0.8125rem/1.4 var(--sans);
+}
+.background-mark,
+#background-status {
+  color: var(--muted);
+}
+.background-work-icon,
+#background-status:not(:empty)::before {
+  content: '';
+  display: block;
+  flex: none;
+  inline-size: 8px;
+  block-size: 8px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+}
 #chat-status:not(.sr) {
   display: block;
   padding-block: 4px;

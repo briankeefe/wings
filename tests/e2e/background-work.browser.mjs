@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import {
+  button,
+  createTopic,
+  draft,
+  eventually,
+  run,
+  status
+} from './browser.mjs';
+
+await run('background-work', async ({page, context}) => {
+  const release = async gate => {
+    const result = await context.request.post(
+      `${process.env.CHANNELS_TEST_MODEL}/${gate}`
+    );
+    assert.equal(result.status(), 204);
+  };
+  const chatStatus = page.locator('#background-status');
+  const row = name =>
+    page.locator('#topic-rows button').filter({hasText: name});
+  const marker = name => row(name).locator('.background-mark:not([hidden])');
+  const back = button(page, 'Back to Topics');
+  await createTopic(page, 'Unrelated notes');
+  await createTopic(page, 'Survey notes');
+  await button(page, 'Topic actions').click();
+  await button(page, 'Pin topic').click();
+  await draft(page).fill('Dispatch the survey');
+  await button(page, 'Send').click();
+  await button(page, 'Steer').waitFor();
+  assert.equal(await chatStatus.textContent(), '');
+  assert.equal(await marker('Survey notes').count(), 0);
+
+  await release('release-reply');
+  await status(page, 'Ready');
+  await page.locator('#background-status:not(:empty)').waitFor();
+  assert.equal(await chatStatus.textContent(), 'Background work running');
+  await draft(page).fill('Review the next steps');
+  assert.ok(await button(page, 'Send').isEnabled());
+  await draft(page).fill('');
+
+  if (await back.isVisible()) await back.click();
+  await marker('Survey notes').waitFor();
+  assert.equal(await marker('Unrelated notes').count(), 0);
+  assert.equal(
+    await row('Survey notes').locator('.pin-mark:not([hidden])').count(),
+    1
+  );
+  await row('Survey notes').click();
+  await status(page, 'Ready');
+  await button(page, 'Topic actions').click();
+  await button(page, 'Topic settings').click();
+  await button(page, 'Start fresh').click();
+  await button(page, 'Confirm start fresh').click();
+  await page.getByRole('separator', {name: 'Fresh context'}).waitFor();
+  await page.reload();
+  await status(page, 'Ready');
+  await page.locator('#background-status:not(:empty)').waitFor();
+
+  await release('release');
+  await eventually(
+    async () => (await chatStatus.textContent()) === '',
+    'A settled worker still shows in Chat'
+  );
+  if (await back.isVisible()) await back.click();
+  await marker('Survey notes').waitFor({state: 'detached'});
+});

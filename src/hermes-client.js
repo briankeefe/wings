@@ -573,7 +573,8 @@ export class HermesClient {
     reasoning_effort: effort = '',
     emoji = '',
     history_target: historyTarget,
-    running
+    running,
+    background_running: backgroundRunning
   }) {
     if (!listedId(id)) throw new Error('Invalid topic bookmark.');
     return {
@@ -588,6 +589,7 @@ export class HermesClient {
       emoji,
       historyTarget,
       running: running === true,
+      backgroundRunning: backgroundRunning === true,
       model: JSON.stringify([family, effort])
     };
   }

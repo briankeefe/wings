@@ -572,6 +572,12 @@ function controls() {
                       : 'Ready';
   text($('#chat-status'), label);
   $('#chat-status').classList.toggle('sr', ready);
+  text(
+    $('#background-status'),
+    ready && !busy && !topicsNote && topics.get(topic?.id)?.backgroundRunning
+      ? 'Background work running'
+      : ''
+  );
   $('#typing-indicator').hidden =
     !ready ||
     topic?.readFailed ||
@@ -662,6 +668,8 @@ function renderTopics() {
     source.hidden = !label;
     button.querySelector('.running-mark').hidden =
       !topic.running || Boolean(topicsNote);
+    button.querySelector('.background-mark').hidden =
+      !topic.backgroundRunning || Boolean(topicsNote);
     button.querySelector('.pin-mark').hidden = !topic.pinned;
     const badge = button.querySelector('.unread-mark');
     const count = topic.unreadCount;
@@ -956,8 +964,10 @@ async function refreshTopics() {
   } catch {
     if (connection === owner) {
       topicsNote = 'Could not refresh Topics. The list may be out of date.';
-      for (const button of topicButtons.values())
+      for (const button of topicButtons.values()) {
         button.querySelector('.running-mark').hidden = true;
+        button.querySelector('.background-mark').hidden = true;
+      }
       controls();
     }
   } finally {
