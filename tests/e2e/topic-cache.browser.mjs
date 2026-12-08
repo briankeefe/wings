@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import {
   button,
+  draft,
   createTopic,
   eventually,
   origin,
@@ -31,12 +33,23 @@ await run('topic-cache', async ({context, page, screenshot}) => {
       }
     );
   const frames = [];
+  const background = [];
   let hold;
   await page.routeWebSocket('**/api/ws?*', socket => {
     const server = socket.connectToServer();
     const requests = new Map();
     socket.onMessage(raw => {
       const request = JSON.parse(raw);
+      if (
+        [
+          'topic.history',
+          'topic.read',
+          'topic.initialize',
+          'session.resume',
+          'session.transcript'
+        ].includes(request.method)
+      )
+        background.push(request);
       if (
         request.params?.session_id === session &&
         ['session.transcript', 'session.resume'].includes(request.method)
@@ -99,21 +112,82 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     await button(page, 'Topic settings').click();
   };
 
-  await createTopic(page, 'Other topic');
-  assert.deepEqual(frames, [], 'Listing did not read the unopened transcript');
-  if (phone) await leave();
+  await page.goto(`${origin}/#/topics`);
+  await topic().waitFor();
+  await eventually(
+    () => frames.some(frame => frame.rows === 0),
+    'Unopened topic was warmed on Topics'
+  );
+  const cold = stats();
+  assert.equal(cold.rows, 230);
+  assert.equal(cold.requests, 4);
+  assert.equal(await messages.count(), 0);
+  assert.equal(await cache(), null, 'Prefetch does not opt in to storage');
+  const unread = () => topic().getByText('1', {exact: true});
+  await unread().waitFor();
+  assert.ok(
+    background.every(frame =>
+      ['topic.history', 'session.transcript'].includes(frame.method)
+    )
+  );
+  hold = Promise.withResolvers();
+  const clicked = performance.now();
   await open();
+  await messages.last().getByText('Garden reply 115', {exact: true}).waitFor();
+  const firstPaintMs = performance.now() - clicked;
+  assert.equal(await messages.count(), 60);
+  assert.equal(await page.locator('#send').isDisabled(), true);
+  assert.ok(!background.some(frame => frame.method === 'topic.read'));
+  hold.resolve();
+  hold = undefined;
   await status(page, 'Ready');
+  const firstOpen = stats();
+  assert.equal(firstOpen.requests, 1);
+  assert.equal(firstOpen.rows, 0);
   const bookmark = page.url();
-  assert.equal(await messages.count(), 230);
-  assert.equal(await cache(), null, 'Private storage is off by default');
-  await leave();
+  await createTopic(page, 'Other topic');
+  await draft(page).fill('Keep this unsent draft');
+  const focused = await draft(page).evaluate(
+    el => el === document.activeElement
+  );
+  background.length = 0;
+  frames.length = 0;
+  change('append');
+  const registry = new DatabaseSync(
+    `${process.env.CHANNELS_TEST_FIXTURE}/topics.sqlite`
+  );
+  registry.exec("UPDATE topics SET recent=unixepoch('now')+1 WHERE thread=8");
+  registry.close();
+  await eventually(
+    () => frames.some(frame => frame.rows === 1),
+    'Changed topic was incrementally warmed while another chat was active'
+  );
+  await eventually(
+    () => frames.some(frame => frame.rows === 0),
+    'Delta finished'
+  );
+  assert.equal(await draft(page).inputValue(), 'Keep this unsent draft');
+  assert.equal(
+    await draft(page).evaluate(el => el === document.activeElement),
+    focused
+  );
+  assert.ok(
+    background.every(frame =>
+      ['topic.history', 'session.transcript'].includes(frame.method)
+    )
+  );
+  if (phone) await leave();
+  hold = Promise.withResolvers();
   await open();
+  await messages.last().getByText('New garden reply', {exact: true}).waitFor();
+  if (phone) await page.locator('#topics-back').click();
+  await button(page, 'Other topic').click();
+  hold.resolve();
+  hold = undefined;
   await status(page, 'Ready');
-  const baseline = stats();
-  assert.equal(baseline.requests, 3);
-  assert.equal(baseline.rows, 230);
-  await leave();
+  assert.equal(await draft(page).inputValue(), 'Keep this unsent draft');
+  if (phone) await leave();
+  await unread().waitFor({state: 'hidden'});
   await settings();
   assert.equal(await setting().getAttribute('aria-checked'), 'false');
   await setting().click();
@@ -125,7 +199,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await leave();
   hold = Promise.withResolvers();
   await open();
-  await messages.last().getByText('Garden reply 115', {exact: true}).waitFor();
+  await messages.last().getByText('New garden reply', {exact: true}).waitFor();
   assert.equal(await messages.count(), 60);
   assert.equal(await page.locator('#send').isDisabled(), true);
   assert.equal(await page.locator('#search').isDisabled(), true);
@@ -138,10 +212,10 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   hold = undefined;
   await status(page, 'Ready');
   const warm = stats();
-  assert.equal(await messages.count(), 230);
+  assert.equal(await messages.count(), 231);
   assert.equal(warm.requests, 1);
   assert.equal(warm.rows, 0);
-  assert.ok(warm.bytes < baseline.bytes / 10);
+  assert.ok(warm.bytes < cold.bytes / 10);
   assert.equal(await messages.first().textContent(), 'Garden note 001');
   await leave();
   change('append');
@@ -273,5 +347,5 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await page.goto(bookmark.replace('/#', '/index.html#'));
   await page.waitForURL(url => url.pathname === '/login');
   assert.equal(await cache(), null);
-  return {baseline, warm, append, reload};
+  return {cold, firstOpen, firstPaintMs, warm, append, reload};
 });

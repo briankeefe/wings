@@ -61,9 +61,10 @@ Use `--suite tool-labels` for live and expanded vision and MCP labels, matching 
 
 Use `--suite topic-delete` (Node 22.13+ for built-in SQLite) to check cancel, a real registry write failure and retry, old bookmarks, and reprojected imports on both layouts. The disposable Hermes fixture verifies that the deleted topic’s session, transcript, and uploaded image survive.
 
-Use `--suite topic-cache` to measure transcript RPC counts and bytes with
-cache off and on, hold a warm read while checking the cached timeline and
-disabled composer, and exercise appends, rewrites, reload, Start fresh,
+Use `--suite topic-cache` to measure first-open transcript requests and bytes,
+hold the foreground read to check the prefetched timeline on Topics and in
+another chat, and verify unread status, draft focus, fast switches and storage
+consent. The same suite exercises appends, rewrites, reload, Start fresh,
 deletion, and sign-out on both layouts.
 
 For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Desktop reserves badge space even when there are no unread replies; the compact list does not.

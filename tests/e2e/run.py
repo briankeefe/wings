@@ -719,6 +719,12 @@ server.run()'''
                         'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
                         (session_id, time.time()),
                     )
+                    if suite == 'topic-cache':
+                        registry.execute(
+                            'INSERT INTO scheduled_unread(topic,event,stamp,seen) '
+                            'SELECT id,?,?,0 FROM topics WHERE thread=8',
+                            ('reply:230', time.time()),
+                        )
             if suite in ('keyboard', 'topic-running'):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
                     registry.execute(
@@ -757,6 +763,7 @@ server.run()'''
                     CHANNELS_CACHE_PYTHON=str(python),
                     CHANNELS_CACHE_HERMES=str(hermes),
                     CHANNELS_CACHE_SESSION=session_id,
+                    CHANNELS_TEST_FIXTURE=directory,
                 )
             subprocess.run(
                 ['node', str(HERE / f'{suite}.browser.mjs'), device],

@@ -158,6 +158,15 @@ function cacheRow(row) {
   };
 }
 
+function historyPreview(messages) {
+  return messages
+    .filter(row =>
+      ['user', 'assistant', 'cron', 'separator'].includes(row.role)
+    )
+    .slice(-60)
+    .map(({id, role, text, content}) => ({id, role, text, content}));
+}
+
 const assistantText = text =>
   text.replace(/^MEDIA:[^\r\n]*(?:\r?\n|$)/gm, '').trimEnd();
 
@@ -561,6 +570,7 @@ export class HermesClient {
     model_family: family = '',
     reasoning_effort: effort = '',
     emoji = '',
+    history_target: historyTarget,
     running
   }) {
     if (!listedId(id)) throw new Error('Invalid topic bookmark.');
@@ -574,6 +584,7 @@ export class HermesClient {
       unreadCount,
       instructions,
       emoji,
+      historyTarget,
       running: running === true,
       model: JSON.stringify([family, effort])
     };
@@ -922,8 +933,7 @@ export class HermesClient {
     }
   }
 
-  async openTopic(id, cache) {
-    const link = await this.#connected();
+  async #binding(link, id) {
     const {segments, target} = await this.#call(link, 'topic.history', {
       session_id: id
     });
@@ -933,15 +943,77 @@ export class HermesClient {
       new Set(segments).size !== segments.length
     )
       throw new Error('Invalid topic segments.');
-    if (!segments.length && EMPTY_TARGET.test(target))
-      return {
-        messages: [],
-        busy: false,
-        fence: target,
-        history: cache && {target, segments, parts: [], preview: []}
-      };
-    if (!segments.length || target !== segments.at(-1))
+    if (
+      segments.length ? target !== segments.at(-1) : !EMPTY_TARGET.test(target)
+    )
       throw new Error('Invalid topic target.');
+    return {segments, target};
+  }
+
+  async prefetchTopic(id, expectedTarget, saved, canRead) {
+    const link = await this.#connected();
+    if (!canRead()) return;
+    const {segments, target} = await this.#binding(link, id);
+    if (!canRead() || target !== expectedTarget) return;
+    if (!segments.length) return null;
+    const index = segments.length - 1;
+    const matches =
+      saved?.target === target &&
+      segments.length === saved.segments?.length &&
+      segments.every((segment, i) => segment === saved.segments[i]);
+    const held = matches ? saved.parts?.[index] : undefined;
+    let requests = 0;
+    // Bound background work even on large histories. A tail preview has no
+    // forward cursor and cannot replace a validated prefix on foreground open.
+    const history =
+      held || !matches || !saved.preview?.length
+        ? await this.#pollMessages(
+            link,
+            target,
+            held,
+            () => {},
+            () => canRead() && requests++ < 4
+          )
+        : null;
+    if (!canRead()) return;
+    let pages = history?.pages;
+    if (!history?.part) {
+      const page = await this.#call(link, 'session.transcript', {
+        session_id: target,
+        order: 'latest',
+        limit: 60
+      });
+      if (!canRead()) return;
+      if (page.session_id !== target || !Array.isArray(page.rows)) return null;
+      // A partial tail can start inside a hidden automation turn.
+      const start = page.next_cursor
+        ? page.rows.findIndex(
+            row => row.row_kind === 'message' && row.role === 'user'
+          )
+        : 0;
+      pages = [start < 0 ? [] : page.rows.slice(start)];
+    }
+    // Ambiguous recovery prompts require session.resume. Leave those to opens.
+    if (
+      pages.some(rows => rows.some(row => row.display_kind === 'auto_continue'))
+    )
+      return null;
+    const {messages} = await this.#messages(
+      link,
+      {tools: new Map(), admissions: []},
+      target,
+      false,
+      pages
+    );
+    if (!canRead()) return;
+    const parts = Array(segments.length).fill(null);
+    parts[index] = history?.part ?? null;
+    return {target, segments, parts, preview: historyPreview(messages)};
+  }
+
+  async openTopic(id, cache) {
+    const link = await this.#connected();
+    const {segments, target} = await this.#binding(link, id);
     const saved = cache?.entry;
     const matches =
       saved?.target === target &&
@@ -950,6 +1022,13 @@ export class HermesClient {
       segments.every((segment, i) => segment === saved.segments[i]);
     if (matches && Array.isArray(saved.preview)) cache.paint(saved.preview);
     if (saved && !matches) cache.paint(null);
+    if (!segments.length)
+      return {
+        messages: [],
+        busy: false,
+        fence: target,
+        history: cache && {target, segments, parts: [], preview: []}
+      };
     const parts = [];
     const messages = [];
     let active;
@@ -1001,16 +1080,7 @@ export class HermesClient {
         target,
         segments,
         parts,
-        preview: messages
-          .filter(
-            row =>
-              row.role === 'user' ||
-              row.role === 'assistant' ||
-              row.role === 'cron' ||
-              row.role === 'separator'
-          )
-          .slice(-60)
-          .map(({id, role, text, content}) => ({id, role, text, content}))
+        preview: historyPreview(messages)
       },
       busy: active.busy,
       fence: target,
@@ -1026,7 +1096,7 @@ export class HermesClient {
   // Only the stock oldest-order cursor proves the covered prefix was unchanged.
   // ponytail: an over-limit segment keeps a preview, but reads its whole history
   // again; the stock API has no cursor to validate a latest-order tail in place.
-  async #pollMessages(link, session_id, held, reset) {
+  async #pollMessages(link, session_id, held, reset, canRead) {
     let cursor =
       typeof held?.cursor === 'string' && Array.isArray(held.rows)
         ? held.cursor
@@ -1035,6 +1105,7 @@ export class HermesClient {
     let size = pages[0]?.length ?? 0;
     let first = true;
     for (;;) {
+      if (canRead && !canRead()) return null;
       let page;
       try {
         page = await this.#call(link, 'session.transcript', {
