@@ -72,22 +72,22 @@ The proxy serves an allowlist of static assets. The HTML shell contains no sessi
 
 Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local session, transcript, receipt, and admission operations. The browser can't choose a Telegram chat, thread, or arbitrary Hermes session. Access is scoped to the signed-in Hermes operator.
 
-### Recent history on a trusted device
+### Recent topic history
 
-**App settings → Save history on this device** is off by default. When enabled,
-Wings saves text from topics you open in this browser, not media bytes. It
-shows up to 60 recent entries after verifying your sign-in, Hermes profile,
-and topic binding. Turning the setting off, signing out, or changing accounts
-or profiles clears the local copy. Deleting a topic clears its entry. This is
-not offline access; sending and read receipts still require live history.
+Wings automatically keeps a bounded cache in the open page's memory. It verifies
+the origin, signed-in account, Hermes profile, topic, and session binding before
+showing up to 60 recent entries. Sign-out and account or profile changes clear the
+cache. Deleting a topic clears its entry. A full reload starts cold. On upgrade,
+Wings removes the former browser storage entry without reading it.
 
-Wings keeps at most 300 projected rows and 256 KiB per topic, with a 2 MiB
-browser budget that evicts the least recently opened entries first. Stock
-Hermes's forward transcript cursor can confirm that a complete cached segment
-is unchanged or return only its appended rows. Oversize segments still reread
-history: a newest-first cursor can page backward but cannot validate a saved
-tail. Reconnect and reload still make a stock resume request, which may
-include its own archive for subscription and attachment reconciliation.
+The cache holds up to eight topics, at most 300 projected rows and 256 KiB of
+serialized history per topic, with a 2 MiB total budget. Stock Hermes's forward
+transcript cursor confirms whether a complete cached segment is unchanged or
+returns only its appended rows. Oversize segments still reread history: a
+newest-first cursor can page backward but cannot validate a saved tail. Opening
+a topic still makes a stock resume request when a subscription must be mounted;
+that response may include its own archive for attachment reconciliation.
+Prefetch neither marks topics read nor enables sending.
 
 ### Session rotation and media
 

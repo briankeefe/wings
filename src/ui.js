@@ -19,13 +19,12 @@ import {loadPushSettings} from './push-settings.js';
 import {
   cachedTopicHistory,
   clearMemoryHistory,
-  clearTopicCache,
   pruneTopicCache,
-  readTopicCache,
-  rememberTopicHistory,
-  topicCacheKey,
-  writeTopicCache
+  purgeLegacyTopicCache,
+  rememberTopicHistory
 } from './topic-cache.js';
+
+purgeLegacyTopicCache();
 
 const $ = selector => document.querySelector(selector);
 const app = $('#app'),
@@ -89,7 +88,6 @@ const taskDialog = $('#topic-task'),
 const taskSubmit = $('#topic-submit'),
   newTopic = $('#new-topic'),
   settings = $('#options');
-const keepHistory = $('#keep-topic-history');
 let cacheScope;
 const accountEvents = new BroadcastChannel('channels.account');
 const topicSettings = $('#topic-settings'),
@@ -1115,7 +1113,7 @@ async function warmHistory(owner) {
       cachedTopicHistory(scope, id),
       canRead
     );
-    if (history && canRead()) rememberTopicHistory(scope, id, history, true);
+    if (history && canRead()) rememberTopicHistory(scope, id, history);
     else if (history === null && canRead())
       pruneTopicCache(scope, cachedId => cachedId !== id);
     if (!canWarm(owner) && unchanged() && !owner.warmQueue.includes(id)) {
@@ -1124,7 +1122,7 @@ async function warmHistory(owner) {
     }
   } catch (error) {
     if (
-      connection === owner &&
+      unchanged() &&
       ['not_found', 'topic_not_listed', 'binding_changed'].includes(
         error.reason
       )
@@ -1153,26 +1151,6 @@ function discardCachedHistory(target = current) {
   clearView();
 }
 
-function updateCacheSetting() {
-  const enabled = Boolean(cacheScope && readTopicCache(cacheScope));
-  keepHistory.setAttribute('aria-checked', String(enabled));
-  if (!enabled) discardCachedHistory();
-}
-keepHistory.onclick = () => {
-  if (!cacheScope || phase !== 'ready') return;
-  const on = !readTopicCache(cacheScope);
-  const saved = on ? writeTopicCache(cacheScope, []) : clearTopicCache();
-  text(
-    $('#topic-cache-status'),
-    saved ? '' : 'Browser storage is unavailable.'
-  );
-  updateCacheSetting();
-  if (saved && on) refreshCurrent();
-};
-window.addEventListener('storage', event => {
-  if (event.key === null || event.key === topicCacheKey) updateCacheSetting();
-});
-
 async function readCurrent(owner) {
   if (owner.reading) return;
   owner.reading = true;
@@ -1183,49 +1161,45 @@ async function readCurrent(owner) {
       try {
         const scope = cacheScope;
         const entry = cachedTopicHistory(scope, target.id);
-        const useCache = entry || (scope && readTopicCache(scope));
-        const snapshot = await owner.client.openTopic(
-          target.topic.id,
-          useCache && {
-            entry,
-            paint(rows) {
-              if (connection !== owner || current !== target) return;
-              if (!rows) {
-                pruneTopicCache(scope, id => id !== target.id);
-                discardCachedHistory(target);
-                return;
-              }
-              if (
-                target.snapshot ||
-                target.cachedHistory ||
-                target.scheduled !== undefined ||
-                cachedTopicHistory(scope, target.id)?.target !== entry.target
-              )
-                return;
-              target.cachedHistory = true;
-              renderMessages(
-                rows
-                  .filter(row =>
-                    row?.role === 'separator'
-                      ? typeof row.id === 'string' &&
-                        row.content === 'Fresh context'
-                      : Number.isSafeInteger(row?.id) &&
-                        ['user', 'assistant', 'cron'].includes(row.role) &&
-                        typeof row.text === 'string'
-                  )
-                  .map(({id, role, text, content}) => ({
-                    id,
-                    role,
-                    text,
-                    content,
-                    files: [],
-                    cached: true
-                  })),
-                false
-              );
+        const snapshot = await owner.client.openTopic(target.topic.id, {
+          entry,
+          paint(rows) {
+            if (connection !== owner || current !== target) return;
+            if (!rows) {
+              pruneTopicCache(scope, id => id !== target.id);
+              discardCachedHistory(target);
+              return;
             }
+            if (
+              target.snapshot ||
+              target.cachedHistory ||
+              target.scheduled !== undefined ||
+              cachedTopicHistory(scope, target.id) !== entry
+            )
+              return;
+            target.cachedHistory = true;
+            renderMessages(
+              rows
+                .filter(row =>
+                  row?.role === 'separator'
+                    ? typeof row.id === 'string' &&
+                      row.content === 'Fresh context'
+                    : Number.isSafeInteger(row?.id) &&
+                      ['user', 'assistant', 'cron'].includes(row.role) &&
+                      typeof row.text === 'string'
+                )
+                .map(({id, role, text, content}) => ({
+                  id,
+                  role,
+                  text,
+                  content,
+                  files: [],
+                  cached: true
+                })),
+              false
+            );
           }
-        );
+        });
         if (connection !== owner || current !== target) continue;
         if (!snapshot) {
           target.dirty = true;
@@ -1244,7 +1218,7 @@ async function readCurrent(owner) {
           stopRequested.delete(operationKey(target.id));
         if (target.fresh) reconcileDelivery(owner, target);
         if (target.fresh && !snapshot.busy && history)
-          rememberTopicHistory(scope, target.id, history, Boolean(entry));
+          rememberTopicHistory(scope, target.id, history);
         // A notification landing needs a settled snapshot before painting its target.
         if (target.scheduled === undefined || target.fresh) {
           // A new connection or a replay-gap remount catches up history without motion.
@@ -1439,8 +1413,6 @@ function clearAccount() {
   account = null;
   cacheScope = undefined;
   clearMemoryHistory();
-  $('#topic-cache').hidden = true;
-  text($('#topic-cache-status'), '');
   registryKnown = false;
   topics = new Map();
   topicsNote = '';
@@ -1490,7 +1462,6 @@ async function connect() {
     });
     if (connection !== owner) return;
     if (response.status === 401 || response.status === 403) {
-      clearTopicCache();
       clearAccount();
       setUnreadBadge(0);
       const next = `${location.pathname}${location.search}${location.hash}`;
@@ -1507,7 +1478,6 @@ async function connect() {
       identity.user_id
     ]);
     if (account !== null && account !== verified) {
-      clearTopicCache();
       clearAccount();
     }
     account = verified;
@@ -1552,10 +1522,6 @@ async function connect() {
       verified,
       owner.client.profile
     ]);
-    // A verified account/profile change invalidates consent as well as content.
-    if (!readTopicCache(cacheScope)) clearTopicCache();
-    $('#topic-cache').hidden = false;
-    updateCacheSetting();
     const listing = await owner.client.listTopics();
     if (connection !== owner) return;
     topics = new Map(listing.map(topic => [String(topic.id), topic]));
@@ -1574,7 +1540,6 @@ async function connect() {
     scheduleHistory(owner);
   } catch (error) {
     if (connection === owner && error.reason === 'profile_changed') {
-      clearTopicCache();
       clearAccount();
     }
     if (connection === owner) disconnected();
@@ -1591,14 +1556,12 @@ setInterval(() => {
 }, 5000);
 $('#account').addEventListener('submit', () => {
   accountEvents.postMessage('signed-out');
-  clearTopicCache();
   closeConnection();
   clearAccount();
   setUnreadBadge(0);
 });
 accountEvents.onmessage = ({data}) => {
   if (data !== 'signed-out') return;
-  clearTopicCache();
   clearAccount();
   setUnreadBadge(0);
   disconnected();
