@@ -39,6 +39,19 @@ await run('topic-running', async ({context, page, screenshot}) => {
 
   await createTopic(page, 'Other conversation');
   if (phone) await back();
+  const secondRow = page
+    .locator('#topic-rows button')
+    .filter({hasText: 'Other conversation'});
+  await unread.waitFor();
+  const titleSpan = async row => {
+    const {x, width} = await row.locator('.topic-copy').boundingBox();
+    return {x, width};
+  };
+  assert.deepEqual(
+    await titleSpan(subject),
+    await titleSpan(secondRow),
+    'Rows with and without unread reserve the same title space'
+  );
   await subject.click();
   await status(page, 'Ready');
   await actions();
@@ -48,7 +61,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
   await unread.waitFor();
   const geometry = () =>
     Promise.all(
-      [subject, subject.locator('.topic-name'), pinned, unread].map(item =>
+      [subject, subject.locator('.topic-copy'), pinned, unread].map(item =>
         item.boundingBox()
       )
     );
@@ -86,10 +99,8 @@ await run('topic-running', async ({context, page, screenshot}) => {
   const indicatorBox = await indicator.boundingBox();
   const unreadBox = await unread.boundingBox();
   assert.ok(
-    phone
-      ? unreadBox.x + unreadBox.width < indicatorBox.x
-      : indicatorBox.x + indicatorBox.width < unreadBox.x,
-    'Unread is trailing on desktop; running is trailing on phone'
+    indicatorBox.x + indicatorBox.width < unreadBox.x,
+    'Unread is trailing on both layouts'
   );
   const dots = indicator.locator('.typing-dots > span');
   const animations = () =>
@@ -109,9 +120,6 @@ await run('topic-running', async ({context, page, screenshot}) => {
   await button(page, 'Send').click();
   await status(page, 'Receiving reply');
   if (phone) await back();
-  const secondRow = page
-    .locator('#topic-rows button')
-    .filter({hasText: 'Other conversation'});
   const second = secondRow.locator('.running-mark');
   await second.waitFor();
   assert.equal(
