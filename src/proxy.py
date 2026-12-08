@@ -1698,6 +1698,36 @@ class ChannelSocket:
         await topics.changed(root, deleted=method == 'topic.delete')
         return result
 
+    async def live_delegation_owners(self):
+        # The stock roster returns counts, not worker records. Older stock
+        # releases may not serve it; keep ordinary topic listing available.
+        try:
+            async with asyncio.timeout(2):
+                roster = await self.call('subagent.roster', {})
+        except (Refusal, TimeoutError):
+            return set()
+        sessions = roster.get('sessions') if isinstance(roster, dict) else None
+        if not isinstance(sessions, list):
+            return set()
+        return {
+            row['session_id']
+            for row in sessions
+            if isinstance(row, dict)
+            and isinstance(row.get('session_id'), str)
+            and type(row.get('subagents')) is int
+            and row['subagents'] > 0
+        }
+
+    def background_topics(self, owners):
+        db = self.topics.db
+        roots = set()
+        for owner in owners:
+            binding = db.execute(
+                'SELECT topic FROM segments WHERE segment=?', (owner,)
+            ).fetchone()
+            roots.add(binding[0] if binding else owner)
+        return roots
+
     async def dispatch(self, method, params):
         if (
             method not in RPC
@@ -1738,6 +1768,7 @@ class ChannelSocket:
         if method == 'topic.list':
             self.topics.refresh()
             await self.import_web_topics()
+            owners = await self.live_delegation_owners()
             active = await self.call('session.active_list', {})
             # Stock distinguishes started executions (including waits for input) from queued admissions.
             running = {
@@ -1746,6 +1777,13 @@ class ChannelSocket:
                 if row['status'] in ('working', 'waiting')
             }
             rows = self.topics.rows(running)
+            # Stock counts synchronous children too. Only project children of
+            # idle bindings, and give a running current turn visual priority.
+            background = self.background_topics(owners - running)
+            for row in rows:
+                row['background_running'] = (
+                    not row['running'] and row['session_id'] in background
+                )
             self.listed = {row['session_id'] for row in rows}
             return {'topics': rows}
         if method == 'topic.create':

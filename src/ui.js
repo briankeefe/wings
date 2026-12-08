@@ -572,6 +572,12 @@ function controls() {
                       : 'Ready';
   text($('#chat-status'), label);
   $('#chat-status').classList.toggle('sr', ready);
+  text(
+    $('#background-status'),
+    ready && !busy && !topicsNote && topics.get(topic?.id)?.backgroundRunning
+      ? 'Background work running'
+      : ''
+  );
   $('#typing-indicator').hidden =
     !ready ||
     topic?.readFailed ||

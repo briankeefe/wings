@@ -106,6 +106,8 @@ When a scheduled result arrives, its timestamp updates the topic order even if W
 
 While Wings is visible and connected, it fetches recent messages for a few active or changed topics in the background. Opening a warmed topic shows those messages while Wings checks for updates. Prefetch does not clear unread badges. History stays in memory unless you enable **Save history on this device** in App settings.
 
+**Background work running** means stock Hermes reports live delegated workers for the topic, including earlier **Start fresh** sessions. Sending stays available. Wings rechecks while visible and on reconnect; it does not infer activity from transcripts or track commands, schedules, nested workers separately, or work outside Hermes's live roster.
+
 To remove a topic, open **Topic settings** → **Delete topic** and confirm. Wings removes the topic, its settings and unread state, and its links to Hermes sessions. Its bookmark stops working, and imported topics do not come back on refresh. This cannot be undone in Wings. Hermes keeps its sessions, transcripts, and files; any running reply continues there.
 
 To attach a copied PNG, JPEG, GIF, or WebP image, paste it into the message field. Review or remove the preview before choosing **Send**. If your browser or paste menu doesn't provide the image, use **Attach files**.

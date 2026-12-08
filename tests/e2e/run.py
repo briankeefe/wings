@@ -40,6 +40,7 @@ SUITES += (
     'topic-delete',
     'tool-labels',
     'topic-running',
+    'background-work',
     'internal-transcript',
     'topic-cache',
     'live-reply',
@@ -435,6 +436,35 @@ for path, colors in zip(sys.argv[1:], (
                         ],
                     }
                     finish_reason = 'tool_calls'
+                if suite == 'background-work':
+                    if last_user.endswith('Dispatch the survey'):
+                        if request['messages'][-1]['role'] == 'user':
+                            message = {
+                                'role': 'assistant',
+                                'content': None,
+                                'tool_calls': [
+                                    {
+                                        'id': 'call_background_fixture',
+                                        'type': 'function',
+                                        'function': {
+                                            'name': 'delegate_task',
+                                            'arguments': json.dumps(
+                                                {
+                                                    'goal': 'Hold survey worker',
+                                                    'background': True,
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                            finish_reason = 'tool_calls'
+                        elif not release_reply.wait(25):
+                            self.send_error(504, 'Browser did not release the parent')
+                            return
+                    elif last_user == 'Hold survey worker' and not release.wait(45):
+                        self.send_error(504, 'Browser did not release the worker')
+                        return
                 if suite == 'tool-labels':
                     if request['messages'][-1]['role'] == 'user':
                         names = (
