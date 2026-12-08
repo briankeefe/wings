@@ -40,12 +40,6 @@
   position: relative;
   padding-inline-end: calc(var(--status-inset) + 20px);
 }
-.running-mark {
-  position: absolute;
-  inset-inline-end: var(--status-inset);
-  inset-block-start: 50%;
-  translate: 0 -50%;
-}
 .running-mark .typing-dots {
   --typing-dot-size: 3px;
   gap: 2px;
@@ -53,13 +47,17 @@
 #topics-rows-state[aria-busy='true'] .running-mark {
   display: none;
 }
-.unread-slot {
-  display: contents;
+.topic-status-slot {
+  display: grid;
+  justify-items: center;
+  flex: 0 0 var(--unread-badge-size);
 }
 .unread-mark {
   display: flex;
-  flex: none;
-  align-items: center;
+  position: absolute;
+  inset-inline-end: var(--status-inset);
+  inset-block-start: 50%;
+  translate: 0 -50%;
 }
 .unread-count {
   display: grid;
@@ -559,14 +557,6 @@ dialog .scope-bar button:not(.primary) {
 }
 #topic-actions button:focus-visible {
   outline-offset: -2px;
-}
-
-@media (width > 740px) and (height > 600px),
-  (width > 740px) and (orientation: portrait) {
-  .unread-slot {
-    display: block;
-    flex: 0 0 var(--unread-badge-size);
-  }
 }
 
 @media (max-width: 740px), (orientation: landscape) and (max-height: 600px) {

@@ -67,7 +67,7 @@ another chat, and verify unread status, draft focus, fast switches and storage
 consent. The same suite exercises appends, rewrites, reload, Start fresh,
 deletion, and sign-out on both layouts.
 
-For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Desktop reserves badge space even when there are no unread replies; the compact list does not.
+For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve the status slots even when neither indicator is visible.
 
 On Linux x86-64, if Playwright downloads Chromium but stalls extracting it, unpack the pinned [Chrome Headless Shell archive](https://cdn.playwright.dev/builds/cft/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip) with `unzip -o <archive> -d "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217"` and rerun the Python command.
 
