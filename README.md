@@ -104,7 +104,7 @@ Open [http://wings.localhost:8500/](http://wings.localhost:8500/) and sign in as
 
 When a scheduled result arrives, its timestamp updates the topic order even if Wings is closed. Pinned topics stay above unpinned topics.
 
-While Wings is visible and connected, it fetches recent messages for a few active or changed topics in the background. Opening a warmed topic shows those messages while Wings checks for updates. Prefetch does not clear unread badges. History stays in memory unless you enable **Save history on this device** in App settings.
+While Wings is visible and connected, it fetches recent messages for a few active or changed topics in the background. Opening a warmed topic shows those messages while Wings checks for updates. Prefetch does not clear unread badges. This happens automatically: Wings keeps recent history only in memory for the open page and fetches it from Hermes again after a full reload.
 
 **Background work running** means stock Hermes reports live delegated workers for the topic, including earlier **Start fresh** sessions. Sending stays available. Wings rechecks while visible and on reconnect; it does not infer activity from transcripts or track commands, schedules, nested workers separately, or work outside Hermes's live roster.
 

@@ -66,9 +66,9 @@ Use `--suite topic-delete` (Node 22.13+ for built-in SQLite) to check cancel, a 
 Use `--suite topic-cache` to measure first-open transcript requests and bytes,
 hold the foreground read to check the prefetched timeline on Topics and in
 another chat, and verify that clearing unread does not trigger a second
-transcript read. The same suite checks draft focus, fast switches, storage
-consent, appends, rewrites, reload, Start fresh, deletion, and sign-out on both
-layouts.
+transcript read. The same suite checks draft focus, fast switches, legacy storage
+purge without reads or writes, appends, rewrites, cold reload, reconnect,
+account and profile changes, Start fresh, deletion, and sign-out on both layouts.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It also checks that prefetch and repeated projection never mark or count an event twice.
 
