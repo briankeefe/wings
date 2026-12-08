@@ -1455,9 +1455,9 @@ async function connect() {
     $('#account').hidden = false;
     if (!client) {
       const active = new HermesClient({
-        onChange(id) {
+        onChange(id, readAck = false) {
           if (connection?.client !== active) return;
-          if (current?.id === id) refreshCurrent();
+          if (!readAck && current?.id === id) refreshCurrent();
           refreshTopics();
         },
         onReply(id) {

@@ -1138,7 +1138,7 @@ class Topics:
                 (root, event, root),
             )
         if updated.rowcount:
-            await self.changed(root)
+            await self.changed(root, read_ack=True)
 
     def create(self, title, request):
         with self.db:
@@ -1232,12 +1232,14 @@ class Topics:
                 await self.changed(root)
             await asyncio.sleep(15)
 
-    async def changed(self, root, *, created=False, deleted=False):
+    async def changed(self, root, *, created=False, deleted=False, read_ack=False):
         frame = {
             'jsonrpc': '2.0',
             'method': 'topic.changed',
             'params': {'session_id': root},
         }
+        if read_ack:
+            frame['params']['read_ack'] = True
         peers = [
             p
             for p in self.peers
