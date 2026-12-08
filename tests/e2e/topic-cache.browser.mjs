@@ -141,8 +141,17 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   hold.resolve();
   hold = undefined;
   await status(page, 'Ready');
+  await page
+    .locator('#topic-rows button')
+    .filter({hasText: 'Fixture Matrix topic'})
+    .locator('.unread-mark[hidden]')
+    .waitFor({state: 'attached'});
   const firstOpen = stats();
-  assert.equal(firstOpen.requests, 1);
+  assert.equal(
+    firstOpen.requests,
+    1,
+    'Read acknowledgement does not refetch history'
+  );
   assert.equal(firstOpen.rows, 0);
   const bookmark = page.url();
   await createTopic(page, 'Other topic');

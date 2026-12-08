@@ -63,9 +63,10 @@ Use `--suite topic-delete` (Node 22.13+ for built-in SQLite) to check cancel, a 
 
 Use `--suite topic-cache` to measure first-open transcript requests and bytes,
 hold the foreground read to check the prefetched timeline on Topics and in
-another chat, and verify unread status, draft focus, fast switches and storage
-consent. The same suite exercises appends, rewrites, reload, Start fresh,
-deletion, and sign-out on both layouts.
+another chat, and verify that clearing unread does not trigger a second
+transcript read. The same suite checks draft focus, fast switches, storage
+consent, appends, rewrites, reload, Start fresh, deletion, and sign-out on both
+layouts.
 
 For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve the status slots even when neither indicator is visible.
 

@@ -499,7 +499,9 @@ export class HermesClient {
       frame.method === 'topic.changed' &&
       listedId(frame.params?.session_id)
     ) {
-      this.#change(link, frame.params.session_id);
+      const {session_id: id, read_ack: readAck} = frame.params;
+      if (readAck === true) this.#onChange?.(id, true);
+      else this.#change(link, id);
       return;
     }
     if (frame.method === 'event') {
