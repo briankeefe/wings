@@ -53,7 +53,7 @@
 #topics-rows-state[aria-busy='true'] .running-mark {
   display: none;
 }
-.unread-slot {
+.topic-status-slot {
   display: contents;
 }
 .unread-mark {
@@ -563,9 +563,20 @@ dialog .scope-bar button:not(.primary) {
 
 @media (width > 740px) and (height > 600px),
   (width > 740px) and (orientation: portrait) {
-  .unread-slot {
-    display: block;
+  .topic-status-slot {
+    display: grid;
+    justify-items: center;
     flex: 0 0 var(--unread-badge-size);
+  }
+  .running-mark {
+    position: static;
+    translate: none;
+  }
+  .unread-mark {
+    position: absolute;
+    inset-inline-end: var(--status-inset);
+    inset-block-start: 50%;
+    translate: 0 -50%;
   }
 }
 

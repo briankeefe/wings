@@ -83,6 +83,14 @@ await run('topic-running', async ({context, page, screenshot}) => {
     idle,
     'Showing the indicator moves neither the title nor the other markers'
   );
+  const indicatorBox = await indicator.boundingBox();
+  const unreadBox = await unread.boundingBox();
+  assert.ok(
+    phone
+      ? unreadBox.x + unreadBox.width < indicatorBox.x
+      : indicatorBox.x + indicatorBox.width < unreadBox.x,
+    'Unread is trailing on desktop; running is trailing on phone'
+  );
   const dots = indicator.locator('.typing-dots > span');
   const animations = () =>
     dots.evaluateAll(items =>
@@ -101,11 +109,16 @@ await run('topic-running', async ({context, page, screenshot}) => {
   await button(page, 'Send').click();
   await status(page, 'Receiving reply');
   if (phone) await back();
-  const second = page
+  const secondRow = page
     .locator('#topic-rows button')
-    .filter({hasText: 'Other conversation'})
-    .locator('.running-mark');
+    .filter({hasText: 'Other conversation'});
+  const second = secondRow.locator('.running-mark');
   await second.waitFor();
+  assert.equal(
+    await secondRow.locator('.unread-mark').isVisible(),
+    false,
+    'A running topic does not need an unread marker'
+  );
   await eventually(
     () =>
       page.evaluate(
@@ -146,6 +159,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
   await indicator.waitFor({state: 'hidden'});
   assert.equal(await pinned.isVisible(), true);
   assert.equal(await unread.isVisible(), true);
+  assert.deepEqual(await geometry(), idle);
   await screenshot('settled-in-background');
 
   await subject.click();
