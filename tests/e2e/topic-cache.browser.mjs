@@ -14,6 +14,31 @@ import {
 
 await run('topic-cache', async ({context, page, screenshot}) => {
   const key = 'channels.topic-history.v1';
+  const storageAccess = [];
+  await page.exposeFunction('recordHistoryStorage', access => {
+    storageAccess.push(access);
+  });
+  await page.addInitScript(key => {
+    if (!sessionStorage.getItem('test.seeded')) {
+      localStorage.setItem(
+        key,
+        '{"topics":[{"preview":[{"text":"Old transcript"}]}]}'
+      );
+      sessionStorage.setItem('test.seeded', '1');
+    }
+    for (const method of ['getItem', 'setItem', 'removeItem']) {
+      const original = Storage.prototype[method];
+      Storage.prototype[method] = function (name, value) {
+        if (
+          name === key ||
+          (method === 'setItem' &&
+            /Garden (?:note|reply)|garden reply/.test(value))
+        )
+          void window.recordHistoryStorage(method);
+        return original.apply(this, arguments);
+      };
+    }
+  }, key);
   const session = process.env.CHANNELS_CACHE_SESSION;
   const change = action =>
     execFileSync(
@@ -35,11 +60,14 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   const frames = [];
   const background = [];
   let hold;
+  let changedProfile = false;
   await page.routeWebSocket('**/api/ws?*', socket => {
     const server = socket.connectToServer();
     const requests = new Map();
+    let describe;
     socket.onMessage(raw => {
       const request = JSON.parse(raw);
+      if (request.method === 'runtime.describe') describe = request.id;
       if (
         [
           'topic.history',
@@ -67,6 +95,11 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     });
     server.onMessage(async raw => {
       const reply = JSON.parse(raw);
+      if (changedProfile && reply.id === describe && reply.result?.profile_id) {
+        reply.result.profile_id += '-changed';
+        socket.send(JSON.stringify(reply));
+        return;
+      }
       const frame = requests.get(reply.id);
       if (frame) {
         requests.delete(reply.id);
@@ -78,8 +111,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
       socket.send(raw);
     });
   });
-  const cache = () =>
-    page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  const legacyEntry = () => page.evaluate(key => localStorage[key], key);
   const topic = () => page.getByRole('button', {name: /Fixture Matrix topic/});
   const open = async () => {
     frames.length = 0;
@@ -122,7 +154,9 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.equal(cold.rows, 230);
   assert.equal(cold.requests, 4);
   assert.equal(await messages.count(), 0);
-  assert.equal(await cache(), null, 'Prefetch does not opt in to storage');
+  assert.equal(await page.getByText('Old transcript').count(), 0);
+  assert.equal(await legacyEntry(), undefined, 'Upgrade purges the legacy key');
+  assert.ok(storageAccess.includes('removeItem'));
   const unread = () => topic().getByText('1', {exact: true});
   await unread().waitFor();
   assert.ok(
@@ -198,14 +232,9 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   if (phone) await leave();
   await unread().waitFor({state: 'hidden'});
   await settings();
-  assert.equal(await setting().getAttribute('aria-checked'), 'false');
-  await setting().click();
+  assert.equal(await setting().count(), 0);
+  await screenshot('app-settings');
   await page.locator('#app-back').click();
-  await open();
-  await status(page, 'Ready');
-  assert.equal((await cache()).topics.length, 1);
-  assert.equal((await cache()).topics[0].preview.length, 60);
-  await leave();
   hold = Promise.withResolvers();
   await open();
   await messages.last().getByText('New garden reply', {exact: true}).waitFor();
@@ -233,9 +262,20 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   const append = stats();
   assert.equal(append.rows, 1);
   assert.match(await messages.last().textContent(), /New garden reply/);
-  const savedBeforeReload = (await cache())?.topics[0];
+  hold = Promise.withResolvers();
   frames.length = 0;
   await page.reload();
+  await eventually(
+    () => frames.some(frame => frame.rows > 0),
+    'Cold reload fetched stock history'
+  );
+  assert.equal(await messages.count(), 0, 'Reload cannot paint from memory');
+  assert.equal(
+    frames.find(frame => frame.method === 'session.transcript').held,
+    false
+  );
+  hold.resolve();
+  hold = undefined;
   await status(page, 'Ready');
   const reload = {
     ...stats(),
@@ -243,22 +283,49 @@ await run('topic-cache', async ({context, page, screenshot}) => {
       .filter(frame => frame.method === 'session.resume')
       .reduce((sum, frame) => sum + frame.bytes, 0)
   };
-  assert.equal(
-    reload.rows,
-    0,
-    JSON.stringify({
-      before: savedBeforeReload?.parts.map(part => part?.rows.length),
-      after: (await cache())?.topics[0]?.parts.map(part => part?.rows.length),
-      frames
-    })
-  );
+  assert.equal(reload.rows, 232);
   assert.match(await messages.last().textContent(), /New garden reply/);
   await context.setOffline(true);
   await status(page, 'Offline. Reconnecting when back online…');
   assert.match(await messages.last().textContent(), /New garden reply/);
+  frames.length = 0;
   await context.setOffline(false);
   await status(page, 'Ready');
   assert.match(await messages.last().textContent(), /New garden reply/);
+  assert.equal(stats().rows, 0, 'Reconnect validates the in-memory prefix');
+  assert.ok(frames.some(frame => frame.held));
+
+  // Stock has one account and profile in this fixture. Change only the
+  // reported identity to exercise reconnect with the same topic and binding.
+  for (const boundary of ['account', 'profile']) {
+    await context.setOffline(true);
+    await status(page, 'Offline. Reconnecting when back online…');
+    if (boundary === 'account')
+      await page.route('**/api/auth/me', async route => {
+        const response = await route.fetch();
+        const identity = await response.json();
+        await route.fulfill({
+          response,
+          json: {...identity, user_id: `${identity.user_id}-changed`}
+        });
+      });
+    else changedProfile = true;
+    frames.length = 0;
+    hold = Promise.withResolvers();
+    await context.setOffline(false);
+    await eventually(
+      () => frames.some(frame => frame.rows > 0),
+      `${boundary} change fetched a cold transcript`
+    );
+    assert.equal(await messages.count(), 0, `${boundary} cleared old history`);
+    assert.equal(
+      frames.find(frame => frame.method === 'session.transcript').held,
+      false
+    );
+    hold.resolve();
+    hold = undefined;
+    await status(page, 'Ready');
+  }
   await leave();
   change('rewrite');
   await open();
@@ -269,8 +336,6 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   );
   assert.equal(await messages.count(), 1);
   assert.equal(await messages.first().textContent(), 'Rewritten garden note');
-  assert.doesNotMatch(JSON.stringify(await cache()), /Garden reply 115/);
-
   await openTopicSettings();
   await button(page, 'Start fresh').click();
   await button(page, 'Confirm start fresh').click();
@@ -279,46 +344,18 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await page.reload();
   await status(page, 'Ready');
   assert.equal(await messages.first().textContent(), 'Rewritten garden note');
-  const id = bookmark.split('/').at(-1);
-  assert.ok((await cache()).topics.some(entry => entry.id === id));
-  // Stock's password fixture is single-user. An old entry for a different
-  // scope must never paint after normal authentication.
-  await page.evaluate(key => {
-    const value = JSON.parse(localStorage.getItem(key));
-    value.scope = JSON.stringify([
-      location.origin,
-      'another operator',
-      '/another/profile'
-    ]);
-    localStorage.setItem(key, JSON.stringify(value));
-  }, key);
-  hold = Promise.withResolvers();
-  frames.length = 0;
-  await page.reload();
-  await eventually(
-    () => frames.some(frame => frame.rows !== undefined),
-    'Live history requested'
-  );
-  assert.equal(await messages.count(), 0);
-  assert.equal(await cache(), null);
-  hold.resolve();
-  hold = undefined;
-  await status(page, 'Ready');
-  const cacheAgain = async () => {
-    await leave();
-    await settings();
-    await setting().click();
-    await page.locator('#app-back').click();
-    await open();
-    await status(page, 'Ready');
-    assert.ok((await cache()).topics.some(entry => entry.id === id));
-  };
-  await cacheAgain();
+  // Signing out must invalidate another running Wings page as well.
+  const peer = await context.newPage();
+  await peer.goto(bookmark);
+  await status(peer, 'Ready');
+  await page.bringToFront();
   await leave();
   await settings();
   await button(page, 'Sign out').click();
   await page.waitForURL('**/login**');
-  assert.equal(await cache(), null);
+  await peer.waitForURL('**/login**');
+  assert.equal(await peer.locator('#thread article').count(), 0);
+  await peer.close();
   assert.equal(
     (await context.request.get(`${origin}/api/auth/me`)).status(),
     401
@@ -339,22 +376,20 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   );
   await page.goto(bookmark);
   await status(page, 'Ready');
-  await cacheAgain();
   await openTopicSettings();
   await button(page, 'Delete topic').click();
   await button(page, 'Confirm').click();
-  await eventually(
-    async () => !(await cache())?.topics.some(entry => entry.id === id),
-    'Deletion purged the deleted topic'
-  );
+  await topic().waitFor({state: 'detached'});
   await page.goto(bookmark);
   await page.waitForURL('**/#/topics');
   assert.equal(await messages.count(), 0);
 
-  // A denied stock auth probe purges even if the browser has an old bookmark.
+  // A direct unauthenticated bookmark cannot show history.
   await context.clearCookies();
   await page.goto(bookmark.replace('/#', '/index.html#'));
   await page.waitForURL(url => url.pathname === '/login');
-  assert.equal(await cache(), null);
+  assert.equal(await messages.count(), 0);
+  assert.equal(await legacyEntry(), undefined);
+  assert.deepEqual([...new Set(storageAccess)], ['removeItem']);
   return {cold, firstOpen, firstPaintMs, warm, append, reload};
 });

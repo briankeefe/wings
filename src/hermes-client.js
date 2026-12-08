@@ -1047,14 +1047,16 @@ export class HermesClient {
           content: 'Fresh context'
         });
       const revision = active.historyRevision;
-      const history = cache
-        ? await this.#pollMessages(
-            link,
-            segment,
-            matches ? saved.parts?.[index] : undefined,
-            () => cache.paint(null)
-          )
-        : null;
+      // Use the live read path while the transcript can still be changing.
+      const history =
+        cache && !active.busy
+          ? await this.#pollMessages(
+              link,
+              segment,
+              matches ? saved.parts?.[index] : undefined,
+              () => cache.paint(null)
+            )
+          : null;
       if (cache) {
         const part = history?.part;
         parts.push(part ?? null);
