@@ -2,6 +2,7 @@
 """Publish the private Matrix metadata index from an isolated Docker worker."""
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -150,11 +151,23 @@ def main():
         args.store.resolve(strict=True),
         args.image,
     )
-    if args.once:
-        topics, local = publish(*inputs)
-        print(f'Projected topics: {topics}; interactive local bindings: {local}')
-    else:
-        serve(*inputs)
+    # Atomic replacement changes the index inode. Lock the output directory
+    # for the whole invocation, including idle time and failure cleanup.
+    store_fd = os.open(inputs[2], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(store_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(
+                'Matrix publisher already owns this output directory'
+            ) from None
+        if args.once:
+            topics, local = publish(*inputs)
+            print(f'Projected topics: {topics}; interactive local bindings: {local}')
+        else:
+            serve(*inputs)
+    finally:
+        os.close(store_fd)
 
 
 if __name__ == '__main__':
