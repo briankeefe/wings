@@ -17,6 +17,8 @@ import {
 } from './channels-view.js';
 import {loadPushSettings} from './push-settings.js';
 import {
+  cachedTopicHistory,
+  clearMemoryHistory,
   clearTopicCache,
   pruneTopicCache,
   readTopicCache,
@@ -89,6 +91,7 @@ const taskSubmit = $('#topic-submit'),
   settings = $('#options');
 const keepHistory = $('#keep-topic-history');
 let cacheScope;
+const accountEvents = new BroadcastChannel('channels.account');
 const topicSettings = $('#topic-settings'),
   openTopicSettings = $('#open-topic-settings'),
   settingsTitle = $('#topic-settings-title');
@@ -939,11 +942,8 @@ async function refreshTopics() {
       const listing = await owner.client.listTopics();
       if (connection !== owner || owner.listDirty) continue;
       const previousUnread = current?.topic.unread;
-      const previousSize = topics.size;
-      const replacedTopic = listing.some(topic => !topics.has(topic.id));
+      const previous = topics;
       topics = new Map(listing.map(topic => [String(topic.id), topic]));
-      if (listing.length !== previousSize || replacedTopic)
-        pruneTopicCache(cacheScope, id => topics.has(id));
       syncUnreadBadge(listing);
       topicsNote = '';
       if (!backPending)
@@ -951,6 +951,7 @@ async function refreshTopics() {
       renderTopics();
       if (current?.topic.unread && current.topic.unread !== previousUnread)
         refreshCurrent();
+      updateHistoryQueue(owner, previous);
     }
   } catch {
     if (connection === owner) {
@@ -961,6 +962,118 @@ async function refreshTopics() {
     }
   } finally {
     owner.listing = false;
+    scheduleHistory(owner);
+  }
+}
+
+const warmLimit = 3;
+
+function updateHistoryQueue(owner, previous) {
+  const changed = [];
+  let bindingsChanged = !previous || previous.size !== topics.size;
+  for (const [id, topic] of topics) {
+    const old = previous?.get(id);
+    if (old?.historyTarget !== topic.historyTarget) bindingsChanged = true;
+    if (!topic.historyTarget?.startsWith('local-') || topic.running) continue;
+    if (
+      !old ||
+      old.historyTarget !== topic.historyTarget ||
+      old.recent !== topic.recent ||
+      old.running ||
+      (topic.unread && old.unread !== topic.unread)
+    )
+      changed.push(topic);
+  }
+  if (bindingsChanged)
+    pruneTopicCache(cacheScope, (id, entry) => {
+      const topic = topics.get(id);
+      return topic && entry.target === topic.historyTarget;
+    });
+  const priority = (a, b) =>
+    Number(Boolean(b.unread)) - Number(Boolean(a.unread)) ||
+    b.recent - a.recent;
+  owner.warmQueue = [
+    ...new Set([
+      ...changed.sort(priority).map(topic => topic.id),
+      ...owner.warmQueue
+    ])
+  ]
+    .filter(id => id !== current?.id && topics.has(id))
+    .slice(0, warmLimit);
+}
+
+function canWarm(owner) {
+  return (
+    connection === owner &&
+    phase === 'ready' &&
+    !document.hidden &&
+    navigator.onLine &&
+    !owner.reading
+  );
+}
+
+function scheduleHistory(owner) {
+  if (
+    !canWarm(owner) ||
+    owner.listing ||
+    owner.warming ||
+    owner.warmTimer ||
+    !owner.warmQueue.length
+  )
+    return;
+  owner.warmTimer = setTimeout(() => {
+    owner.warmTimer = undefined;
+    if (canWarm(owner) && !owner.listing) void warmHistory(owner);
+  }, 250);
+}
+
+async function warmHistory(owner) {
+  const id = owner.warmQueue.shift();
+  const topic = topics.get(id);
+  const scope = cacheScope;
+  const unchanged = () => {
+    const latest = topics.get(id);
+    return (
+      connection === owner &&
+      scope === cacheScope &&
+      id !== current?.id &&
+      !latest?.running &&
+      latest?.historyTarget === topic.historyTarget &&
+      latest.recent === topic.recent &&
+      (!latest.unread || latest.unread === topic.unread)
+    );
+  };
+  if (!topic || !unchanged()) {
+    scheduleHistory(owner);
+    return;
+  }
+  const canRead = () => canWarm(owner) && unchanged();
+  owner.warming = true;
+  try {
+    const history = await owner.client.prefetchTopic(
+      id,
+      topic.historyTarget,
+      cachedTopicHistory(scope, id),
+      canRead
+    );
+    if (history && canRead()) rememberTopicHistory(scope, id, history, true);
+    else if (history === null && canRead())
+      pruneTopicCache(scope, cachedId => cachedId !== id);
+    if (!canWarm(owner) && unchanged() && !owner.warmQueue.includes(id)) {
+      owner.warmQueue.unshift(id);
+      owner.warmQueue.length = Math.min(owner.warmQueue.length, warmLimit);
+    }
+  } catch (error) {
+    if (
+      connection === owner &&
+      ['not_found', 'topic_not_listed', 'binding_changed'].includes(
+        error.reason
+      )
+    )
+      pruneTopicCache(scope, cachedId => cachedId !== id);
+  } finally {
+    owner.warming = false;
+    scheduleHistory(owner);
   }
 }
 
@@ -1010,11 +1123,12 @@ async function readCurrent(owner) {
       target.dirty = false;
       try {
         const scope = cacheScope;
-        const cached = scope && readTopicCache(scope);
+        const entry = cachedTopicHistory(scope, target.id);
+        const useCache = entry || (scope && readTopicCache(scope));
         const snapshot = await owner.client.openTopic(
           target.topic.id,
-          cached && {
-            entry: cached.find(entry => entry?.id === target.id),
+          useCache && {
+            entry,
             paint(rows) {
               if (connection !== owner || current !== target) return;
               if (!rows) {
@@ -1026,7 +1140,7 @@ async function readCurrent(owner) {
                 target.snapshot ||
                 target.cachedHistory ||
                 target.scheduled !== undefined ||
-                !readTopicCache(scope)
+                cachedTopicHistory(scope, target.id)?.target !== entry.target
               )
                 return;
               target.cachedHistory = true;
@@ -1071,7 +1185,7 @@ async function readCurrent(owner) {
           stopRequested.delete(operationKey(target.id));
         if (target.fresh) reconcileDelivery(owner, target);
         if (target.fresh && !snapshot.busy && history)
-          rememberTopicHistory(scope, target.id, history);
+          rememberTopicHistory(scope, target.id, history, Boolean(entry));
         // A notification landing needs a settled snapshot before painting its target.
         if (target.scheduled === undefined || target.fresh) {
           // A new connection or a replay-gap remount catches up history without motion.
@@ -1125,6 +1239,7 @@ async function readCurrent(owner) {
     }
   } finally {
     owner.reading = false;
+    scheduleHistory(owner);
   }
 }
 function renderTopicMessages(target, live, settlingCache) {
@@ -1230,6 +1345,7 @@ function closeConnection() {
     current.fresh = false;
     current.liveHistory = false;
   }
+  clearTimeout(owner?.warmTimer);
   owner?.auth.abort();
   owner?.client?.disconnect();
   discardCachedHistory();
@@ -1263,6 +1379,7 @@ function clearAccount() {
   current = null;
   account = null;
   cacheScope = undefined;
+  clearMemoryHistory();
   $('#topic-cache').hidden = true;
   text($('#topic-cache-status'), '');
   registryKnown = false;
@@ -1296,6 +1413,7 @@ async function connect() {
     auth: new AbortController(),
     client: null,
     reading: false,
+    warmQueue: [],
     created: new Map()
   };
   connection = owner;
@@ -1385,7 +1503,6 @@ async function connect() {
     syncUnreadBadge(listing);
     for (const [id, topic] of owner.created) topics.set(id, topic);
     owner.created.clear();
-    pruneTopicCache(cacheScope, id => topics.has(id));
     registryKnown = true;
     topicsNote = '';
     phase = 'ready';
@@ -1394,6 +1511,8 @@ async function connect() {
     renderTopics();
     applyLocation();
     if (current && current === previous) refreshCurrent();
+    updateHistoryQueue(owner);
+    scheduleHistory(owner);
   } catch (error) {
     if (connection === owner && error.reason === 'profile_changed') {
       clearTopicCache();
@@ -1404,19 +1523,27 @@ async function connect() {
 }
 resume.onclick = refreshCurrent;
 $('#topics-resume').onclick = refreshTopics;
-// Stock streams events for mounted sessions only. Refresh untouched topics and
-// reconcile any missed events without mounting or reading their transcripts.
+// Stock streams events for mounted sessions only. Poll metadata to discover
+// changes in background topics without mounting them.
 // ponytail: one profile-wide snapshot every 5s in the foreground; use a stock
 // activity subscription instead if Hermes exposes one.
 setInterval(() => {
   if (!document.hidden && topics.size && !connection?.listing) refreshTopics();
 }, 5000);
 $('#account').addEventListener('submit', () => {
+  accountEvents.postMessage('signed-out');
   clearTopicCache();
   closeConnection();
   clearAccount();
   setUnreadBadge(0);
 });
+accountEvents.onmessage = ({data}) => {
+  if (data !== 'signed-out') return;
+  clearTopicCache();
+  clearAccount();
+  setUnreadBadge(0);
+  disconnected();
+};
 window.addEventListener('focus', () => {
   if (phase === 'disconnected') void connect();
   refreshTopics();
@@ -2091,6 +2218,8 @@ async function changeTopic(
       await client.setModel(id, family, effort, JSON.parse(previous), fence);
     } else if (kind === 'fresh') await client.freshTopic(id, fence);
     else return false;
+    if (account === actor && kind === 'fresh')
+      pruneTopicCache(cacheScope, cachedId => cachedId !== id);
     if (account === actor && kind === 'pin')
       notices.set(key, pinned ? 'Topic unpinned.' : 'Topic pinned.');
     return true;

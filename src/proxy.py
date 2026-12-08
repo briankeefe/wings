@@ -1098,6 +1098,7 @@ class Topics:
                 model_family=family,
                 reasoning_effort=effort,
                 emoji=emoji,
+                history_target=target,
                 running=target in running,
             )
             for root, title, source, pin, recent, event, count, instructions, family, effort, emoji, target in self.db.execute(

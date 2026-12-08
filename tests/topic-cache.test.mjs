@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
+  cachedTopicHistory,
+  clearMemoryHistory,
   clearTopicCache,
   pruneTopicCache,
   readTopicCache,
@@ -46,4 +48,28 @@ test('bounded cache evicts old topics and never restores another scope', t => {
   assert.equal(writeTopicCache('account B', []), false);
   assert.equal(clearTopicCache(), true);
   assert.equal(readTopicCache('account A'), null);
+
+  quota = Infinity;
+  t.after(clearMemoryHistory);
+  for (let i = 0; i < 9; i++)
+    rememberTopicHistory(
+      'account A',
+      i,
+      {target: 'original', preview: [{text: 'Prefetched'}], parts: []},
+      true
+    );
+  assert.equal(stored, undefined, 'Warming does not opt in to storage');
+  assert.equal(cachedTopicHistory('account A', 0), undefined);
+  assert.equal(
+    cachedTopicHistory('account A', 8).preview[0].text,
+    'Prefetched'
+  );
+  assert.equal(cachedTopicHistory('account B', 8), undefined);
+  pruneTopicCache(
+    'account A',
+    (id, entry) => id !== 8 && entry.target === 'original'
+  );
+  assert.equal(cachedTopicHistory('account A', 8), undefined);
+  clearMemoryHistory();
+  assert.equal(cachedTopicHistory('account A', 7), undefined);
 });
