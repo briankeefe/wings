@@ -638,6 +638,34 @@ dialog .scope-bar button:not(.primary) {
     color: var(--accent);
   }
 }
+
+/* Keep the live Topics list stationary and interactive under the departing Chat. */
+:root:active-view-transition-type(chat-return) {
+  view-transition-name: none;
+}
+:root:active-view-transition-type(chat-return) #app[data-page='chat'] {
+  view-transition-name: outgoing-chat;
+}
+:root:active-view-transition-type(chat-return)::view-transition {
+  overflow: clip;
+  pointer-events: none;
+}
+:root:active-view-transition-type(chat-return)::view-transition-group(
+    outgoing-chat
+  ) {
+  animation: none;
+}
+:root:active-view-transition-type(chat-return)::view-transition-old(
+    outgoing-chat
+  ) {
+  animation: chat-return 200ms cubic-bezier(0.25, 1, 0.5, 1) both;
+}
+@keyframes chat-return {
+  to {
+    transform: translateX(100%);
+  }
+}
+
 #app[data-page='topics'] .archive-arrow {
   display: none;
 }
