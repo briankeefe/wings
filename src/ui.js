@@ -805,6 +805,41 @@ app.addEventListener(
   true
 );
 
+const topicsMotion = matchMedia('(prefers-reduced-motion: no-preference)');
+let topicsReturn;
+
+function cancelTopicsReturn() {
+  topicsReturn?.skipTransition();
+  topicsReturn = null;
+}
+
+function canSlideToTopics() {
+  return (
+    compact.matches &&
+    topicsMotion.matches &&
+    document.startViewTransition &&
+    CSS.supports('selector(:active-view-transition-type(chat-return))')
+  );
+}
+
+function slideToTopics(update) {
+  if (!canSlideToTopics()) {
+    update();
+    return;
+  }
+  const transition = document.startViewTransition({
+    types: ['chat-return'],
+    update() {
+      // A newer navigation can supersede the return before capture completes.
+      if (topicsReturn === transition) update();
+    }
+  });
+  topicsReturn = transition;
+  void transition.finished.finally(() => {
+    if (topicsReturn === transition) topicsReturn = null;
+  });
+}
+
 function showRoute(id, focus = false) {
   const topic = topics.get(id);
   if ((current?.id ?? null) === id) {
@@ -814,6 +849,7 @@ function showRoute(id, focus = false) {
     }
     return;
   }
+  if (topic) cancelTopicsReturn();
   if (taskDialog.open) taskDialog.close();
   menu.hidePopover();
   closeTopicSettings(false);
@@ -892,6 +928,8 @@ function visit(id) {
   if (fromTopicSwitch) current.focusDraft = true;
 }
 window.addEventListener('popstate', () => {
+  const interrupted = topicsReturn && (current || location.hash !== topicsHash);
+  if (interrupted) cancelTopicsReturn();
   backPending = false;
   settingsBackPending = false;
   setTopicSwitch(false);
@@ -909,19 +947,34 @@ window.addEventListener('popstate', () => {
     void backFromTopicSettings();
     return;
   }
-  applyLocation(true);
-  if (!current) refreshTopics();
-  controls();
+  const update = () => {
+    applyLocation(true);
+    if (!current) refreshTopics();
+    controls();
+  };
+  if (
+    !interrupted &&
+    current &&
+    location.hash === topicsHash &&
+    topicSettings.hidden
+  )
+    slideToTopics(update);
+  else update();
 });
 topicsBack.onclick = () => {
-  if (!current || dismissWorkspace()) return;
-  // Render synchronously to make a second click harmless while Back is queued.
+  if (topicsReturn || backPending || !current || dismissWorkspace()) return;
   if (history.state?.channelsTopicsParent === true) {
     backPending = true;
+    // Let history restore its entry while Topics is still hidden.
     history.back();
-  } else history.replaceState(null, '', topicsHash);
-  showRoute(null, true);
-  if (!backPending) refreshTopics();
+    if (!canSlideToTopics()) showRoute(null, true);
+    return;
+  }
+  slideToTopics(() => {
+    history.replaceState(null, '', topicsHash);
+    showRoute(null, true);
+    refreshTopics();
+  });
 };
 
 function setUnreadBadge(count) {
