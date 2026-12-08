@@ -44,12 +44,8 @@
   --typing-dot-size: 3px;
   gap: 2px;
 }
-#topics-rows-state[aria-busy='true'] :is(.running-mark, .background-mark) {
+#topics-rows-state[aria-busy='true'] .running-mark {
   display: none;
-}
-.background-mark {
-  display: grid;
-  place-items: center;
 }
 .topic-status-slot {
   display: grid;

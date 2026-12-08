@@ -513,12 +513,8 @@ body:has(dialog[open]) #typing-indicator {
   gap: 6px;
   padding-block: 4px;
   font: 400 0.8125rem/1.4 var(--sans);
-}
-.background-mark,
-#background-status {
   color: var(--muted);
 }
-.background-work-icon,
 #background-status:not(:empty)::before {
   content: '';
   display: block;

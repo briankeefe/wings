@@ -18,7 +18,6 @@ await run('background-work', async ({page, context}) => {
   const chatStatus = page.locator('#background-status');
   const row = name =>
     page.locator('#topic-rows button').filter({hasText: name});
-  const marker = name => row(name).locator('.background-mark:not([hidden])');
   const back = button(page, 'Back to Topics');
   await createTopic(page, 'Unrelated notes');
   await createTopic(page, 'Survey notes');
@@ -28,7 +27,6 @@ await run('background-work', async ({page, context}) => {
   await button(page, 'Send').click();
   await button(page, 'Steer').waitFor();
   assert.equal(await chatStatus.textContent(), '');
-  assert.equal(await marker('Survey notes').count(), 0);
 
   await release('release-reply');
   await status(page, 'Ready');
@@ -39,12 +37,21 @@ await run('background-work', async ({page, context}) => {
   await draft(page).fill('');
 
   if (await back.isVisible()) await back.click();
-  await marker('Survey notes').waitFor();
-  assert.equal(await marker('Unrelated notes').count(), 0);
+  assert.equal(
+    await page
+      .getByRole('navigation', {name: 'Topics'})
+      .getByText('Background work running')
+      .count(),
+    0
+  );
   assert.equal(
     await row('Survey notes').locator('.pin-mark:not([hidden])').count(),
     1
   );
+  await row('Unrelated notes').click();
+  await status(page, 'Ready');
+  assert.equal(await chatStatus.textContent(), '');
+  if (await back.isVisible()) await back.click();
   await row('Survey notes').click();
   await status(page, 'Ready');
   await button(page, 'Topic actions').click();
@@ -61,6 +68,4 @@ await run('background-work', async ({page, context}) => {
     async () => (await chatStatus.textContent()) === '',
     'A settled worker still shows in Chat'
   );
-  if (await back.isVisible()) await back.click();
-  await marker('Survey notes').waitFor({state: 'detached'});
 });
