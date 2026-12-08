@@ -44,6 +44,7 @@ SUITES += (
     'internal-transcript',
     'topic-cache',
     'live-reply',
+    'fast-switch-unread',
 )
 
 
@@ -137,6 +138,33 @@ for path, colors in zip(sys.argv[1:], (
                     gate.set()
                     self.send_response(204)
                     self.end_headers()
+                    return
+                if suite == 'fast-switch-unread' and self.path in (
+                    '/project',
+                    '/publish',
+                ):
+                    # Run the real metadata projection, not a seeded unread entry.
+                    snapshot = subprocess.check_output(
+                        [
+                            python,
+                            '-IB',
+                            ROOT / 'src/matrix_projection.py',
+                            '--project',
+                            profile,
+                        ]
+                    )
+                    if self.path == '/publish':
+                        temporary = index.with_suffix('.next')
+                        temporary.write_bytes(snapshot)
+                        temporary.replace(index)
+                    body = json.dumps(
+                        [row[1] for row in json.loads(snapshot)['replies']]
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 if self.path == '/wait-late':
                     self.send_response(204 if late_started.wait(12) else 504)
@@ -407,6 +435,12 @@ for path, colors in zip(sys.argv[1:], (
                     reply = ''.join(chunks)
                 if suite == 'live-reply' and 'Seed reading history' in last_user:
                     reply = 'Reading history.\n\n' + 'An older note.\n' * 75
+                if suite == 'fast-switch-unread':
+                    if not release_reply.wait(30):
+                        self.send_error(504, 'Browser did not release the reply')
+                        return
+                    release_reply.clear()
+                    reply = 'The survey reply is ready.'
                 base = {'id': 'fixture-reply', 'created': 1, 'model': 'fixture-model'}
                 message = {'role': 'assistant', 'content': reply}
                 finish_reason = 'stop'
@@ -743,6 +777,12 @@ server.run()'''
                 ):
                     raise RuntimeError('Disposable stock Webapp did not start')
                 time.sleep(0.1)
+            if suite == 'fast-switch-unread':
+                # Stock initially writes the enabled-platform directory; supply a
+                # synthetic empty Telegram directory without enabling Telegram.
+                (profile / 'channel_directory.json').write_text(
+                    '{"platforms":{"telegram":[]}}'
+                )
             if suite in ('internal-transcript', 'topic-cache'):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
                     registry.execute(

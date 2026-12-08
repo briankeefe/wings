@@ -38,13 +38,31 @@ Run `PYTHONPATH=src:scripts python3 -B -m unittest discover -s tests -p test_dep
 
 Wings identifies imported topics by `(chat_id, thread_id)`. Refreshing the source doesn't duplicate topics, overwrite custom names, or remove linked conversations that are no longer eligible. Each seeded topic has its own native Wings conversation; Wings doesn't contact Telegram or serve its history.
 
-`python3 -IB src/matrix_projection.py --dry-run /opt/data` prints counts and approved fallback samples. The private service refreshes metadata every minute. A source outage pauses new imports without hiding existing topics. Poseidon's Matrix publisher uses a separate pinned release; the app rollout does not upgrade it. Retain that release while the publisher uses it.
+`python3 -IB src/matrix_projection.py --dry-run /opt/data` prints counts and approved fallback samples. A source outage pauses new imports without hiding existing topics.
+
+### Roll out the Poseidon publisher separately
+
+The [versioned publisher](../scripts/matrix_publisher.py) waits 15 seconds after each projection, down from the deployed host helper's 60 seconds. It runs at most one isolated Docker worker at a time and atomically replaces the existing version 2 index. Wings still checks for changes every five seconds in a visible tab and every 15 seconds from the proxy. Publishing earlier shortens both badge and push latency; it does not change how reads or alerts are deduplicated.
+
+The app-only rollout does not repin `ExecStartPost`. After the verified app release is staged, take `.release.lock`, save the effective `50-channels-release.conf`, and retain the old helper, projector, and pinned Docker image for rollback. Verify no stale `wings-matrix-projection` container is holding the worker name. Run the new publisher with `--once` and a disposable private `--store` first, using the same installed immutable Docker image ID, and check only schema, freshness, and projected counts. Do not run a second publisher against the serving index.
+
+Replace only the publisher helper in the existing `ExecStartPost` shell wrapper, preserving its background launch, projector pin, and other commands. At the observed Poseidon pin, that invocation is:
+
+```sh
+/usr/bin/python3 -IB /opt/channels-tailnet-8451/releases/<verified-sha>/scripts/matrix_publisher.py \
+  /opt/channels-tailnet-8451/releases/b1fbb181089938063dd4c22b4815d2473847abd4/matrix_projection.py \
+  --profile /home/brian/hermes-docker/state \
+  --store /opt/channels-tailnet-8451/native-index \
+  --image <existing-sha256-image-id>
+```
+
+Reload systemd and restart `channels-tailnet-8451.service`. Verify the private app stays healthy, the approved app mount and push settings are unchanged, and at least two successive snapshots arrive about 15 seconds plus the worker runtime apart. Check cycle time and Docker load; restore the saved drop-in, reload, restart, and verify the previous cadence if freshness or host load regresses. Neither rollout nor rollback restores SQLite, changes Hermes, or sends a test notification to an existing device.
 
 ## Web Push
 
-Run the private Matrix publisher with the current `src/matrix_projection.py`. Install `pywebpush==2.2.0` in the proxy Python environment and start Wings with `--push-config /private/push.json` alongside `--matrix-index`. The JSON file contains `private_key` (a persistent URL-safe unpadded P-256 private scalar) and `subject` (your contact as a `mailto:` URI). Keep the file private and back up the key. Changing it requires devices to subscribe again.
+Use a reply-capable Matrix projection. Install `pywebpush==2.2.0` in the proxy Python environment and start Wings with `--push-config /private/push.json` alongside `--matrix-index`. The JSON file contains `private_key` (a persistent URL-safe unpadded P-256 private scalar) and `subject` (your contact as a `mailto:` URI). Keep the file private and back up the key. Changing it requires devices to subscribe again.
 
-In App settings > Notifications, enable Scheduled results or New replies separately on each device. The sender checks exact Wings bindings, contacts only allowlisted browser push providers, skips activity from before opt-in, and expires events after 15 minutes. The publisher and sender poll independently, so delivery can lag or miss events. Web Push does not change Hermes scheduling or Telegram delivery. A job configured with `deliver: origin` keeps its original destination after Start fresh.
+In App settings > Notifications, enable Scheduled results or New replies separately on each device. The sender checks exact Wings bindings, contacts only allowlisted browser push providers, skips activity from before opt-in, and expires events after 15 minutes. The sender checks the index every 15 seconds independently of the publisher. A device with New replies off gets no reply push even when Wings shows an unread badge. Web Push does not change Hermes scheduling or Telegram delivery. A job configured with `deliver: origin` keeps its original destination after Start fresh.
 
 Push needs a secure browser context. Use [Tailscale HTTPS](../README.md#private-access-over-tailscale) on remote devices. On iOS/iPadOS 16.4+, use Safari's Add to Home Screen and launch from that icon. Enable Badges in system notification settings to show the total unread count. The browser and OS decide when to deliver alerts. Where supported, Mark as read only clears the count if the alert matches the latest unread event; dismissing the alert does not clear it.
 
