@@ -1,9 +1,10 @@
 const section = document.querySelector('#notifications');
 const switches = section.querySelectorAll('[role="switch"]');
 const status = document.querySelector('#notification-status');
-const off = {scheduled: false, replies: false};
+const off = {scheduled: false, replies: false, previews: false};
 let registration,
   publicKey,
+  previewAvailable = false,
   settings = off,
   busy = false;
 
@@ -20,13 +21,33 @@ async function request(action, subscription) {
   return response.json();
 }
 
+export function clearPreviews() {
+  const clear = worker => worker?.active?.postMessage('clear-previews');
+  if (registration) clear(registration);
+  else
+    navigator.serviceWorker
+      ?.getRegistration()
+      .then(clear)
+      .catch(() => {});
+}
+
 function paint(message = '') {
   const denied = window.Notification?.permission === 'denied';
+  const showPreviews = previewAvailable || settings.previews;
+  const canPreview =
+    previewAvailable && (settings.replies || settings.scheduled);
+  document.querySelector('#notification-previews-label').hidden = !showPreviews;
+  document.querySelector('#notification-note').textContent = showPreviews
+    ? 'Previews can show message text on this device’s lock screen.'
+    : 'Alerts don’t include message or report text.';
   for (const control of switches) {
-    const enabled = settings[control.dataset.kind];
+    const enabled = !!settings[control.dataset.kind];
+    const preview = control.dataset.kind === 'previews';
+    if (preview) control.hidden = !showPreviews;
+    control.disabled =
+      !registration || (!enabled && (denied || (preview && !canPreview)));
     control.setAttribute('aria-checked', String(enabled));
-    control.setAttribute('aria-disabled', String(busy));
-    control.disabled = !registration || (!enabled && denied);
+    control.setAttribute('aria-disabled', String(busy || control.disabled));
   }
   status.textContent =
     message ||
@@ -42,6 +63,7 @@ export async function loadPushSettings() {
     const configuration = await request('key');
     section.hidden = !configuration;
     if (!configuration) return;
+    previewAvailable = configuration.previewAvailable === true;
     if (
       !(
         'serviceWorker' in navigator &&
@@ -84,6 +106,8 @@ for (const control of switches)
     let error = '';
     try {
       let sub = await registration.pushManager.getSubscription();
+      if (!sub && kind === 'previews')
+        throw new Error('Subscription unavailable');
       if (!sub && enabled) {
         sub = await registration.pushManager.subscribe({
           applicationServerKey: publicKey,
@@ -93,6 +117,7 @@ for (const control of switches)
       settings = sub
         ? await request('set', {...sub.toJSON(), kind, enabled})
         : off;
+      if (!enabled) clearPreviews();
       if (sub && !settings.scheduled && !settings.replies)
         await sub.unsubscribe();
     } catch {

@@ -184,6 +184,9 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
   grid-column: 1/-1;
   margin: 0;
 }
+#notifications #notification-note {
+  max-width: 50ch;
+}
 .notification-label {
   align-self: center;
   color: var(--text);

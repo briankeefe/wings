@@ -15,7 +15,7 @@ import {
   revealScheduled,
   setWorkspaceTopicName
 } from './channels-view.js';
-import {loadPushSettings} from './push-settings.js';
+import {clearPreviews, loadPushSettings} from './push-settings.js';
 import {
   cachedTopicHistory,
   clearMemoryHistory,
@@ -1399,6 +1399,7 @@ function disconnected() {
   retryDelay = Math.min(30000, retryDelay * 2);
 }
 function clearAccount() {
+  clearPreviews();
   menu.hidePopover();
   if (taskDialog.open) taskDialog.close();
   closeTopicSettings(false);

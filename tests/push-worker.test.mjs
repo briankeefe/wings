@@ -20,6 +20,11 @@ function worker({actions = 0, badges = false} = {}) {
   let response = new Response('{}');
   runInNewContext(script, {
     AbortSignal,
+    atob,
+    btoa,
+    crypto,
+    TextEncoder,
+    TextDecoder,
     URL,
     Notification: {maxActions: actions},
     navigator: badges ? {setAppBadge: async count => counts.push(count)} : {},
@@ -34,6 +39,7 @@ function worker({actions = 0, badges = false} = {}) {
         handlers[name] = handler;
       },
       registration: {
+        getNotifications: async () => shown,
         showNotification: async (title, options) =>
           shown.push({title, ...options})
       }
@@ -134,4 +140,51 @@ test('badge uses server totals, clears at zero, and never prevents showing the a
     notification: {data: shown[0].data, close() {}}
   });
   assert.deepEqual(opened, [`https://channels.example/#/chat/${topic}`]);
+});
+
+test('only an authenticated excerpt for this delivery can replace the generic body', async () => {
+  const {shown, requests, push, respond, dispatch} = worker();
+  const secret = crypto.getRandomValues(new Uint8Array(16));
+  const preview = Buffer.from(secret).toString('base64');
+  const key = await crypto.subtle.importKey('raw', secret, 'AES-GCM', false, [
+    'encrypt'
+  ]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const text = 'Clouds clearing by noon.';
+  const encrypted = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: new TextEncoder().encode(`${topic}:${scheduled}`)
+    },
+    key,
+    new TextEncoder().encode(text)
+  );
+  const ciphertext = Buffer.concat([iv, Buffer.from(encrypted)]).toString(
+    'base64'
+  );
+  respond(Response.json({ciphertext}));
+  await push({event: scheduled, preview});
+  assert.equal(shown[0].body, text);
+  assert.equal(shown[0].data.event, scheduled);
+  assert.equal(shown[0].tag, `scheduled:${topic}`);
+  assert.equal(requests[0].action, 'preview');
+  assert.ok(!JSON.stringify(requests).includes(preview));
+  assert.ok(!JSON.stringify(shown[0].data).includes(text));
+  respond(Response.json({ciphertext}));
+  await push({event: reply, preview});
+  respond(new Response(null, {status: 401}));
+  await push({event: scheduled, preview});
+  respond(new TypeError('offline'));
+  await push({event: reply, preview});
+  await push({test: true, preview});
+  assert.equal(requests.length, 4);
+  assert.deepEqual(
+    shown.slice(1).map(n => n.body),
+    ['New message', 'New scheduled result', 'New message', 'Test notification']
+  );
+  const closed = [];
+  for (const n of shown) n.close = () => closed.push(n.tag);
+  await dispatch('message', {data: 'clear-previews'});
+  assert.deepEqual(closed, [`scheduled:${topic}`]);
 });

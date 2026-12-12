@@ -1,4 +1,7 @@
+import asyncio
 import base64
+from contextlib import closing
+import hashlib
 import json
 import sqlite3
 import time
@@ -11,11 +14,13 @@ from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from py_vapid import Vapid
 from requests import Response
 
 from channels_push import Push
 from matrix_projection import _cron_notes, _reply_activity
+from notification_preview import _lookup
 from proxy import ChannelSocket, Topics, application
 
 
@@ -344,6 +349,19 @@ class PushTest(IsolatedAsyncioTestCase):
                     )
 
                 self.assertEqual((await request('unread-count', {})).status, 401)
+                self.assertEqual((await request('preview', {})).status, 401)
+                self.assertEqual(
+                    (
+                        await request(
+                            'preview', {**auth, 'Origin': 'https://other.localhost'}
+                        )
+                    ).status,
+                    403,
+                )
+                self.assertFalse(await (await request('preview')).json())
+                self.assertFalse(
+                    (await (await request('key')).json())['previewAvailable']
+                )
                 self.assertEqual(
                     (
                         await request('mark-read', {}, topic=first, event='reply:2')
@@ -391,3 +409,190 @@ class PushTest(IsolatedAsyncioTestCase):
                 self.assertEqual(
                     await (await request('unread-count')).json(), {'unreadCount': 0}
                 )
+
+
+SID = 'local-' + 'a' * 64
+OTHER = 'local-' + 'b' * 64
+ADMISSION = 'c' * 32
+
+
+class PreviewTest(IsolatedAsyncioTestCase):
+    def test_only_the_exact_visible_persisted_event(self):
+        with (
+            TemporaryDirectory() as path,
+            closing(sqlite3.connect(Path(path) / 'state.db')) as db,
+        ):
+            profile = Path(path)
+            db.execute(
+                '''CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,role,content,
+                timestamp,display_kind,display_metadata,active DEFAULT 1,compacted DEFAULT 0,
+                _compressed_summary DEFAULT 0,tool_calls,tool_name,tool_call_id)'''
+            )
+            stamp = time.time() - 1
+            insert = '''INSERT INTO messages(session_id,timestamp,role,content,display_kind,
+                        display_metadata) VALUES(?,?,?,?,?,?)'''
+            identity = json.dumps(['cron', 'agent:main:local:dm:' + SID, 'd' * 32])
+            metadata = json.dumps(
+                {'completion_note': [identity], 'completion_admission': ADMISSION}
+            )
+            note = (
+                SID,
+                stamp,
+                'user',
+                'Report\nready',
+                'internal_notification',
+                metadata,
+            )
+            with db:
+                db.executemany(
+                    insert,
+                    [
+                        (SID, stamp, 'assistant', '**First**\nline', None, None),
+                        (SID, stamp, 'assistant', 'Second', None, None),
+                        note,
+                        (OTHER, stamp, 'assistant', 'Wrong topic', None, None),
+                    ],
+                )
+            self.assertEqual(_lookup(profile, SID, 'reply:1', stamp), 'First line')
+            self.assertEqual(_lookup(profile, SID, ADMISSION, stamp), 'Report ready')
+            for event in ('reply:3', 'reply:4', 'reply:0', 'reply:9', 'e' * 32):
+                self.assertFalse(_lookup(profile, SID, event, stamp))
+            for event in ('reply:1', ADMISSION):
+                self.assertFalse(_lookup(profile, SID, event, stamp + 0.01))
+                self.assertFalse(_lookup(profile, OTHER, event, stamp))
+            with db:
+                db.execute(insert, note)
+            self.assertFalse(_lookup(profile, SID, ADMISSION, stamp))
+            for column, value in [
+                ('active', 0),
+                ('tool_calls', '[]'),
+                ('display_kind', 'hidden'),
+                ('content', '\x00json:[1,2]'),
+                ('content', '[SILENT]'),
+                ('content', 'MEDIA: /tmp/private'),
+                ('content', 'a\u202eb'),
+            ]:
+                db.execute(f'UPDATE messages SET {column}=? WHERE id=1', (value,))
+                db.commit()
+                self.assertFalse(_lookup(profile, SID, 'reply:1', stamp), column)
+                with db:
+                    db.execute('''UPDATE messages SET active=1,tool_calls=NULL,
+                                display_kind=NULL,content='First' WHERE id=1''')
+            with db:
+                db.execute('UPDATE messages SET content=? WHERE id=1', ('x' * 200,))
+            self.assertEqual(_lookup(profile, SID, 'reply:1', stamp), 'x' * 139 + '…')
+
+    async def test_delivery_cannot_follow_a_rebound_topic_or_revoked_consent(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name)
+        topics = Topics(path / 'links.sqlite', None, path)
+        self.addCleanup(topics.close)
+        topic = topics.create('Weather', 'fixture')['session_id']
+        with topics.db:
+            topics.db.execute('INSERT INTO segments VALUES (?,?,0)', (topic, SID))
+        topics.matrix = SimpleNamespace(refresh=lambda: True, cron=[], replies=[])
+        key = Vapid()
+        key.generate_keys()
+        private = key.private_key.private_numbers().private_value.to_bytes(32, 'big')
+        push = Push(
+            topics,
+            {'private_key': encode(private), 'subject': 'mailto:owner@example.org'},
+            path / 'preview.sock',
+        )
+        sub = {
+            'endpoint': 'https://fcm.googleapis.com/test',
+            'keys': {'auth': encode(b'x' * 16), 'p256dh': push.public},
+        }
+
+        def set_pref(kind, enabled=True):
+            return push.status(
+                dict(sub, action='set', kind=kind, enabled=enabled), 'owner'
+            )
+
+        calls = []
+
+        async def lookup(reader, writer):
+            calls.append(json.loads(await reader.readline()))
+            writer.write(b'Synthetic result\n')
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_unix_server(lookup, push.preview_socket)
+        self.addCleanup(server.close)
+        push.preview_socket.chmod(0o600)
+        stamp = time.time() - 1
+        with patch('channels_push.time.time', return_value=stamp - 3):
+            self.assertFalse(set_pref('replies')['previews'])
+            set_pref('scheduled')
+        before = stamp - 2
+        with patch('channels_push.time.time', return_value=stamp - 1):
+            self.assertTrue(set_pref('previews')['previews'])
+        topics.matrix.replies = [(SID, 'reply:2', stamp), (SID, 'reply:1', before)]
+        topics.matrix.cron = [(SID, ADMISSION, stamp)]
+        sent = {}
+        response_code = 201
+
+        def send(_sub, data, **kwargs):
+            item = json.loads(data)
+            sent[item['event']] = item
+            return SimpleNamespace(status_code=response_code)
+
+        push.webpush = send
+        await push.dispatch()
+        self.assertEqual(sent['reply:1'], {'topic': topic, 'event': 'reply:1'})
+        self.assertNotIn('Synthetic result', json.dumps(sent))
+
+        async def owner():
+            return 'owner'
+
+        def request(event):
+            secret = base64.b64decode(sent[event]['preview'])
+            delivery = base64.b64encode(hashlib.sha256(secret).digest()).decode()
+            return dict(action='preview', delivery=delivery, topic=topic, event=event)
+
+        reply = request('reply:2')
+        for change in ({'topic': OTHER}, {'event': ADMISSION}, {'delivery': 'wrong'}):
+            self.assertFalse(await push._preview({**reply, **change}, 'owner', owner))
+        self.assertFalse(await push._preview(reply, 'other', owner))
+        with patch('channels_push.time.time', return_value=stamp + 900):
+            self.assertFalse(await push._preview(reply, 'owner', owner))
+        with patch.object(topics.matrix, 'refresh', return_value=False):
+            self.assertFalse(await push._preview(reply, 'owner', owner))
+        topics.matrix.replies.append((OTHER, 'reply:2', stamp))
+        self.assertFalse(await push._preview(reply, 'owner', owner))
+        topics.matrix.replies.pop()
+        self.assertEqual(calls, [])
+        result = await push._preview(reply, 'owner', owner)
+        self.assertEqual(calls, [[SID, 'reply:2', stamp]])
+        self.assertEqual(set(result), {'ciphertext'})
+        raw = base64.b64decode(result['ciphertext'])
+        key = base64.b64decode(sent['reply:2']['preview'])
+        self.assertEqual(
+            AESGCM(key).decrypt(raw[:12], raw[12:], f'{topic}:reply:2'.encode()),
+            b'Synthetic result',
+        )
+        self.assertFalse(await push._preview(reply, 'owner', owner))
+
+        async def rotate():
+            with topics.db:
+                topics.db.execute('INSERT INTO segments VALUES (?,?,1)', (topic, OTHER))
+            return 'owner'
+
+        cron = request(ADMISSION)
+        self.assertFalse(await push._preview(cron, 'owner', rotate))
+        self.assertEqual(calls[-1], [SID, ADMISSION, stamp])
+        topics.matrix.replies = [(OTHER, 'reply:3', time.time())]
+        await push.dispatch()
+        late = request('reply:3')
+        set_pref('previews', False)
+        self.assertFalse(await push._preview(late, 'owner', owner))
+        set_pref('previews')
+        self.assertFalse(await push._preview(late, 'owner', owner))
+        response_code = 503
+        topics.matrix.replies = [(OTHER, 'reply:4', time.time())]
+        await push.dispatch()
+        self.assertFalse(await push._preview(request('reply:4'), 'owner', owner))
+        set_pref('scheduled', False)
+        self.assertFalse(set_pref('replies', False)['previews'])
+        self.assertFalse(set_pref('replies')['previews'])

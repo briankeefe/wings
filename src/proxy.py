@@ -2009,7 +2009,14 @@ def application(
             )  # The read-only release is trusted; -I still ignores user paths.
             from channels_push import Push
 
-            notifications = Push(topics, json.loads(push_config.read_bytes()))
+            preview_socket = (
+                matrix.with_name('preview.sock')
+                if matrix and public.scheme == 'https'
+                else None
+            )
+            notifications = Push(
+                topics, json.loads(push_config.read_bytes()), preview_socket
+            )
         trace = TraceConfig()
         trace.on_request_redirect.append(no_redirect)
         async with ClientSession(
@@ -2090,14 +2097,23 @@ def application(
                 if req.method == 'POST' and path == '/api/notifications':
                     if not notifications:
                         raise web.HTTPNotFound()
-                    async with client.get(
-                        upstream + '/api/auth/me',
-                        headers=headers,
-                        allow_redirects=False,
-                    ) as auth:
-                        if auth.status != 200 or not (await auth.json()).get('user_id'):
+
+                    async def account():
+                        async with client.get(
+                            upstream + '/api/auth/me',
+                            headers=headers,
+                            allow_redirects=False,
+                        ) as auth:
+                            if auth.status != 200:
+                                raise web.HTTPUnauthorized()
+                            identity = await auth.json()
+                        if not identity.get('user_id'):
                             raise web.HTTPUnauthorized()
-                    return await notifications.handle(req)
+                        return json.dumps(
+                            [identity.get(k) for k in ('provider', 'org_id', 'user_id')]
+                        )
+
+                    return await notifications.handle(req, account)
                 if req.method == 'POST' and (upload := IMAGE_UPLOAD.fullmatch(path)):
                     return await topics.images.upload(
                         req, client, upstream, headers, *upload.groups()

@@ -7,6 +7,7 @@ function request(body) {
     method: 'POST',
     credentials: 'same-origin',
     cache: 'no-store',
+    redirect: 'error',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(8000)
@@ -25,6 +26,74 @@ async function updateBadge() {
 // Push delivery must not wait for every existing app tab to close after an update.
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 
+let previewEpoch = 0;
+
+async function closePreviews() {
+  for (const card of await self.registration.getNotifications())
+    if (card.data?.preview) card.close();
+}
+
+self.addEventListener('message', event => {
+  if (event.data !== 'clear-previews') return;
+  previewEpoch++;
+  event.waitUntil(closePreviews());
+});
+
+const decode = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
+
+async function excerpt({topic, event, preview}) {
+  if (typeof preview !== 'string' || preview.length !== 24) return;
+  const secret = decode(preview);
+  const hash = await crypto.subtle.digest('SHA-256', secret);
+  const response = await request({
+    action: 'preview',
+    topic,
+    event,
+    delivery: btoa(String.fromCharCode(...new Uint8Array(hash)))
+  });
+  if (!response.ok) return;
+  const {ciphertext} = await response.json();
+  if (!ciphertext) return;
+  const bytes = decode(ciphertext);
+  const key = await crypto.subtle.importKey('raw', secret, 'AES-GCM', false, [
+    'decrypt'
+  ]);
+  const plaintext = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: bytes.subarray(0, 12),
+      additionalData: new TextEncoder().encode(`${topic}:${event}`)
+    },
+    key,
+    bytes.subarray(12)
+  );
+  return new TextDecoder('utf-8', {fatal: true}).decode(plaintext);
+}
+
+async function show(item, reply, test) {
+  const epoch = previewEpoch;
+  const text = !test && (await excerpt(item).catch(() => null));
+  const data = {topic: item.topic, event: item.event};
+  if (text && epoch === previewEpoch) data.preview = true;
+  await self.registration.showNotification('Wings', {
+    body: data.preview
+      ? text
+      : test
+        ? 'Test notification'
+        : reply
+          ? 'New message'
+          : 'New scheduled result',
+    icon: '/channels-icon-192.png',
+    tag: reply ? `${item.topic}:${item.event}` : `scheduled:${item.topic}`,
+    data,
+    actions:
+      !test && Notification.maxActions > 0
+        ? [{action: 'mark-read', title: 'Mark as read'}]
+        : []
+  });
+  if (data.preview && epoch !== previewEpoch) await closePreviews();
+}
+
 self.addEventListener('push', event => {
   let item;
   try {
@@ -41,20 +110,7 @@ self.addEventListener('push', event => {
   )
     return;
   const test = item.test === true;
-  const shown = self.registration.showNotification('Wings', {
-    body: reply
-      ? 'New message'
-      : test
-        ? 'Test notification'
-        : 'New scheduled result',
-    icon: '/channels-icon-192.png',
-    tag: reply ? `${item.topic}:${item.event}` : `scheduled:${item.topic}`,
-    data: {topic: item.topic, event: item.event},
-    actions:
-      !test && Notification.maxActions > 0
-        ? [{action: 'mark-read', title: 'Mark as read'}]
-        : []
-  });
+  const shown = show(item, reply, test);
   event.waitUntil(
     !test && 'setAppBadge' in navigator
       ? Promise.all([shown, updateBadge().catch(() => {})])
