@@ -68,6 +68,60 @@ Push needs a secure browser context. Use [Tailscale HTTPS](../README.md#private-
 
 From the repository root, run `PYTHONPATH=src:scripts python3 -B -m unittest discover -s tests -p test_channels_push.py` in the proxy environment and `node --test tests/push-worker.test.mjs`. Check notification buttons and Home Screen badges on physical Android and iOS devices.
 
+### Optional message previews
+
+With the separate reader installed, enable at least one alert and then **Message previews** in App settings on each device. Existing devices stay generic. Anyone who can see the lock screen or notification history may see the excerpt. Turning off previews, turning off alerts or signing out asks the browser to close preview cards; it cannot retract text already seen or retained by the OS. Test alerts never include a preview.
+
+Reloading, navigating away or closing a tab leaves posted cards alone. A confirmed account or profile change clears previews. For scheduled results, Wings previews only the report, not the stock cron job name, ID or management footer. A malformed wrapper or result over 64 KiB stays generic.
+
+The publisher and version 2 index are unchanged. Only for an opted-in subscription, the encrypted Web Push trigger adds a random 16-byte `preview` key (base64) to the topic and event IDs, never text. The proxy arms a one-use, in-memory delivery before provider I/O and drops it on failure or restart. The worker POSTs `action: preview`, `topic`, `event` and `delivery` (base64 SHA-256 of the key) to the same-origin HTTPS `/api/notifications`. No query parameters. The proxy checks stock cookie identity (provider, organization, user), device and category cutoffs, one fresh projected event, and the current topic binding before and after lookup. The 15-minute deadline runs from the event, not dispatch. Only the triggering worker has the key to open `ciphertext` (base64 of a 12-byte nonce and AES-128-GCM ciphertext with tag, UTF-8 `topic:event` as associated data). This also protects the loopback hop behind TLS termination. Responses are `no-store`. A missing, stale, ambiguous, revoked or unsafe result, an old client or a timeout leaves the generic alert.
+
+**Private IPC.** The proxy looks for `preview.sock` beside the configured index, in the same read-only directory mount. It must be a mode `0600` Unix stream socket owned by the proxy UID. Keep this directory private and writable only by trusted operators and the publisher. The trusted proxy alone authorizes deliveries. Each accepted connection runs [one reader](../src/notification_preview.py), which checks Linux `SO_PEERCRED` against the configured proxy host UID. One newline-terminated JSON array `[local_session_id, event_id, timestamp_seconds]` (at most 256 bytes including LF), no paths, credentials or caller-selected profile. The only response is one UTF-8 line (at most 140 characters plus LF), or EOF on refusal. The reader checks the exact active assistant row or unique persisted local cron completion admission in a read-only SQLite snapshot. No transcript scan for a substitute, text in the index, response logs, or network listener.
+
+**Separate Linux rollout, not part of `deploy_poseidon.py`.** Get explicit component approval. Keep the previous app SHA and save any previous socket/service units under the release lock. Verify the app's host UID, the non-root database reader UID, the read-only index mount, and that the profile is the same one used by the pinned projector. Stop if any mapping or the isolation below cannot be verified. After staging verified `main`, install these systemd units with the placeholders replaced. Pin the reader to that exact release independently of the app. The existing publisher, Docker image, Hermes, VAPID config and app mounts do not change.
+
+```ini
+# wings-preview.socket
+[Socket]
+ListenStream=/opt/channels-tailnet-8451/native-index/preview.sock
+Accept=yes
+SocketMode=0600
+SocketUser=<proxy-host-uid>
+RemoveOnStop=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target
+```
+
+```ini
+# wings-preview@.service
+[Service]
+User=<non-root-reader-uid>
+ExecStart=/usr/bin/python3 -IB /app/notification_preview.py /opt/data <proxy-host-uid>
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+RuntimeMaxSec=5
+LimitCORE=0
+MemoryMax=96M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/:ro
+BindReadOnlyPaths=/usr /lib -/lib64
+BindReadOnlyPaths=/opt/channels-tailnet-8451/releases/<verified-sha>/src:/app
+BindReadOnlyPaths=/home/brian/hermes-docker/state/state.db:/opt/data/state.db
+BindReadOnlyPaths=-/home/brian/hermes-docker/state/state.db-wal:/opt/data/state.db-wal
+BindReadOnlyPaths=-/home/brian/hermes-docker/state/state.db-shm:/opt/data/state.db-shm
+```
+
+First run `systemd-analyze verify` and stage both units against a private disposable profile and index directory. Verify the sandbox, eligible and denied requests, unread and click behavior, and generic fallback with the socket stopped. Then `systemctl daemon-reload` and `systemctl enable --now wings-preview.socket`. Check ownership and mode, signed-out refusal and Settings availability without reading live messages or sending to existing devices. Never log socket traffic, keys, request bodies or response bytes.
+
+**Rollback:** `systemctl disable --now wings-preview.socket`, stop any active `wings-preview@*.service` instances and verify the socket was removed. Restore the saved units (or remove the newly installed units), reload systemd, and verify generic alerts on a test device. For an app regression also follow the app rollback above. No SQLite restore or publisher rollback is needed. Stored opt-ins survive a service outage; a later restart still requires a fresh eligible event.
+
 ## Provider coverage and limits
 
 Wings queries stock `model.options` with `explicit_only: true`. It shows families from authenticated native provider rows and picks the first matching model Hermes doesn't mark unavailable. A listed model can still fail because of account access, quota, or network errors. Wings sends `prompt.submit.model_override` for the turn without changing the profile default.
