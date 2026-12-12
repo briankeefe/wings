@@ -1398,8 +1398,11 @@ function disconnected() {
   }, retryDelay);
   retryDelay = Math.min(30000, retryDelay * 2);
 }
-function clearAccount() {
+function invalidateAccount() {
   clearPreviews();
+  clearAccount();
+}
+function clearAccount() {
   menu.hidePopover();
   if (taskDialog.open) taskDialog.close();
   closeTopicSettings(false);
@@ -1463,7 +1466,7 @@ async function connect() {
     });
     if (connection !== owner) return;
     if (response.status === 401 || response.status === 403) {
-      clearAccount();
+      invalidateAccount();
       setUnreadBadge(0);
       const next = `${location.pathname}${location.search}${location.hash}`;
       location.replace(`/login?${new URLSearchParams({next})}`);
@@ -1479,7 +1482,7 @@ async function connect() {
       identity.user_id
     ]);
     if (account !== null && account !== verified) {
-      clearAccount();
+      invalidateAccount();
     }
     account = verified;
     $('#account').hidden = false;
@@ -1540,9 +1543,8 @@ async function connect() {
     updateHistoryQueue(owner);
     scheduleHistory(owner);
   } catch (error) {
-    if (connection === owner && error.reason === 'profile_changed') {
-      clearAccount();
-    }
+    if (connection === owner && error.reason === 'profile_changed')
+      invalidateAccount();
     if (connection === owner) disconnected();
   }
 }
@@ -1558,12 +1560,12 @@ setInterval(() => {
 $('#account').addEventListener('submit', () => {
   accountEvents.postMessage('signed-out');
   closeConnection();
-  clearAccount();
+  invalidateAccount();
   setUnreadBadge(0);
 });
 accountEvents.onmessage = ({data}) => {
   if (data !== 'signed-out') return;
-  clearAccount();
+  invalidateAccount();
   setUnreadBadge(0);
   disconnected();
 };

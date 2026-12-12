@@ -29,7 +29,9 @@ function worker({actions = 0, badges = false} = {}) {
     Notification: {maxActions: actions},
     navigator: badges ? {setAppBadge: async count => counts.push(count)} : {},
     fetch: async (path, options) => {
-      requests.push({path, ...JSON.parse(options.body)});
+      const body = {path, ...JSON.parse(options.body)};
+      requests.push(body);
+      if (typeof response === 'function') return response(body);
       if (response instanceof Error) throw response;
       return response;
     },
@@ -142,20 +144,18 @@ test('badge uses server totals, clears at zero, and never prevents showing the a
   assert.deepEqual(opened, [`https://channels.example/#/chat/${topic}`]);
 });
 
-test('only an authenticated excerpt for this delivery can replace the generic body', async () => {
-  const {shown, requests, push, respond, dispatch} = worker();
+async function seal(event, text) {
   const secret = crypto.getRandomValues(new Uint8Array(16));
   const preview = Buffer.from(secret).toString('base64');
   const key = await crypto.subtle.importKey('raw', secret, 'AES-GCM', false, [
     'encrypt'
   ]);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const text = 'Clouds clearing by noon.';
   const encrypted = await crypto.subtle.encrypt(
     {
       name: 'AES-GCM',
       iv,
-      additionalData: new TextEncoder().encode(`${topic}:${scheduled}`)
+      additionalData: new TextEncoder().encode(`${topic}:${event}`)
     },
     key,
     new TextEncoder().encode(text)
@@ -163,6 +163,13 @@ test('only an authenticated excerpt for this delivery can replace the generic bo
   const ciphertext = Buffer.concat([iv, Buffer.from(encrypted)]).toString(
     'base64'
   );
+  return {preview, ciphertext};
+}
+
+test('only an authenticated excerpt for this delivery can replace the generic body', async () => {
+  const {shown, requests, push, respond, dispatch} = worker();
+  const text = 'Clouds clearing by noon.';
+  const {preview, ciphertext} = await seal(scheduled, text);
   respond(Response.json({ciphertext}));
   await push({event: scheduled, preview});
   assert.equal(shown[0].body, text);
@@ -188,3 +195,54 @@ test('only an authenticated excerpt for this delivery can replace the generic bo
   await dispatch('message', {data: 'clear-previews'});
   assert.deepEqual(closed, [`scheduled:${topic}`]);
 });
+
+test(
+  'scheduled arrival order wins without delaying a newer card or merging replies',
+  {timeout: 5000},
+  async () => {
+    const newer = 'c'.repeat(32);
+    const old = await seal(scheduled, 'Older report.');
+    const next = await seal(newer, 'Newer report.');
+    for (const preview of [undefined, next.preview]) {
+      const {shown, push, respond, requests, opened, dispatch} = worker({
+        actions: 1
+      });
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      respond(({event}) => {
+        if (event === scheduled) {
+          started.resolve();
+          return release.promise;
+        }
+        return Response.json({ciphertext: next.ciphertext});
+      });
+      const slow = push({event: scheduled, preview: old.preview});
+      await started.promise;
+      await push({event: newer, preview});
+      const otherTopic = `topic-${'d'.repeat(32)}`;
+      await push({topic: otherTopic, event: 'e'.repeat(32)});
+      await push({event: reply});
+      await push({event: 'reply:43'});
+      assert.equal(
+        shown[0].body,
+        preview ? 'Newer report.' : 'New scheduled result'
+      );
+      release.resolve(Response.json({ciphertext: old.ciphertext}));
+      await slow;
+      const tagged = shown.filter(n => n.tag === `scheduled:${topic}`);
+      assert.equal(tagged.length, 1);
+      assert.equal(tagged[0].data.event, newer);
+      assert.deepEqual(
+        shown.slice(1).map(n => n.tag),
+        [`scheduled:${otherTopic}`, `${topic}:${reply}`, `${topic}:reply:43`]
+      );
+      const notification = {...tagged[0], close() {}};
+      await dispatch('notificationclick', {notification, action: 'mark-read'});
+      assert.equal(requests.at(-1).event, newer);
+      await dispatch('notificationclick', {notification, action: ''});
+      assert.deepEqual(opened, [
+        `https://channels.example/#/chat/${topic}/scheduled/${newer}`
+      ]);
+    }
+  }
+);

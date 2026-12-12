@@ -27,6 +27,7 @@ async function updateBadge() {
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 
 let previewEpoch = 0;
+const pendingScheduled = new Map();
 
 async function closePreviews() {
   for (const card of await self.registration.getNotifications())
@@ -42,7 +43,6 @@ self.addEventListener('message', event => {
 const decode = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
 
 async function excerpt({topic, event, preview}) {
-  if (typeof preview !== 'string' || preview.length !== 24) return;
   const secret = decode(preview);
   const hash = await crypto.subtle.digest('SHA-256', secret);
   const response = await request({
@@ -71,8 +71,17 @@ async function excerpt({topic, event, preview}) {
 }
 
 async function show(item, reply, test) {
+  const tag = reply ? `${item.topic}:${item.event}` : `scheduled:${item.topic}`;
   const epoch = previewEpoch;
-  const text = !test && (await excerpt(item).catch(() => null));
+  let text;
+  if (!test && typeof item.preview === 'string' && item.preview.length === 24) {
+    const pending = excerpt(item).catch(() => null);
+    if (!reply) pendingScheduled.set(tag, pending);
+    text = await pending;
+    // A later arrival may already have posted and removed its pending lookup.
+    if (!reply && pendingScheduled.get(tag) !== pending) return;
+  }
+  if (!reply) pendingScheduled.delete(tag);
   const data = {topic: item.topic, event: item.event};
   if (text && epoch === previewEpoch) data.preview = true;
   await self.registration.showNotification('Wings', {
@@ -84,7 +93,7 @@ async function show(item, reply, test) {
           ? 'New message'
           : 'New scheduled result',
     icon: '/channels-icon-192.png',
-    tag: reply ? `${item.topic}:${item.event}` : `scheduled:${item.topic}`,
+    tag,
     data,
     actions:
       !test && Notification.maxActions > 0

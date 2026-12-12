@@ -455,6 +455,33 @@ class PreviewTest(IsolatedAsyncioTestCase):
                 )
             self.assertEqual(_lookup(profile, SID, 'reply:1', stamp), 'First line')
             self.assertEqual(_lookup(profile, SID, ADMISSION, stamp), 'Report ready')
+            name = 'Fixture [title] ' + 'x' * 260
+            header = (
+                f'Cronjob Response: {name}\n(job_id: 112233445566)\n-------------\n\n'
+            )
+            footer = (
+                '\n\nTo stop or manage this job, send me a new message '
+                f'(e.g. "stop reminder {name}").'
+            )
+            for wrapped, expected in [
+                (header + '**Meeting**\nat noon.' + footer, 'Meeting at noon.'),
+                (header + 'x' * 200 + footer, 'x' * 139 + '…'),
+                (header + 'Meeting at noon.', ''),
+                (header + 'Meeting at noon.' + footer.replace(name, 'other'), ''),
+                (header + 'Meeting at noon.' + footer.replace('\n\n', '\n'), ''),
+                (header + 'MEDIA: /tmp/private' + footer, ''),
+                (header + 'x' * 65536 + footer, ''),
+            ]:
+                with db:
+                    db.execute('UPDATE messages SET content=? WHERE id=3', (wrapped,))
+                self.assertEqual(_lookup(profile, SID, ADMISSION, stamp), expected)
+            with db:
+                db.execute('UPDATE messages SET content=? WHERE id=3', (note[3],))
+                db.execute(
+                    'UPDATE messages SET content=? WHERE id=2',
+                    (header + 'Meeting at noon.' + footer,),
+                )
+            self.assertFalse(_lookup(profile, SID, 'reply:2', stamp))
             for event in ('reply:3', 'reply:4', 'reply:0', 'reply:9', 'e' * 32):
                 self.assertFalse(_lookup(profile, SID, event, stamp))
             for event in ('reply:1', ADMISSION):

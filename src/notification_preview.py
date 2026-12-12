@@ -13,6 +13,23 @@ import unicodedata
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from matrix_projection import LOCAL_ID, _snapshot, _unique_object
 
+CRON_FOOTER = 'To stop or manage this job, send me a new message '
+CRON_WRAPPER = re.compile(
+    r'Cronjob Response: (?P<job>[^\r\n]+)\n'
+    r'\(job_id: [a-f0-9]{12}\)\n-------------\n\n'
+    r'(?P<report>.*)\n\n' + CRON_FOOTER + r'\(e\.g\. "stop reminder (?P=job)"\)\.',
+    re.DOTALL,
+)
+
+
+def _cron_report(text):
+    # Stock v0.23.4 local delivery wraps the report by default. A partial
+    # envelope is not a plain result; never show its job name or controls.
+    if text.lstrip().startswith('Cronjob Response:') or CRON_FOOTER in text:
+        match = CRON_WRAPPER.fullmatch(text)
+        return match['report'] if match else ''
+    return text
+
 
 def _excerpt(text):
     # Don't preview structured payloads, internal markers, links or file directives.
@@ -77,14 +94,18 @@ def _lookup(profile, sid, event, stamp):
         else:
             return ''
         result = db.execute(
-            '''SELECT substr(content,1,512) FROM messages
+            '''SELECT CASE WHEN role='assistant' THEN substr(content,1,512)
+                            WHEN length(CAST(content AS BLOB))<=65536 THEN content END
+            FROM messages
             WHERE id=? AND session_id=? AND timestamp=? AND role=? AND display_kind IS ?
               AND active=1 AND compacted=0 AND _compressed_summary=0
               AND tool_calls IS NULL AND tool_call_id IS NULL AND tool_name IS NULL
               AND typeof(content)='text' AND instr(content,char(0))=0''',
             (row, sid, stamp, role, kind),
         ).fetchone()
-        return _excerpt(result[0]) if result else ''
+        if not result or not result[0]:
+            return ''
+        return _excerpt(_cron_report(result[0]) if kind else result[0])
 
 
 if __name__ == '__main__':
