@@ -18,9 +18,18 @@ Every T3 implementation thread that changes user-visible behavior must post befo
 
 Visually review both captures before deploying or handing off. Embed the screenshots or attach the recordings in the T3 thread, labeled **Before** and **After**. File paths, terminal logs, and browser assertions alone do not count. If native capture is blocked, report what could not be captured and why. Threads without a user-visible change should say why visual evidence is not applicable.
 
-## Handoff
+## Contribution workflow
 
-After verification, commit only the task changes, push the feature branch to `origin`, and use a PR targeting `main`. Never force-push, push unrelated changes, or push or merge directly to `main`. Do not deploy feature branches.
+Default: **session → work → validate → fix issues and revalidate → accept → PR → merge → deploy**.
+
+1. **Session.** Start from the checkout rules above. Define the requested behavior and its acceptance checks before implementation.
+2. **Work.** Make the scoped change and preserve unrelated changes.
+3. **Validate.** Exercise the changed behavior in the isolated runtime and record what passed, what failed, and what could not be exercised. Include the matched T3 evidence above for user-visible changes.
+4. **Fix and revalidate.** Fix issues, rerun affected checks, and repeat until the acceptance checks pass. Report blockers instead of treating unverified behavior as accepted.
+5. **Accept.** Hand the verification evidence to the person or coordinating thread responsible for acceptance. Wait for explicit acceptance of the verified behavior before opening a PR.
+6. **PR.** Commit only the task changes, push the feature branch to `origin`, and open a PR targeting `main`. Review the exact PR head. If it changes, review the new head, revalidate affected behavior, and obtain renewed acceptance for changes to accepted behavior.
+7. **Merge.** Merge through GitHub only when the reviewed head still matches, required checks pass, and blocking findings are resolved. Never force-push, push or merge directly to `main`, or deploy a feature branch.
+8. **Deploy.** Follow the private post-merge rules below. The workflow is not standing authorization for any other deployment or component rollout.
 
 After merging a PR into `main`, the agent that performs the merge must pull `main` with `git pull --ff-only origin main` in a clean main checkout, verify that the pulled commit includes the merge, and deploy that exact verified commit to the owner's private Poseidon tailnet app on port 8451 before handing off. If the pull includes additional changes, verify the combined candidate before deploying. No separate approval is needed for this target. Skip rollout if the owner asks not to deploy or if a safety or verification check blocks it. Other deployment targets still require explicit approval.
 
