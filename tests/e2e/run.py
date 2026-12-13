@@ -45,6 +45,7 @@ SUITES += (
     'topic-cache',
     'live-reply',
     'fast-switch-unread',
+    'pwa-manifest',
 )
 
 
