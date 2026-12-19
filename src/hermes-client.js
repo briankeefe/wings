@@ -1108,7 +1108,7 @@ export class HermesClient {
       const mounted = current
         ? active
         : await this.#mount(link, segment, id, signal);
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       // Use the live read path while the transcript can still be changing.
       const history =
         cache && !mounted.busy
@@ -1134,7 +1134,7 @@ export class HermesClient {
         history?.pages,
         signal
       );
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       if (index)
         messages.unshift({
           role: 'separator',
@@ -1155,7 +1155,7 @@ export class HermesClient {
               ? active.generation
               : null
         };
-        if (index && messages.some(message => rowId(message.id)))
+        if (index && onLatest && messages.some(message => rowId(message.id)))
           onLatest(latest);
       }
     }
