@@ -59,7 +59,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     );
   const frames = [];
   const background = [];
-  let hold;
+  let hold, holdBinding, matrixTopic;
   let changedProfile = false;
   await page.routeWebSocket('**/api/ws?*', socket => {
     const server = socket.connectToServer();
@@ -78,6 +78,12 @@ await run('topic-cache', async ({context, page, screenshot}) => {
         ].includes(request.method)
       )
         background.push(request);
+      if (
+        holdBinding &&
+        request.method === 'topic.history' &&
+        request.params.session_id === matrixTopic
+      )
+        requests.set(request.id, {binding: holdBinding});
       if (
         request.params?.session_id === session &&
         ['session.transcript', 'session.resume'].includes(request.method)
@@ -101,6 +107,13 @@ await run('topic-cache', async ({context, page, screenshot}) => {
         return;
       }
       const frame = requests.get(reply.id);
+      if (frame?.binding) {
+        requests.delete(reply.id);
+        frame.binding.result = reply.result;
+        await frame.binding.promise;
+        socket.send(raw);
+        return;
+      }
       if (frame) {
         requests.delete(reply.id);
         frame.bytes += Buffer.byteLength(raw);
@@ -154,6 +167,8 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.equal(cold.rows, 230);
   assert.equal(cold.requests, 4);
   assert.equal(await messages.count(), 0);
+  matrixTopic = background.find(frame => frame.method === 'topic.history')
+    .params.session_id;
   assert.equal(await page.getByText('Old transcript').count(), 0);
   assert.equal(await legacyEntry(), undefined, 'Upgrade purges the legacy key');
   assert.ok(storageAccess.includes('removeItem'));
@@ -195,11 +210,18 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   );
   background.length = 0;
   frames.length = 0;
-  change('append');
+  const appendedRow = String(change('append')).trim();
+  assert.match(appendedRow, /^\d+$/);
   const registry = new DatabaseSync(
     `${process.env.CHANNELS_TEST_FIXTURE}/topics.sqlite`
   );
   registry.exec("UPDATE topics SET recent=unixepoch('now')+1 WHERE thread=8");
+  registry
+    .prepare(
+      `UPDATE scheduled_unread SET event=?, stamp=unixepoch('now')+1, seen=0
+       WHERE topic=(SELECT id FROM topics WHERE thread=8)`
+    )
+    .run(`reply:${appendedRow}`);
   registry.close();
   await eventually(
     () => frames.some(frame => frame.rows === 1),
@@ -220,6 +242,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     )
   );
   if (phone) await leave();
+  await unread().waitFor();
   hold = Promise.withResolvers();
   await open();
   await messages.last().getByText('New garden reply', {exact: true}).waitFor();
@@ -230,13 +253,20 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await status(page, 'Ready');
   assert.equal(await draft(page).inputValue(), 'Keep this unsent draft');
   if (phone) await leave();
-  await unread().waitFor({state: 'hidden'});
+  await unread().waitFor();
   await settings();
   assert.equal(await setting().count(), 0);
   await screenshot('app-settings');
   await page.locator('#app-back').click();
-  hold = Promise.withResolvers();
+  const persisted = async () =>
+    (await context.storageState({indexedDB: true})).origins;
+  const beforePreview = await persisted();
+  const binding = (holdBinding = Promise.withResolvers());
   await open();
+  await eventually(
+    () => binding.result?.target === session,
+    'The real foreground topic.history reply is held'
+  );
   await messages.last().getByText('New garden reply', {exact: true}).waitFor();
   assert.equal(await messages.count(), 60);
   assert.equal(await page.locator('#send').isDisabled(), true);
@@ -245,10 +275,21 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     await page.getByRole('button', {name: 'Message actions'}).count(),
     0
   );
+  assert.ok(!background.some(frame => frame.method === 'topic.read'));
+  assert.deepEqual(await persisted(), beforePreview);
   await screenshot('cached-before-live');
-  hold.resolve();
-  hold = undefined;
+  holdBinding = undefined;
+  binding.resolve();
   await status(page, 'Ready');
+  await eventually(
+    () => background.some(frame => frame.method === 'topic.read'),
+    'Only validated history acknowledges the unread reply'
+  );
+  assert.equal(
+    await button(messages.last(), 'Message actions').count(),
+    1,
+    'Validated history restores message actions'
+  );
   const warm = stats();
   assert.equal(await messages.count(), 231);
   assert.equal(warm.requests, 1);

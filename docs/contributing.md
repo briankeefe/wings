@@ -68,11 +68,17 @@ Use `--suite tool-labels` for live and expanded vision and MCP labels, matching 
 Use `--suite topic-delete` (Node 22.13+ for built-in SQLite) to check cancel, a real registry write failure and retry, old bookmarks, and reprojected imports on both layouts. The disposable Hermes fixture verifies that the deleted topic’s session, transcript, and uploaded image survive.
 
 Use `--suite topic-cache` to measure first-open transcript requests and bytes,
-hold the foreground read to check the prefetched timeline on Topics and in
-another chat, and verify that clearing unread does not trigger a second
-transcript read. The same suite checks draft focus, fast switches, legacy storage
-purge without reads or writes, appends, rewrites, cold reload, reconnect,
-account and profile changes, Start fresh, deletion, and sign-out on both layouts.
+hold the foreground `topic.history` reply while opening a warm topic, and
+verify that its preview has no message actions or persistent writes and does
+not mark the unread reply before validation. The same suite checks draft focus,
+fast switches, legacy storage purge without reads or writes, appends, rewrites,
+cold reload, reconnect, account and profile changes, Start fresh, deletion, and
+sign-out on both layouts.
+
+Use `--suite accepted-history` to hold real history replies during an idle
+refresh. It checks that explicit Send appears immediately, submits once after
+validation, and restores the draft if validation fails. It also checks offline
+Send and recovery after a missing history row or admission acknowledgement.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It also checks that prefetch and repeated projection never mark or count an event twice.
 

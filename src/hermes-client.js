@@ -164,7 +164,13 @@ function historyPreview(messages) {
       ['user', 'assistant', 'cron', 'separator'].includes(row.role)
     )
     .slice(-60)
-    .map(({id, role, text, content}) => ({id, role, text, content}));
+    .map(({id, role, text, content, submissionId}) => ({
+      id,
+      role,
+      text,
+      content,
+      submissionId
+    }));
 }
 
 const assistantText = text =>
@@ -221,7 +227,13 @@ export const requestId = () =>
     byte.toString(16).padStart(2, '0')
   ).join('');
 
-async function uploadAttachments(link, attachments, submissionId, hasCaption) {
+async function uploadAttachments(
+  link,
+  attachments,
+  submissionId,
+  hasCaption,
+  cancel
+) {
   const images = [],
     files = [];
   for (const {file, url} of attachments) {
@@ -241,6 +253,7 @@ async function uploadAttachments(link, attachments, submissionId, hasCaption) {
         cache: 'no-store',
         signal: AbortSignal.any([
           link.abort.signal,
+          ...(cancel ? [cancel] : []),
           AbortSignal.timeout(TIMEOUT)
         ])
       }
@@ -958,7 +971,8 @@ export class HermesClient {
     const link = await this.#connected();
     if (!canRead()) return;
     const {segments, target} = await this.#binding(link, id);
-    if (!canRead() || target !== expectedTarget) return;
+    if (!canRead()) return;
+    if (target !== expectedTarget) return null;
     if (!segments.length) return null;
     const index = segments.length - 1;
     const matches =
@@ -1024,8 +1038,8 @@ export class HermesClient {
       Array.isArray(saved.segments) &&
       saved.segments.length === segments.length &&
       segments.every((segment, i) => segment === saved.segments[i]);
-    if (matches && Array.isArray(saved.preview)) cache.paint(saved.preview);
-    if (saved && !matches) cache.paint(null);
+    if ((saved && !matches) || (cache?.fence && cache.fence !== target))
+      cache.invalidate(target);
     if (!segments.length)
       return {
         messages: [],
@@ -1054,7 +1068,7 @@ export class HermesClient {
               link,
               segment,
               matches ? saved.parts?.[index] : undefined,
-              () => cache.paint(null)
+              () => cache.invalidate()
             )
           : null;
       if (cache) {
@@ -1447,17 +1461,20 @@ export class HermesClient {
     return read.done;
   }
 
-  async send(id, text, submissionId, fence, attachments, onSubmit) {
+  async send(id, text, submissionId, fence, attachments, {guard, onSubmit}) {
     let link, topic, uploads;
     try {
       link = await this.#connected();
+      if (guard && !guard.canSubmit())
+        throw new Error('Send no longer current.');
       if (attachments.length) {
         try {
           uploads = await uploadAttachments(
             link,
             attachments,
             submissionId,
-            Boolean(text)
+            Boolean(text),
+            guard?.signal
           );
         } catch (error) {
           error.imageNotice ??=
@@ -1465,6 +1482,8 @@ export class HermesClient {
           throw error;
         }
       }
+      if (guard && !guard.canSubmit())
+        throw new Error('Send no longer current.');
       // An empty fence identifies a reviewed context, not an execution session.
       if (EMPTY_TARGET.test(fence)) {
         const initialized = await this.#call(link, 'topic.initialize', {
@@ -1474,13 +1493,28 @@ export class HermesClient {
         fence = initialized.target;
       }
       topic = await this.#mount(link, fence, id);
+      if (guard) {
+        const state = await this.#call(link, 'session.resume', {
+          session_id: fence,
+          omit_messages: true
+        });
+        if (
+          state.session_id !== fence ||
+          state.running !== false ||
+          !Array.isArray(state.pending) ||
+          state.pending.some(row => row.status !== 'terminal')
+        )
+          throw new Error('Topic is no longer idle.');
+        if (topic.busy || !guard.canSubmit(fence))
+          throw new Error('Send no longer current.');
+      }
       link.abort.signal.throwIfAborted();
     } catch (error) {
       error.notSubmitted = true;
       throw error;
     }
     const session_id = topic.target;
-    onSubmit();
+    onSubmit(fence);
     let receipt;
     try {
       receipt = await this.#call(link, 'prompt.submit', {

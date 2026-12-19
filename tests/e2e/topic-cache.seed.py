@@ -14,7 +14,7 @@ with open_persistence(profile_scope()) as db:
             db.messages.append(session, NewMessage('user', f'Garden note {i:03}'))
             db.messages.append(session, NewMessage('assistant', f'Garden reply {i:03}'))
     elif action == 'append':
-        db.messages.append(session, NewMessage('assistant', 'New garden reply'))
+        print(db.messages.append(session, NewMessage('assistant', 'New garden reply')))
     elif action == 'rewrite':
         db.messages.replace_transcript(
             session,

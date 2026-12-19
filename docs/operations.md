@@ -146,11 +146,14 @@ Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local sessi
 
 ### Recent topic history
 
-Wings automatically keeps a bounded cache in the open page's memory. It verifies
-the origin, signed-in account, Hermes profile, topic, and session binding before
-showing up to 60 recent entries. Sign-out and account or profile changes clear the
-cache. Deleting a topic clears its entry. A full reload starts cold. On upgrade,
-Wings removes the former browser storage entry without reading it.
+Wings keeps up to 60 recent saved entries per topic in the open page's memory.
+A warm open can paint text from a previously verified binding immediately when
+the last signed-in topic list still matches it under the same origin, account,
+and Hermes profile. The preview cannot show media or mark a message read.
+Opening still verifies the binding and transcript with Hermes; a mismatch or
+reset discards the preview. Sign-out, account or profile changes, and topic
+deletion clear the relevant cache. A full reload starts cold. On upgrade, Wings
+removes the former browser storage entry without reading it.
 
 The cache holds up to eight topics, at most 300 projected rows and 256 KiB of
 serialized history per topic, with a 2 MiB total budget. Stock Hermes's forward
@@ -159,7 +162,10 @@ returns only its appended rows. Oversize segments still reread history: a
 newest-first cursor can page backward but cannot validate a saved tail. Opening
 a topic still makes a stock resume request when a subscription must be mounted;
 that response may include its own archive for attachment reconciliation.
-Prefetch neither marks topics read nor enables sending.
+Prefetch does not mark topics read or authorize sending. An explicit Send can
+wait in the open page during a transient connection or history check; it cannot
+submit until Wings verifies the same signed-in account and idle topic binding.
+No pending message is saved to the history cache or submitted on reload.
 
 ### Session rotation and media
 

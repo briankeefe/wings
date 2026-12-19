@@ -388,6 +388,24 @@ function renderDraftImages() {
   draftImages.hidden = !draftImages.childElementCount;
 }
 
+function composerFence(view) {
+  return view?.snapshot?.fence ?? view?.cachedHistory?.target;
+}
+
+function cachedMessages(view) {
+  return (view.cachedHistory?.preview ?? []).map(row => ({
+    ...row,
+    files: [],
+    cached: true
+  }));
+}
+
+function renderWithoutPending(view) {
+  if (view.snapshot) renderTopicMessages(view, false);
+  else if (view.cachedHistory) renderMessages(cachedMessages(view), false);
+  else clearView();
+}
+
 function controls() {
   const ready = phase === 'ready';
   const topic = current;
@@ -407,11 +425,21 @@ function controls() {
   const missingAccepted =
     unresolved && delivery.admitted && !awaitingHistory && !busy && topic.fresh;
   const composition = topic && drafts.get(topic.id);
-  const staleDraft =
-    composition && topic.snapshot && composition.fence !== topic.snapshot.fence;
-  draft.disabled = !topic?.snapshot;
+  const fence = composerFence(topic);
+  const staleDraft = composition && fence && composition.fence !== fence;
+  const canSend =
+    navigator.onLine &&
+    !op &&
+    fence &&
+    (confirmed ||
+      (!backPending &&
+        !topic.readFailed &&
+        !topic.topic.running &&
+        !pendingStop &&
+        topics.get(topic.id)?.historyTarget === fence));
+  draft.disabled = !fence;
   draft.readOnly = op === 'steer';
-  addImage.disabled = !topic?.snapshot || draft.readOnly;
+  addImage.disabled = !fence || draft.readOnly;
   for (const button of draftImages.querySelectorAll('button'))
     button.disabled = draft.readOnly;
   const reply = composition?.reply;
@@ -436,15 +464,16 @@ function controls() {
   if (!sending && steering) send.setAttribute('aria-describedby', 'steer-hint');
   else send.removeAttribute('aria-describedby');
   send.disabled =
-    !confirmed ||
     !composition ||
     staleDraft ||
     (steering
-      ? pendingStop ||
+      ? !confirmed ||
+        pendingStop ||
         (unresolved && !delivery.admitted) ||
         !draft.value.trim() ||
         images.length > 0
-      : busy ||
+      : !canSend ||
+        busy ||
         deliveryPending ||
         images.some(item => item.invalid) ||
         (!draft.value.trim() && (reply || !images.length)));
@@ -562,7 +591,7 @@ function controls() {
                   ? liveToolLabel(topic.snapshot.messages.at(-1)) ||
                     'Receiving reply'
                   : !topic?.fresh
-                    ? topic?.snapshot
+                    ? fence
                       ? 'Checking history…'
                       : 'Loading thread…'
                     : awaitingHistory
@@ -616,8 +645,7 @@ function controls() {
       .join(' ')
   );
   recoverDraft.hidden = !hasUnsent;
-  recoverDraft.disabled =
-    !topic?.snapshot || Boolean(composition) || draft.readOnly;
+  recoverDraft.disabled = !fence || Boolean(composition) || draft.readOnly;
   $('#resume-sending').hidden =
     !confirmed ||
     busy ||
@@ -838,12 +866,25 @@ function slideToTopics(update) {
   });
 }
 
-function showRoute(id, focus = false) {
+function showRoute(id, focus = false, scheduled) {
   const topic = topics.get(id);
   if ((current?.id ?? null) === id) {
     if (current) {
+      const listedTarget = current.topic.historyTarget;
       current.topic = topic;
+      if (
+        listedTarget !== topic.historyTarget &&
+        composerFence(current) &&
+        composerFence(current) !== topic.historyTarget
+      ) {
+        invalidateTopicHistory(current, topic.historyTarget);
+        refreshCurrent();
+      }
       setTitle(topic);
+      if (scheduled !== undefined) {
+        current.scheduled = scheduled;
+        refreshCurrent();
+      }
     }
     return;
   }
@@ -852,16 +893,42 @@ function showRoute(id, focus = false) {
   menu.hidePopover();
   closeTopicSettings(false);
   const previous = current?.id;
+  current?.finishSendCheck?.();
   clearTimeout(current?.historyCheck);
+  current?.cancelSend?.();
   current = topic
-    ? {id, topic, snapshot: null, fresh: false, dirty: false, readFailed: false}
+    ? {
+        id,
+        topic,
+        scheduled,
+        snapshot: null,
+        fresh: false,
+        dirty: false,
+        readFailed: false
+      }
     : null;
   clearView();
   setTopicSwitch(false);
   app.dataset.page = current ? 'chat' : 'topics';
   setTitle(topic);
-  if (current) showDraft(id);
-  else {
+  if (current) {
+    const entry = cachedTopicHistory(cacheScope, id);
+    if (
+      account &&
+      scheduled === undefined &&
+      entry?.preview.length &&
+      entry.target === topic.historyTarget
+    ) {
+      current.cachedHistory = entry;
+      const pending = pendingMessages.get(id);
+      renderMessages(
+        cachedMessages(current),
+        false,
+        pending?.fence === entry.target ? pending : undefined
+      );
+    }
+    showDraft(id);
+  } else {
     draft.value = '';
     renderDraftImages();
   }
@@ -895,14 +962,10 @@ function applyLocation(focus = false) {
   const hash = id === null ? topicsHash : chatHash + encodeURIComponent(id);
   if (location.hash !== hash) history.replaceState(history.state, '', hash);
   routeReady = true;
-  showRoute(id, focus && scheduled === undefined);
+  showRoute(id, focus && scheduled === undefined, scheduled);
   if (id !== null && history.state?.channelsTopicSettings === id)
     showTopicSettings();
   else closeTopicSettings(focus);
-  if (scheduled !== undefined) {
-    current.scheduled = scheduled;
-    refreshCurrent();
-  }
 }
 function visit(id) {
   if (backPending || !topics.has(id)) return;
@@ -923,7 +986,10 @@ function visit(id) {
     chatHash + encodeURIComponent(id)
   );
   showRoute(id, true);
-  if (fromTopicSwitch) current.focusDraft = true;
+  if (fromTopicSwitch) {
+    if (draft.disabled) current.focusDraft = true;
+    else draft.focus({preventScroll: true});
+  }
 }
 window.addEventListener('popstate', () => {
   const interrupted = topicsReturn && (current || location.hash !== topicsHash);
@@ -961,6 +1027,8 @@ window.addEventListener('popstate', () => {
 });
 topicsBack.onclick = () => {
   if (topicsReturn || backPending || !current || dismissWorkspace()) return;
+  current.finishSendCheck?.();
+  current.cancelSend?.();
   if (history.state?.channelsTopicsParent === true) {
     backPending = true;
     // Let history restore its entry while Topics is still hidden.
@@ -1010,8 +1078,13 @@ async function refreshTopics() {
         refreshCurrent();
       updateHistoryQueue(owner, previous);
     }
-  } catch {
+  } catch (error) {
     if (connection === owner) {
+      if (error.reason === 'profile_mismatch') {
+        invalidateAccount();
+        disconnected();
+        return;
+      }
       topicsNote = 'Could not refresh Topics. The list may be out of date.';
       for (const button of topicButtons.values())
         button.querySelector('.running-mark').hidden = true;
@@ -1088,11 +1161,13 @@ async function warmHistory(owner) {
   const id = owner.warmQueue.shift();
   const topic = topics.get(id);
   const scope = cacheScope;
+  const entry = cachedTopicHistory(scope, id);
   const unchanged = () => {
     const latest = topics.get(id);
     return (
       connection === owner &&
       scope === cacheScope &&
+      cachedTopicHistory(scope, id) === entry &&
       id !== current?.id &&
       !latest?.running &&
       latest?.historyTarget === topic.historyTarget &&
@@ -1110,7 +1185,7 @@ async function warmHistory(owner) {
     const history = await owner.client.prefetchTopic(
       id,
       topic.historyTarget,
-      cachedTopicHistory(scope, id),
+      entry,
       canRead
     );
     if (history && canRead()) rememberTopicHistory(scope, id, history);
@@ -1145,10 +1220,23 @@ function refreshCurrent() {
   void readCurrent(connection);
 }
 
-function discardCachedHistory(target = current) {
-  if (!target?.cachedHistory) return;
-  delete target.cachedHistory;
+function invalidateTopicHistory(view, nextTarget) {
+  view.finishSendCheck?.();
+  pruneTopicCache(cacheScope, id => id !== view.id);
+  if (!view.cachedHistory && !view.snapshot) return;
+  // Initialization changes the empty fence without replacing rendered history.
+  if (
+    nextTarget &&
+    view.snapshot?.fence.startsWith('empty-') &&
+    !view.snapshot.messages.length &&
+    pendingMessages.has(view.id)
+  )
+    return;
+  delete view.cachedHistory;
+  view.snapshot = null;
+  view.fresh = view.liveHistory = view.previewVisible = false;
   clearView();
+  controls();
 }
 
 async function readCurrent(owner) {
@@ -1161,47 +1249,27 @@ async function readCurrent(owner) {
       try {
         const scope = cacheScope;
         const entry = cachedTopicHistory(scope, target.id);
-        const snapshot = await owner.client.openTopic(target.topic.id, {
+        const listedTarget = target.topic.historyTarget;
+        const snapshot = await owner.client.openTopic(target.id, {
           entry,
-          paint(rows) {
-            if (connection !== owner || current !== target) return;
-            if (!rows) {
-              pruneTopicCache(scope, id => id !== target.id);
-              discardCachedHistory(target);
-              return;
-            }
+          fence: composerFence(target),
+          invalidate(nextTarget) {
+            if (connection !== owner || scope !== cacheScope) return;
             if (
-              target.snapshot ||
-              target.cachedHistory ||
-              target.scheduled !== undefined ||
-              cachedTopicHistory(scope, target.id) !== entry
+              current === target ||
+              (entry && current?.cachedHistory === entry)
             )
-              return;
-            target.cachedHistory = true;
-            renderMessages(
-              rows
-                .filter(row =>
-                  row?.role === 'separator'
-                    ? typeof row.id === 'string' &&
-                      row.content === 'Fresh context'
-                    : Number.isSafeInteger(row?.id) &&
-                      ['user', 'assistant', 'cron'].includes(row.role) &&
-                      typeof row.text === 'string'
-                )
-                .map(({id, role, text, content}) => ({
-                  id,
-                  role,
-                  text,
-                  content,
-                  files: [],
-                  cached: true
-                })),
-              false
-            );
+              invalidateTopicHistory(current, nextTarget);
+            else if (entry && cachedTopicHistory(scope, target.id) === entry)
+              pruneTopicCache(scope, id => id !== target.id);
           }
         });
         if (connection !== owner || current !== target) continue;
-        if (!snapshot) {
+        if (
+          !snapshot ||
+          (target.topic.historyTarget !== listedTarget &&
+            target.topic.historyTarget !== snapshot.fence)
+        ) {
           target.dirty = true;
           continue;
         }
@@ -1211,23 +1279,25 @@ async function readCurrent(owner) {
         const history = snapshot.history;
         delete snapshot.history;
         target.snapshot = snapshot;
-        // A change during a read requires another read before enabling Send.
+        // A change during a read requires another check before submitting.
         target.fresh = !target.dirty;
         target.readFailed = false;
         if (target.fresh && !snapshot.busy)
           stopRequested.delete(operationKey(target.id));
-        if (target.fresh) reconcileDelivery(owner, target);
-        if (target.fresh && !snapshot.busy && history)
-          rememberTopicHistory(scope, target.id, history);
+        if (target.fresh) {
+          reconcileDelivery(owner, target);
+          target.finishSendCheck?.(owner);
+        }
         // A notification landing needs a settled snapshot before painting its target.
         if (target.scheduled === undefined || target.fresh) {
+          if (history) rememberTopicHistory(scope, target.id, history);
           // A new connection or a replay-gap remount catches up history without motion.
           renderTopicMessages(
             target,
             target.scheduled === undefined &&
               target.liveHistory &&
-              (previous.fence !== snapshot.fence ||
-                previous.subscription === snapshot.subscription),
+              (previous?.fence !== snapshot.fence ||
+                previous?.subscription === snapshot.subscription),
             settlingCache
           );
           target.liveHistory = true;
@@ -1249,13 +1319,18 @@ async function readCurrent(owner) {
         }
       } catch (error) {
         if (connection !== owner || current !== target) continue;
-        discardCachedHistory(target);
+        target.finishSendCheck?.();
+        if (error.reason === 'profile_mismatch') {
+          invalidateAccount();
+          disconnected();
+          break;
+        }
         if (
           ['not_found', 'topic_not_listed', 'binding_changed'].includes(
             error.reason
           )
         )
-          pruneTopicCache(cacheScope, id => id !== target.id);
+          invalidateTopicHistory(target);
         target.fresh = false;
         target.readFailed = !target.dirty;
       }
@@ -1381,10 +1456,11 @@ function closeConnection() {
   clearTimeout(owner?.warmTimer);
   owner?.auth.abort();
   owner?.client?.disconnect();
-  discardCachedHistory();
 }
 function disconnected() {
   if (!navigator.onLine) {
+    current?.finishSendCheck?.();
+    current?.cancelSend?.();
     clearTimeout(retryTimer);
     retryTimer = undefined;
   }
@@ -1413,6 +1489,8 @@ function clearAccount() {
   deliveryMarkers.clear();
   pendingMessages.clear();
   acknowledgedSteers.clear();
+  current?.finishSendCheck?.();
+  current?.cancelSend?.();
   current = null;
   account = null;
   cacheScope = undefined;
@@ -1439,6 +1517,30 @@ function clearAccount() {
   $('#account').hidden = true;
   renderTopics();
 }
+
+async function signedInAccount(owner, cancel) {
+  const response = await fetch('/api/auth/me', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal: AbortSignal.any([
+      owner.auth.signal,
+      AbortSignal.timeout(10000),
+      ...(cancel ? [cancel] : [])
+    ])
+  });
+  if (connection !== owner) throw new Error('Connection changed.');
+  if (response.status === 401 || response.status === 403) {
+    invalidateAccount();
+    setUnreadBadge(0);
+    const next = `${location.pathname}${location.search}${location.hash}`;
+    location.replace(`/login?${new URLSearchParams({next})}`);
+    throw Object.assign(new Error('Sign-in expired.'), {reason: 'sign_in'});
+  }
+  if (!response.ok) throw new Error('Auth unavailable');
+  const identity = await response.json();
+  if (!identity?.user_id) throw new Error('No verified identity');
+  return JSON.stringify([identity.provider, identity.org_id, identity.user_id]);
+}
 async function connect() {
   if (suspended || phase === 'connecting' || !navigator.onLine) return;
   clearTimeout(retryTimer);
@@ -1455,32 +1557,8 @@ async function connect() {
   phase = 'connecting';
   controls();
   try {
-    const signal = AbortSignal.any([
-      owner.auth.signal,
-      AbortSignal.timeout(10000)
-    ]);
-    const response = await fetch('/api/auth/me', {
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal
-    });
+    const verified = await signedInAccount(owner);
     if (connection !== owner) return;
-    if (response.status === 401 || response.status === 403) {
-      invalidateAccount();
-      setUnreadBadge(0);
-      const next = `${location.pathname}${location.search}${location.hash}`;
-      location.replace(`/login?${new URLSearchParams({next})}`);
-      return;
-    }
-    if (!response.ok) throw new Error('Auth unavailable');
-    const identity = await response.json();
-    if (connection !== owner) return;
-    if (!identity?.user_id) throw new Error('No verified identity');
-    const verified = JSON.stringify([
-      identity.provider,
-      identity.org_id,
-      identity.user_id
-    ]);
     if (account !== null && account !== verified) {
       invalidateAccount();
     }
@@ -1506,7 +1584,12 @@ async function connect() {
           const target = current;
           owner.replyFrame = requestAnimationFrame(() => {
             owner.replyFrame = undefined;
-            if (connection !== owner || current !== target) return;
+            if (
+              connection !== owner ||
+              current !== target ||
+              !target.snapshot?.reply
+            )
+              return;
             const wasVisible = target.previewVisible;
             renderTopicMessages(target, true);
             if (target.previewVisible !== wasVisible) controls();
@@ -1543,9 +1626,11 @@ async function connect() {
     updateHistoryQueue(owner);
     scheduleHistory(owner);
   } catch (error) {
-    if (connection === owner && error.reason === 'profile_changed')
+    if (connection !== owner || error.reason === 'sign_in') return;
+    current?.finishSendCheck?.();
+    if (['profile_changed', 'profile_mismatch'].includes(error.reason))
       invalidateAccount();
-    if (connection === owner) disconnected();
+    disconnected();
   }
 }
 resume.onclick = refreshCurrent;
@@ -2268,11 +2353,14 @@ async function changeTopic(
 
 async function chatAction(action) {
   if ((action === 'stop' ? stop : send).disabled) return;
-  const {id, snapshot} = current;
+  const view = current;
+  const {id, snapshot} = view;
   const actor = account,
     key = operationKey(id),
-    owner = connection;
+    scope = cacheScope;
+  let owner = connection;
   const composition = drafts.get(id);
+  const intent = action === 'send' && !view.fresh && new AbortController();
   const submissionId = action === 'send' ? requestId() : null;
   operations.set(key, action);
   notices.delete(key);
@@ -2291,6 +2379,7 @@ async function chatAction(action) {
       const message = {
         role: 'user',
         submissionId,
+        fence: composition.fence,
         files: [],
         text: reply
           ? `Replying to an earlier assistant message:\n${reply.replace(/^/gm, '> ')}\n\n${body}`
@@ -2298,15 +2387,74 @@ async function chatAction(action) {
         fileNames: composition.images.map(({file}) => file.name)
       };
       pendingMessages.set(id, message);
-      renderMessages(snapshot.messages, false, message, true);
+      renderMessages(
+        snapshot?.messages ?? cachedMessages(view),
+        false,
+        message,
+        true
+      );
+      let guard;
+      if (intent) {
+        const notSent = () =>
+          Object.assign(new Error('Send no longer current.'), {
+            notSubmitted: true
+          });
+        view.cancelSend = () => intent.abort(notSent());
+        const onRoute = () =>
+          current === view &&
+          account === actor &&
+          cacheScope === scope &&
+          navigator.onLine &&
+          !backPending &&
+          !topicsReturn &&
+          location.hash === chatHash + encodeURIComponent(id);
+        owner = await new Promise(resolve => {
+          const deadline = setTimeout(() => view.finishSendCheck?.(), 30_000);
+          view.finishSendCheck = verified => {
+            clearTimeout(deadline);
+            resolve(verified);
+          };
+        });
+        delete view.finishSendCheck;
+        const canSubmit = (target = composition.fence) =>
+          !intent.signal.aborted &&
+          onRoute() &&
+          connection === owner &&
+          phase === 'ready' &&
+          !view.readFailed &&
+          !view.snapshot?.busy &&
+          (view.snapshot?.fence === composition.fence ||
+            view.snapshot?.fence === target);
+        if (!canSubmit()) throw notSent();
+        let verified;
+        try {
+          verified = await signedInAccount(owner, intent.signal);
+        } catch {
+          throw notSent();
+        }
+        if (verified !== actor) {
+          if (connection === owner) {
+            invalidateAccount();
+            disconnected();
+          }
+          throw notSent();
+        }
+        if (!view.fresh || !canSubmit()) throw notSent();
+        guard = {canSubmit, signal: intent.signal};
+      }
       const admitted = await owner.client.send(
         id,
         message.text,
         submissionId,
         composition.fence,
         composition.images,
-        () => {
-          if (account === actor) markDelivery(id, submissionId);
+        {
+          guard,
+          onSubmit(fence) {
+            delete view.cancelSend;
+            message.fence = fence;
+            if (account === actor) markDelivery(id, submissionId);
+          }
         }
       );
       if (account === actor) {
@@ -2315,8 +2463,7 @@ async function chatAction(action) {
         if (admitted) settleSubmittedDraft(id);
         else {
           settleSubmittedDraft(id, true);
-          if (current?.id === id && current.snapshot)
-            renderMessages(current.snapshot.messages, false);
+          if (current?.id === id) renderWithoutPending(current);
           notices.set(
             key,
             reply
@@ -2378,8 +2525,7 @@ async function chatAction(action) {
     if (submissionId && error?.notSubmitted === true && account === actor) {
       markDelivery(id, null);
       settleSubmittedDraft(id, true);
-      if (current?.id === id && current.snapshot)
-        renderMessages(current.snapshot.messages, false);
+      if (current?.id === id) renderWithoutPending(current);
       notices.set(
         key,
         error.modelNotice ??
@@ -2406,6 +2552,7 @@ async function chatAction(action) {
       );
     }
   } finally {
+    if (intent) delete view.cancelSend;
     operations.delete(key);
     if (account === actor) refreshTopics();
     if (current?.id === id && key === operationKey(id)) refreshCurrent();
@@ -2489,7 +2636,7 @@ function stageAttachments(picked) {
   const key = operationKey(current.id);
   const composition = drafts.get(current.id) ?? {
     value: draft.value,
-    fence: current.snapshot.fence,
+    fence: composerFence(current),
     images: []
   };
   const failure =
@@ -2519,7 +2666,7 @@ function stageAttachments(picked) {
 draft.oninput = () => {
   if (current) {
     const composition = drafts.get(current.id) ?? {
-      fence: current.snapshot.fence,
+      fence: composerFence(current),
       images: []
     };
     composition.value = draft.value;
