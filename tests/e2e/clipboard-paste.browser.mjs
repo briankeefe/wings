@@ -40,14 +40,36 @@ async function checkRemoveAlignment(remove) {
   );
 }
 
+const decodedFixture = images =>
+  images.length === 1 &&
+  images[0].complete &&
+  images[0].naturalWidth === 96 &&
+  images[0].naturalHeight === 64;
+
 await run('clipboard-paste', async ({context, page, screenshot}) => {
+  let uploads = 0;
+  let submits = 0;
+  const inputGets = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && path.startsWith('/media/uploads/'))
+      uploads++;
+    if (request.method() === 'GET' && path.startsWith('/media/inputs/'))
+      inputGets.push(path);
+  });
+  page.on('websocket', ws => {
+    ws.on('framesent', ({payload}) => {
+      if (JSON.parse(payload).method === 'prompt.submit') submits++;
+    });
+  });
   await createTopic(page, 'Clipboard image check');
   const chat = page.url();
   const field = draft(page);
   const chips = page.locator('#draft-images .draft-image');
   const thumbs = chips.locator('img');
   const notice = page.locator('#notice');
-  const userMessages = page.locator('#thread article[data-role=user]');
+  const userMessage = '#thread article[data-role=user]';
+  const userMessages = page.locator(userMessage);
   const caption = 'Paste this caption';
   const key = 'Control+v';
 
@@ -80,10 +102,7 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   await field.selectText();
   await field.press(key);
   await eventually(
-    () =>
-      thumbs.evaluateAll(
-        images => images.length === 1 && images[0].naturalWidth === 96
-      ),
+    () => thumbs.evaluateAll(decodedFixture),
     'Trusted browser paste should stage a decoded image preview'
   );
   assert.equal(
@@ -192,6 +211,7 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   assert.equal(await thumbs.count(), 1);
 
   await createTopic(page, 'Other clipboard topic');
+  const otherChat = page.url();
   assert.equal(await chips.count(), 0);
   assert.equal(await field.inputValue(), '');
   await page.goto(chat);
@@ -208,6 +228,12 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   );
   assert.equal(await field.inputValue(), caption);
   assert.equal(await thumbs.count(), 1);
+  await eventually(
+    () => thumbs.evaluateAll(decodedFixture),
+    'The restored draft should decode the original image after rejection'
+  );
+  assert.equal(uploads, 1, 'Rejection must not automatically retry the upload');
+  assert.equal(submits, 0, 'A rejected upload must not submit a prompt');
   assert.equal(await userMessages.count(), 0);
   const feed = page.getByRole('region', {name: 'Message history'});
   assert.equal(
@@ -217,26 +243,79 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   );
   await page.unroute(upload);
 
-  const receipt = page.waitForResponse(response =>
-    /\/media\/uploads\//.test(response.url())
+  let heldUpload;
+  await page.route(
+    upload,
+    route => {
+      heldUpload = route;
+    },
+    {times: 1}
   );
+  await field.focus();
   await button(page, 'Send').click();
-  assert.equal((await receipt).ok(), true);
+  await eventually(
+    () => heldUpload,
+    'The explicit retry must reach the upload'
+  );
+  assert.equal(heldUpload.request().method(), 'POST');
+  const captioned = userMessages.first();
+  const pendingImage = captioned.locator('img');
+  await pendingImage.waitFor({state: 'visible'});
+  await eventually(
+    () => pendingImage.evaluateAll(decodedFixture),
+    'The outgoing message should display the decoded image before upload'
+  );
+  assert.match(
+    await pendingImage.evaluate(img => img.currentSrc),
+    /^(blob|data):/
+  );
+  assert.equal(await userMessages.count(), 1);
+  assert.equal(
+    await captioned.textContent(),
+    caption,
+    'The outgoing bubble shows only the caption alongside the image'
+  );
+  assert.equal(await chips.count(), 0);
+  assert.equal(await field.inputValue(), '');
+  assert.equal(
+    await field.evaluate(el => el === document.activeElement),
+    true,
+    'Send keeps composer focus while uploading'
+  );
+  await page.goto(otherChat);
+  await status(page, 'Ready');
+  assert.equal(await userMessages.count(), 0);
+  await page.goto(chat);
+  await status(page, 'Sending…');
+  await eventually(
+    () => pendingImage.evaluateAll(decodedFixture),
+    'Returning during upload should restore the same pending image'
+  );
+  assert.equal(submits, 0, 'No prompt may be submitted while upload is held');
+  assert.deepEqual(inputGets, [], 'The pending image must not be downloaded');
+  const [receipt] = await Promise.all([
+    page.waitForResponse(
+      response =>
+        response.request().method() === 'POST' &&
+        /\/media\/uploads\//.test(response.url())
+    ),
+    heldUpload.continue()
+  ]);
+  assert.equal(receipt.ok(), true);
   await page
     .getByText('Model received image and caption.', {exact: true})
     .waitFor();
   await eventually(
-    () =>
-      userMessages
-        .locator('img')
-        .evaluateAll(
-          images => images.length === 1 && images[0].naturalWidth > 0
-        ),
+    () => userMessages.locator('img').evaluateAll(decodedFixture),
     'The persisted user message should display its image'
   );
   assert.equal(await chips.count(), 0);
   assert.equal(await field.inputValue(), '');
   await status(page, 'Ready');
+  assert.equal(await userMessages.count(), 1);
+  assert.equal(uploads, 2, 'The retry uploads exactly once');
+  assert.equal(submits, 1, 'The caption and image are submitted once');
+  assert.deepEqual(inputGets, [], 'The sent preview must not be downloaded');
   await page.evaluate(
     blob => navigator.clipboard.write([new ClipboardItem({'image/png': blob})]),
     png
@@ -245,11 +324,11 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   await pasted.waitFor();
   await field.press('Enter');
   const imageOnly = userMessages.nth(1);
+  await status(page, 'Ready');
   await eventually(
-    () => imageOnly.locator('img').evaluate(img => img.naturalWidth > 0),
+    () => imageOnly.locator('img').evaluateAll(decodedFixture),
     'The image-only send is decoded'
   );
-  await status(page, 'Ready');
   assert.equal(
     await imageOnly.textContent(),
     '',
@@ -267,11 +346,38 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
       ),
     'Attachment acknowledgement and decoding must keep the sent image at the top'
   );
+  assert.equal(
+    await field.evaluate(el => el === document.activeElement),
+    true,
+    'An image-only Send keeps composer focus after acknowledgement'
+  );
+  assert.equal(await userMessages.count(), 2);
+  assert.equal(uploads, 3, 'The image-only send uploads exactly once');
+  assert.equal(submits, 2, 'The image-only prompt is submitted once');
+  assert.deepEqual(
+    inputGets,
+    [],
+    'Neither sent image is downloaded by its sender'
+  );
 
   const peer = await context.newPage();
   try {
     await peer.goto(chat);
     await status(peer, 'Ready');
+    const peerMessages = peer.locator(userMessage);
+    for (const row of [peerMessages.first(), peerMessages.nth(1)]) {
+      const image = row.locator('img');
+      await eventually(
+        () => image.evaluateAll(decodedFixture),
+        'A fresh page should decode exactly one persisted image per message'
+      );
+      assert.match(
+        await image.evaluate(img => new URL(img.currentSrc).pathname),
+        /^\/media\/inputs\//,
+        'A fresh page uses the persisted stock media URL'
+      );
+    }
+    assert.equal(await peerMessages.count(), 2);
     await draft(peer).fill('Sent from another client');
     await draft(peer).press('Enter');
     const remote = userMessages.getByText('Sent from another client', {
@@ -300,6 +406,6 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
     synthetic: 'mixed, focus and limits',
     remove:
       'Centered 44 px targets for clipboard and picker images; keyboard and pointer removal restore focus',
-    send: 'Rejected upload preserved draft; explicit retry delivered an image and caption to the local model'
+    send: 'Rejected upload restored a decoded draft; retry showed the image before upload, delivered it to stock Hermes, and reused it without a download; a fresh page decoded both persisted images'
   };
 });

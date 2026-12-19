@@ -35,7 +35,7 @@ let page,
 let bottomPosition,
   followPaused = false,
   newestRow = 0;
-let pendingRow;
+let pendingRow, settledImageRow;
 let sendAnchor,
   sendRoom = 0;
 
@@ -67,6 +67,39 @@ function fileURL(raw) {
       : null;
   } catch {
     return null;
+  }
+}
+const inputImagePath =
+  /^\/media\/inputs\/([a-f0-9]{32})\/[a-f0-9]{64}\/([a-z0-9_.-]+)$/;
+
+function exactImageEcho({message: pending, images}, message) {
+  return (
+    images?.length &&
+    images.length === message.files.length &&
+    images.length === pending.uploadedImages?.length &&
+    images.every(({type}, i) => {
+      const file = message.files[i];
+      if (typeof file?.url !== 'string') return false;
+      const path = inputImagePath.exec(file.url);
+      return (
+        file.type === type &&
+        path?.[1] === pending.submissionId &&
+        path[2] === pending.uploadedImages[i]
+      );
+    })
+  );
+}
+
+function releaseImages(images, discard = true) {
+  for (const image of images ?? []) {
+    if (
+      discard &&
+      preview.open &&
+      imageContent.firstElementChild?.getAttribute('src') === image.url
+    )
+      preview.close();
+    URL.revokeObjectURL(image.url);
+    image.url = null;
   }
 }
 function fileLink(file, url, label = file.name || 'Download attachment') {
@@ -115,6 +148,21 @@ function showImage(file, url) {
 preview.addEventListener('close', () => {
   if (!preview.open) imageContent.replaceChildren();
 });
+
+function thumbnail(file, url, local) {
+  const thumb = button('thumb', '', () => {
+    const source = local ? (local.url ?? local.savedURL) : url;
+    if (source) showImage(file, source);
+  });
+  const img = image(file, url, local ? 'eager' : 'lazy');
+  img.addEventListener(
+    'error',
+    () => thumb.replaceWith(node('p', 'file-note', 'Image unavailable.')),
+    {once: true}
+  );
+  thumb.append(img);
+  return thumb;
+}
 
 async function copyText(value, status) {
   status.textContent = '';
@@ -425,7 +473,19 @@ function addMessageActions(article, message) {
   });
 }
 
-function messageRow(message, id) {
+function insertMessageBody(article, message, before = null) {
+  if (message.text)
+    article.insertBefore(
+      message.role === 'assistant'
+        ? replyProse(message.text)
+        : node('p', '', message.text),
+      before
+    );
+  for (const name of message.fileNames ?? [])
+    article.insertBefore(node('p', 'file-note', `Attached: ${name}`), before);
+}
+
+function messageRow(message, id, images) {
   if (message.role === 'activity') return activityRow(message);
   if (message.role === 'separator') {
     const boundary = node('div', 'context-separator', message.content);
@@ -448,36 +508,24 @@ function messageRow(message, id) {
   article.setAttribute('aria-label', author);
   article.tabIndex = -1;
   if (scheduled) article.append(node('span', 'meta', author));
-  if (message.text) {
-    article.append(
-      message.role === 'assistant'
-        ? replyProse(message.text)
-        : node('p', '', message.text)
-    );
-  }
-  for (const name of message.fileNames ?? [])
-    article.append(node('p', 'file-note', `Attached: ${name}`));
+  insertMessageBody(article, message);
   for (const file of message.files) {
     const url = fileURL(file.url);
     if (!url) continue;
     if (file.type.startsWith('image/')) {
-      const thumb = button('thumb', '', () => showImage(file, url));
-      const img = image(file, url, 'lazy');
-      img.addEventListener(
-        'error',
-        () => thumb.replaceWith(node('p', 'file-note', 'Image unavailable.')),
-        {once: true}
-      );
-      thumb.append(img);
-      article.append(thumb);
+      article.append(thumbnail(file, url));
       if (message.role === 'assistant')
-        article.append(fileLink(file, url, `Download ${img.alt}`));
+        article.append(
+          fileLink(file, url, `Download ${file.name || 'Image attachment'}`)
+        );
     } else if (file.type.startsWith('video/')) {
       article.append(video(file, url));
     } else {
       article.append(fileLink(file, url));
     }
   }
+  for (const local of images ?? [])
+    article.append(thumbnail(local, local.url, local));
   addMessageActions(article, message);
   return article;
 }
@@ -818,6 +866,9 @@ export function clearView() {
   setWorkspace(null);
   loaded = false;
   newestRow = 0;
+  releaseImages(pendingRow?.images);
+  releaseImages(settledImageRow?.images);
+  settledImageRow = undefined;
   pendingRow = undefined;
   restoreScroll = null; // Anchor the first visible snapshot, not the previous visit.
   query = '';
@@ -913,14 +964,29 @@ export function renderMessages(
       message.submissionId === pendingRow.message.submissionId;
     if (typeof message.id === 'number')
       newestRow = Math.max(newestRow, message.id);
-    if (old && sameMessage(old.message, message)) {
+    if (
+      old &&
+      old.message.submissionId === message.submissionId &&
+      sameMessage(old.message, message)
+    ) {
       next.set(id, old);
     } else {
       let element;
-      if (echo && sameMessage(pendingRow.message, message)) {
+      const localEcho = echo && exactImageEcho(pendingRow, message);
+      if (
+        echo &&
+        (localEcho ||
+          (!pendingRow.images?.length &&
+            sameMessage(pendingRow.message, message)))
+      ) {
         element = pendingRow.element;
         element.dataset.id = id;
         element.setAttribute('aria-label', 'User');
+        if (localEcho) {
+          while (element.firstElementChild?.matches('p'))
+            element.firstElementChild.remove();
+          insertMessageBody(element, message, element.firstChild);
+        }
       } else {
         element = messageRow(message, id);
       }
@@ -936,7 +1002,18 @@ export function renderMessages(
         match.classList.add('matched');
       }
       old?.element.replaceWith(element);
-      next.set(id, {message, element});
+      const row = {message, element};
+      if (localEcho) {
+        // Keep only the latest settled send's URLs. Older loaded thumbnails
+        // stay mounted; their viewers can use the canonical attachment.
+        releaseImages(settledImageRow?.images, false);
+        settledImageRow = row;
+        row.images = pendingRow.images;
+        pendingRow.images = undefined;
+        for (const [i, local] of row.images.entries())
+          local.savedURL = message.files[i].url;
+      }
+      next.set(id, row);
       changed = true;
     }
     if (sendAnchor && message.role === 'user' && message.submissionId) {
@@ -945,13 +1022,36 @@ export function renderMessages(
       else if (anchoredRow) nextSend = true;
     }
   }
+  if (
+    settledImageRow &&
+    next.get(settledImageRow.element.dataset.id) !== settledImageRow
+  ) {
+    releaseImages(settledImageRow.images);
+    settledImageRow = undefined;
+  }
   if (pendingRow?.message !== pending) {
+    releaseImages(pendingRow?.images);
     pendingRow = undefined;
     changed = true;
     if (pending) {
-      const element = messageRow(pending, `pending:${pending.submissionId}`);
+      // The mounted row owns the URL, not the File. If we left and came
+      // back during upload, the in-flight draft can make a new one.
+      const images = pending.stagedImages?.map(item => {
+        const {file, url} = item;
+        item.url = null;
+        return {
+          name: file.name,
+          type: file.type,
+          url: url ?? URL.createObjectURL(file)
+        };
+      });
+      const element = messageRow(
+        pending,
+        `pending:${pending.submissionId}`,
+        images
+      );
       element.setAttribute('aria-label', 'Unconfirmed user message');
-      pendingRow = {message: pending, element};
+      pendingRow = {message: pending, element, images};
     }
   }
   if (sendAnchor) {
