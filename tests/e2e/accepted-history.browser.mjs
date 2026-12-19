@@ -86,12 +86,21 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const arrivals = await trackMessageArrivals(page);
   const attempts = [];
   let fault;
-  let refuse, releaseAck;
+  let refuse, releaseAck, readGate;
+  const holdRead = (method, sessionId) => (readGate = {method, sessionId});
   await page.routeWebSocket('**/api/ws?*', browser => {
     const stock = browser.connectToServer();
     const pending = new Map();
     browser.onMessage(raw => {
       const frame = JSON.parse(raw);
+      if (
+        readGate &&
+        readGate.method === frame.method &&
+        frame.params?.session_id === readGate.sessionId
+      ) {
+        pending.set(frame.id, {readGate});
+        readGate = undefined;
+      }
       if (frame.method === 'prompt.submit') {
         if (refuse) {
           const respond = refuse;
@@ -122,6 +131,23 @@ await run('accepted-history', async ({context, page, screenshot}) => {
       const attempt = pending.get(frame.id);
       if (attempt) {
         pending.delete(frame.id);
+        if (attempt.readGate) {
+          assert.ok(frame.result, 'The fixture holds a real successful read');
+          attempt.readGate.release = (fail = false) =>
+            browser.send(
+              fail
+                ? JSON.stringify({
+                    jsonrpc: '2.0',
+                    id: frame.id,
+                    error: {
+                      code: -32000,
+                      message: 'Fixture history unavailable'
+                    }
+                  })
+                : raw
+            );
+          return;
+        }
         attempt.admission = frame.result?.admission_id;
         if (attempt.fault.dropAck) {
           void browser.close({
@@ -147,6 +173,9 @@ await run('accepted-history', async ({context, page, screenshot}) => {
           )
             return [row];
           fault.filtered++;
+          // Stock's forward cursor cannot certify a prefix changed by the fixture.
+          // Withhold its validation so Wings pages the altered history afresh.
+          delete frame.result.reset;
           // Same text and row ID must not acknowledge a different submission.
           if (fault.mode === 'decoy')
             return [
@@ -229,6 +258,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     'Accepted turn with delayed history',
     {holdAck: true}
   );
+  const delayedBookmark = page.url();
   assert.ok(releaseAck, 'A real Hermes acknowledgement is held');
   assert.equal(await draft(page).inputValue(), '');
   assert.equal(
@@ -353,6 +383,84 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   assert.equal(await draft(page).inputValue(), 'Keep this unsent draft');
   assert.match(await notice.textContent(), /Not sent/);
   assert.equal(await user.count(), 0);
+
+  // A real topic action refreshes the foreground history without reopening it.
+  await page.goto(delayedBookmark);
+  await user.getByText(delayed.params.text, {exact: true}).waitFor();
+  await status(page, 'Ready');
+  async function pinWithHeldHistory(action) {
+    await button(page, 'Topic actions').click();
+    const gate = holdRead('topic.history', delayed.params.topic_id);
+    await button(page, action).click();
+    return eventually(() => gate.release, `Stock history held after ${action}`);
+  }
+  const beforeRefresh = attempts.length;
+  const queuedText = 'Send after the slow history check';
+  const nextDraft = 'Keep this newer draft offline';
+  await draft(page).fill(queuedText);
+  const releaseBinding = await pinWithHeldHistory('Pin topic');
+  assert.equal(await page.evaluate(() => navigator.onLine), true);
+  assert.equal(await send.count(), 1, 'An idle recheck must still offer Send');
+  assert.equal(await send.isEnabled(), true);
+  await send.click();
+  await pending.getByText(queuedText, {exact: true}).waitFor();
+  assert.equal(await draft(page).inputValue(), '');
+  await draft(page).fill(nextDraft);
+  await draft(page).press('Enter');
+  assert.equal(await sending.isEnabled(), false);
+  assert.equal(await draft(page).inputValue(), nextDraft);
+  assert.equal(
+    attempts.length,
+    beforeRefresh,
+    'Binding has not been validated'
+  );
+
+  const transcript = holdRead('session.transcript', delayed.params.session_id);
+  releaseBinding();
+  const releaseTranscript = await eventually(
+    () => transcript.release,
+    'Stock transcript held after the binding was validated'
+  );
+  assert.equal(
+    attempts.length,
+    beforeRefresh,
+    'History is still being checked'
+  );
+  releaseTranscript();
+  const queued = user.getByText(queuedText, {exact: true});
+  await queued.waitFor();
+  await status(page, 'Ready');
+  assert.deepEqual(
+    attempts
+      .slice(beforeRefresh)
+      .map(({params}) => [params.topic_id, params.session_id, params.text]),
+    [[delayed.params.topic_id, delayed.params.session_id, queuedText]]
+  );
+
+  await context.setOffline(true);
+  await status(page, 'Offline. Reconnecting when back online…');
+  assert.equal(await page.evaluate(() => navigator.onLine), false);
+  assert.equal(await send.isEnabled(), false);
+  await draft(page).press('Enter');
+  assert.equal(await draft(page).inputValue(), nextDraft);
+  await context.setOffline(false);
+  await status(page, 'Ready');
+  assert.equal(await queued.count(), 1);
+  assert.equal(await attempts.length, beforeRefresh + 1);
+
+  const failBinding = await pinWithHeldHistory('Unpin topic');
+  await draft(page).press('Enter');
+  await pending.getByText(nextDraft, {exact: true}).waitFor();
+  assert.equal(await draft(page).inputValue(), '');
+  failBinding(true);
+  await pending.waitFor({state: 'detached'});
+  await eventually(
+    async () => (await draft(page).inputValue()) === nextDraft,
+    'A failed pre-submission read restores the draft'
+  );
+  await reconnect();
+  assert.equal(await draft(page).inputValue(), nextDraft);
+  assert.equal(await attempts.length, beforeRefresh + 1);
   return {
     delayed: delayedProof,
     uncertain: uncertainProof,

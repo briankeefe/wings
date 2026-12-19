@@ -36,6 +36,9 @@ await run('native-timeline', async ({context, page, screenshot}) => {
         !Array.isArray(frame.result?.rows)
       )
         return browser.send(raw);
+      // Omitted or reclassified rows are not the prefix certified by stock.
+      // Withhold the forward cursor's validation, not the paging cursor.
+      delete frame.result.reset;
       if (omitOlder)
         frame.result.rows = frame.result.rows.filter(row => row.text !== first);
       const scheduled =
