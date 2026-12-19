@@ -344,11 +344,13 @@ function renderDraftImages() {
   for (const item of composition?.images ?? []) {
     const chip = document.createElement('div');
     chip.className = 'draft-image';
-    if (item.url) {
+    if (IMAGE_TYPES.includes(item.file.type)) {
+      const url = (item.url ??= URL.createObjectURL(item.file));
       const thumb = document.createElement('img');
       thumb.alt = '';
-      thumb.src = item.url;
+      thumb.src = url;
       thumb.onerror = () => {
+        if (item.url !== url) return;
         item.invalid = true;
         if (current === owner && drafts.get(owner.id) === composition) {
           notices.set(
@@ -2384,8 +2386,13 @@ async function chatAction(action) {
         text: reply
           ? `Replying to an earlier assistant message:\n${reply.replace(/^/gm, '> ')}\n\n${body}`
           : body,
-        fileNames: composition.images.map(({file}) => file.name)
+        fileNames: [],
+        stagedImages: []
       };
+      for (const item of composition.images) {
+        if (item.url) message.stagedImages.push(item);
+        else message.fileNames.push(item.file.name);
+      }
       pendingMessages.set(id, message);
       renderMessages(
         snapshot?.messages ?? cachedMessages(view),
@@ -2450,9 +2457,10 @@ async function chatAction(action) {
         composition.images,
         {
           guard,
-          onSubmit(fence) {
+          onSubmit(fence, uploadedImages) {
             delete view.cancelSend;
             message.fence = fence;
+            message.uploadedImages = uploadedImages;
             if (account === actor) markDelivery(id, submissionId);
           }
         }
@@ -2460,8 +2468,15 @@ async function chatAction(action) {
       if (account === actor) {
         if (marker(id)?.submissionId === submissionId)
           markDelivery(id, admitted ? submissionId : null, admitted);
-        if (admitted) settleSubmittedDraft(id);
-        else {
+        if (admitted) {
+          // Acknowledged sends must not retain Files in a background topic.
+          // A later visit can show their names until saved history arrives.
+          if (message.stagedImages.length) {
+            message.fileNames = composition.images.map(({file}) => file.name);
+            delete message.stagedImages;
+          }
+          settleSubmittedDraft(id);
+        } else {
           settleSubmittedDraft(id, true);
           if (current?.id === id) renderWithoutPending(current);
           notices.set(

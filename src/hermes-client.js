@@ -236,15 +236,16 @@ async function uploadAttachments(
 ) {
   const images = [],
     files = [];
-  for (const {file, url} of attachments) {
+  for (const {file} of attachments) {
+    const isImage = IMAGE_TYPES.includes(file.type);
     const response = await fetch(
-      url
+      isImage
         ? `/media/uploads/${submissionId}/${hasCaption ? 1 : 0}`
         : `/media/file-uploads/${submissionId}`,
       {
         method: 'POST',
         body: file,
-        headers: url
+        headers: isImage
           ? {'Content-Type': file.type}
           : {'X-Attachment-Name': encodeURIComponent(file.name)},
         mode: 'same-origin',
@@ -269,7 +270,7 @@ async function uploadAttachments(
     const {upload} = await response.json();
     if (typeof upload !== 'string' || upload.length > 4161)
       throw new Error('Invalid attachment receipt.');
-    (url ? images : files).push(upload);
+    (isImage ? images : files).push(upload);
   }
   return {...(images.length && {images}), ...(files.length && {files})};
 }
@@ -1514,7 +1515,11 @@ export class HermesClient {
       throw error;
     }
     const session_id = topic.target;
-    onSubmit(fence);
+    // The projected input keeps the exact stock filename from the upload receipt.
+    onSubmit(
+      fence,
+      uploads?.images?.map(upload => upload.split('/')[1])
+    );
     let receipt;
     try {
       receipt = await this.#call(link, 'prompt.submit', {

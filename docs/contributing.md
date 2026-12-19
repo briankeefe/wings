@@ -61,7 +61,7 @@ Use [`--suite reply-to-message`](../tests/e2e/reply-to-message.browser.mjs) to c
 
 Use `--suite link-reply-actions` to check a wrapped, link-only reply at the bottom of a scrollable transcript: default action visibility, link activation, exact Markdown on the clipboard, and Reply focus on phone and desktop.
 
-Use `--suite clipboard-paste` for Chromium clipboard and Ctrl+V checks, synthetic mixed and over-limit payloads, and deliberate sending through stock Hermes on both layouts.
+Use `--suite clipboard-paste` for Chromium clipboard and Ctrl+V checks, synthetic mixed and over-limit payloads, and deliberate sending through stock Hermes on both layouts. After checking draft recovery from a rejected upload, it holds the retry to verify the decoded outgoing preview before submission, then checks reuse without a sender download and persisted images on a fresh page.
 
 Use `--suite tool-labels` for live and expanded vision and MCP labels, matching accessible status, and separate groups for tool IDs that produce the same readable label.
 
