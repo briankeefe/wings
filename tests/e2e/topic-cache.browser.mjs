@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
 import {
   button,
   draft,
@@ -59,9 +60,11 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     );
   const frames = [];
   const background = [];
-  let hold, holdBinding, matrixTopic;
+  let hold, holdBinding, matrixTopic, receiptWindow;
   let changedProfile = false;
+  let sockets = 0;
   await page.routeWebSocket('**/api/ws?*', socket => {
+    sockets++;
     const server = socket.connectToServer();
     const requests = new Map();
     let describe;
@@ -73,6 +76,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
           'topic.history',
           'topic.read',
           'topic.initialize',
+          'prompt.submit',
           'session.resume',
           'session.transcript'
         ].includes(request.method)
@@ -97,6 +101,13 @@ await run('topic-cache', async ({context, page, screenshot}) => {
         requests.set(request.id, frame);
         frames.push(frame);
       }
+      if (receiptWindow && request.method === 'prompt.receipt') {
+        const shot = receiptWindow;
+        const index = shot.requests++;
+        shot.first ??= performance.now();
+        shot.peak = Math.max(shot.peak, ++shot.inFlight);
+        requests.set(request.id, {receipt: shot, index});
+      }
       server.send(raw);
     });
     server.onMessage(async raw => {
@@ -114,12 +125,30 @@ await run('topic-cache', async ({context, page, screenshot}) => {
         socket.send(raw);
         return;
       }
+      if (frame?.receipt) {
+        requests.delete(reply.id);
+        const {receipt, index} = frame;
+        await delay(150);
+        if (index === 0) await receipt.second.promise;
+        receipt.inFlight--;
+        receipt.order.push(index);
+        socket.send(raw);
+        if (index === 1) receipt.second.resolve();
+        return;
+      }
       if (frame) {
         requests.delete(reply.id);
         frame.bytes += Buffer.byteLength(raw);
         frame.rows = reply.result?.rows?.length;
         frame.reset = reply.result?.reset;
-        if (hold && frame.method === 'session.transcript') await hold.promise;
+        if (
+          hold &&
+          frame.method === 'session.transcript' &&
+          (!hold.once || !hold.frame)
+        ) {
+          hold.frame = frame;
+          await hold.promise;
+        }
       }
       socket.send(raw);
     });
@@ -243,16 +272,42 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   );
   if (phone) await leave();
   await unread().waitFor();
-  hold = Promise.withResolvers();
+  const abandoned = (hold = {...Promise.withResolvers(), once: true});
+  const socketCount = sockets;
   await open();
+  await eventually(() => abandoned.frame, 'First A transcript reply is held');
   await messages.last().getByText('New garden reply', {exact: true}).waitFor();
+  await draft(page).fill('Do not submit after leaving');
+  await button(page, 'Send').click();
+  await page.getByText('Do not submit after leaving', {exact: true}).waitFor();
   if (phone) await page.locator('#topics-back').click();
   await button(page, 'Other topic').click();
-  hold.resolve();
-  hold = undefined;
   await status(page, 'Ready');
+  assert.equal(
+    sockets,
+    socketCount,
+    'B uses the existing authenticated socket'
+  );
   assert.equal(await draft(page).inputValue(), 'Keep this unsent draft');
+  await draft(page).fill('B is editable while A is held');
   if (phone) await leave();
+  await unread().waitFor();
+  const reopened = (hold = {...Promise.withResolvers(), once: true});
+  await open();
+  await eventually(() => reopened.frame, 'New A issued its own history read');
+  assert.equal(await draft(page).inputValue(), 'Do not submit after leaving');
+  const beforeRelease = frames.length;
+  abandoned.resolve();
+  // Flush the released frame and give any stale pagination/receipt/read a turn.
+  await delay(75);
+  assert.equal(frames.length, beforeRelease);
+  assert.ok(!background.some(frame => frame.method === 'prompt.submit'));
+  assert.ok(!background.some(frame => frame.method === 'topic.read'));
+  assert.equal(await page.locator('#search').isDisabled(), true);
+  await draft(page).fill('');
+  await leave();
+  reopened.resolve();
+  hold = undefined;
   await unread().waitFor();
   await settings();
   assert.equal(await setting().count(), 0);
@@ -382,9 +437,84 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await button(page, 'Confirm start fresh').click();
   await status(page, 'Ready');
   await page.getByRole('separator', {name: 'Fresh context'}).waitFor();
+  // Resume the real fixture identity before checking actual admission receipts.
+  changedProfile = false;
+  await page.unroute('**/api/auth/me');
   await page.reload();
   await status(page, 'Ready');
   assert.equal(await messages.first().textContent(), 'Rewritten garden note');
+  const sendNote = async text => {
+    await draft(page).fill(text);
+    await button(page, 'Send').click();
+    await messages.last().getByText('Fixture reply', {exact: true}).waitFor();
+    await status(page, 'Ready');
+  };
+  await sendNote('Newest context note');
+  const archive = (hold = {...Promise.withResolvers(), once: true});
+  background.length = 0;
+  await page.reload();
+  await eventually(
+    () => archive.frame,
+    'Older segment is held after the proxy'
+  );
+  const newest = messages.getByText('Newest context note', {exact: true});
+  await newest.waitFor();
+  assert.equal(await messages.count(), 2);
+  assert.equal(await page.locator('#thread .message-actions').count(), 0);
+  assert.equal(await page.locator('#search').isDisabled(), true);
+  assert.equal(await page.locator('#files').isDisabled(), true);
+  assert.ok(!background.some(frame => frame.method === 'topic.read'));
+  await draft(page).fill('Keep editing while the archive loads');
+  const latestPosition = (await newest.boundingBox()).y;
+  const bottomGap = await messages
+    .last()
+    .evaluate(
+      row =>
+        document.querySelector('#feed').getBoundingClientRect().bottom -
+        row.getBoundingClientRect().bottom
+    );
+  assert.ok(
+    bottomGap < 48,
+    `Short latest segment was not bottom-aligned: ${bottomGap}`
+  );
+  archive.resolve();
+  hold = undefined;
+  await status(page, 'Ready');
+  assert.equal(await messages.first().textContent(), 'Rewritten garden note');
+  assert.equal(await messages.count(), 3);
+  const latestPositionShift = (await newest.boundingBox()).y - latestPosition;
+  assert.ok(Math.abs(latestPositionShift) <= 1);
+  assert.equal(
+    await draft(page).inputValue(),
+    'Keep editing while the archive loads'
+  );
+  assert.equal(await page.locator('#search').isDisabled(), false);
+  assert.equal(await page.locator('#files').isDisabled(), false);
+  for (let i = 2; i <= 8; i++) await sendNote(`Receipt turn ${i}`);
+  receiptWindow = {
+    first: null,
+    requests: 0,
+    inFlight: 0,
+    peak: 0,
+    order: [],
+    second: Promise.withResolvers()
+  };
+  await page.reload();
+  await status(page, 'Ready');
+  const receiptLatencyMs = Math.round(performance.now() - receiptWindow.first);
+  assert.equal(receiptWindow.requests, 8);
+  assert.equal(receiptWindow.peak, 4);
+  assert.notEqual(receiptWindow.order[0], 0, 'A later receipt arrived first');
+  assert.equal(await messages.count(), 17);
+  assert.deepEqual(
+    await page.locator('#thread article[data-role="user"]').allTextContents(),
+    [
+      'Rewritten garden note',
+      'Newest context note',
+      ...Array.from({length: 7}, (_, i) => `Receipt turn ${i + 2}`)
+    ]
+  );
+  receiptWindow = undefined;
   // Signing out must invalidate another running Wings page as well.
   const peer = await context.newPage();
   await peer.goto(bookmark);
@@ -432,5 +562,14 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.equal(await messages.count(), 0);
   assert.equal(await legacyEntry(), undefined);
   assert.deepEqual([...new Set(storageAccess)], ['removeItem']);
-  return {cold, firstOpen, firstPaintMs, warm, append, reload};
+  return {
+    cold,
+    firstOpen,
+    firstPaintMs,
+    warm,
+    append,
+    reload,
+    latestPositionShift,
+    receiptLatencyMs
+  };
 });

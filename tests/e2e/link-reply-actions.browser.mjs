@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
 import {
   button,
   createTopic,
@@ -18,11 +19,61 @@ const expected = `[${north}](${northURL})\n\n[${south}](${southURL})`;
 
 await run('link-reply-actions', async ({context, page, screenshot}) => {
   const phone = process.argv[2] === 'phone';
+  const feed = page.getByRole('region', {name: 'Message history'});
+  const earlier = page
+    .getByRole('article', {name: 'Assistant', exact: true})
+    .filter({hasText: 'Earlier observations.'});
+  const earlierActions = button(earlier, 'Message actions');
+  let gate;
+  await page.routeWebSocket('**/api/ws?*', browser => {
+    const stock = browser.connectToServer();
+    let binding;
+    browser.onMessage(raw => {
+      const request = JSON.parse(raw);
+      if (gate && request.method === 'topic.history') binding = request.id;
+      stock.send(raw);
+    });
+    stock.onMessage(async raw => {
+      if (gate && binding !== undefined && JSON.parse(raw).id === binding)
+        await gate.promise;
+      browser.send(raw);
+    });
+  });
   await createTopic(page, 'Field guides');
   await draft(page).fill('Show earlier observations');
   await button(page, 'Send').click();
   await page.getByText('Earlier observations.', {exact: true}).waitFor();
   await status(page, 'Ready');
+
+  // Hold stock validation to compare the same text at the tail before and after settlement.
+  const prose = earlier.locator('.reply-copy');
+  await page.evaluate(() => document.fonts.ready);
+  gate = Promise.withResolvers();
+  await page.goto(new URL('#/topics', page.url()).href);
+  await button(page, 'Field guides').click();
+  await prose.waitFor();
+  assert.equal(await earlierActions.count(), 0);
+  const cached = await prose.boundingBox();
+  await screenshot('cached-plain-reply');
+  gate.resolve();
+  gate = undefined;
+  await status(page, 'Ready');
+  const settled = await prose.boundingBox();
+  const warmShift = Math.abs(settled.y - cached.y);
+  assert.ok(warmShift <= 1, `The plain reply moved ${warmShift}px`);
+  assert.ok(
+    Math.abs((await earlier.boundingBox()).height - settled.height) <= 1
+  );
+  assert.equal(
+    await earlierActions.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.x + 22, box.y + 22));
+    }),
+    false,
+    'The unrevealed ellipsis cannot receive pointer input'
+  );
+  await screenshot('settled-plain-reply');
+
   await draft(page).fill('Show the links');
   await button(page, 'Send').click();
   const bookmark = page.url();
@@ -32,12 +83,99 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   const link = last.getByRole('link', {name: north});
   await link.waitFor();
   await status(page, 'Ready');
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const touchHolds = [];
+  if (phone) {
+    // Keep the long reply's end offscreen, then press at both edges of the feed.
+    const viewport = page.viewportSize();
+    await page.setViewportSize({width: 360, height: 540});
+    await earlier
+      .getByText('Earlier observations.', {exact: true})
+      .evaluate(el => el.scrollIntoView({block: 'start'}));
+    const touch = await context.newCDPSession(page);
+    const scroll = () => feed.evaluate(el => el.scrollTop);
+    const hold = async edge => {
+      const frame = await feed.boundingBox();
+      const press = {
+        x: Math.round(frame.x + frame.width - 20),
+        y: Math.round(frame.y + (edge === 'top' ? 76 : frame.height - 30))
+      };
+      assert.ok(
+        await prose.evaluate(
+          (el, {x, y}) => el.contains(document.elementFromPoint(x, y)),
+          press
+        ),
+        'The press lands on visible prose'
+      );
+      const row = await earlier.boundingBox();
+      assert.ok(row.y + row.height > frame.y + frame.height);
+      const before = await scroll();
+      await touch.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [press]
+      });
+      await delay(650);
+      await touch.send('Input.dispatchTouchEvent', {
+        type: 'touchEnd',
+        touchPoints: []
+      });
+      const group = earlier.getByRole('group', {name: 'Message actions'});
+      await group.waitFor();
+      const popup = await group.boundingBox();
+      assert.ok(popup.width >= 100, 'Action labels fit on one line');
+      assert.ok(
+        popup.x >= frame.x && popup.x + popup.width <= frame.x + frame.width
+      );
+      assert.ok(
+        popup.y >= frame.y && popup.y + popup.height <= frame.y + frame.height
+      );
+      assert.ok(press.x >= popup.x && press.x <= popup.x + popup.width);
+      const gap =
+        edge === 'top' ? popup.y - press.y : press.y - popup.y - popup.height;
+      assert.ok(gap >= 0 && gap <= 10, 'The popup opens adjacent to the press');
+      assert.equal(
+        await earlierActions.evaluate(el => getComputedStyle(el).opacity),
+        '0'
+      );
+      for (const label of ['Copy', 'Reply']) {
+        const target = await button(group, label).boundingBox();
+        assert.ok(target.width >= 44 && target.height >= 44);
+      }
+      const openScrollShift = (await scroll()) - before;
+      touchHolds.push({edge, press, popup, openScrollShift});
+      assert.ok(Math.abs(openScrollShift) <= 1);
+      await screenshot(`hold-${edge}`);
+      return before;
+    };
+    const beforeCopy = await hold('top');
+    await button(earlier, 'Copy').tap();
+    await earlier
+      .getByRole('status')
+      .filter({hasText: /^Copied$/})
+      .waitFor();
+    const plain =
+      `Earlier observations.\n\n${'An older field note.\n'.repeat(40)}`.trimEnd();
+    assert.equal(
+      await page.evaluate(() => navigator.clipboard.readText()),
+      plain
+    );
+    assert.ok(Math.abs((await scroll()) - beforeCopy) <= 1);
+    const beforeReply = await hold('bottom');
+    await button(earlier, 'Reply').tap();
+    assert.equal(
+      await page.locator('#reply-excerpt').textContent(),
+      `${plain.slice(0, 500).trimEnd()}…`
+    );
+    assert.ok(await draft(page).evaluate(el => el === document.activeElement));
+    assert.ok(Math.abs((await scroll()) - beforeReply) <= 1);
+    await button(page, 'Remove reply quote').tap();
+    await page.setViewportSize(viewport);
+  }
   // Reopen the settled conversation without the send anchor.
   await page.reload();
   assert.equal(page.url(), bookmark);
   await link.waitFor();
   const composer = page.locator('.composer');
-  const feed = page.getByRole('region', {name: 'Message history'});
   await eventually(
     () =>
       feed.evaluate(
@@ -57,8 +195,20 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
     assert.equal(await opacity(), '1');
   } else {
     assert.equal(await opacity(), '0');
+    const before = await last.boundingBox();
+    const scroll = await feed.evaluate(el => el.scrollTop);
     await last.hover();
     assert.equal(await opacity(), '1');
+    assert.deepEqual(await last.boundingBox(), before);
+    assert.equal(await feed.evaluate(el => el.scrollTop), scroll);
+    await page.mouse.move(1, 1);
+    await last.focus();
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Tab');
+    assert.ok(await actions.evaluate(el => el === document.activeElement));
+    assert.deepEqual(await last.boundingBox(), before);
+    assert.equal(await feed.evaluate(el => el.scrollTop), scroll);
+    const trigger = await actions.boundingBox();
+    assert.ok(trigger.x + trigger.width <= before.x);
   }
   await screenshot('settled');
 
@@ -90,7 +240,6 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
     if (phone) assert.ok(popup.y + popup.height <= compose.y);
     assert.ok(popup.y + popup.height <= viewport.height);
   };
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await open();
   await screenshot('actions');
   if (phone) await copy.tap();
@@ -116,6 +265,8 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   return {
     exactMarkdownCopied: true,
     activatedURL: northURL,
-    focusReturnedToDraft: true
+    focusReturnedToDraft: true,
+    warmShift,
+    touchHolds
   };
 });

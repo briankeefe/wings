@@ -46,6 +46,9 @@ SUITES += (
     'live-reply',
     'fast-switch-unread',
     'pwa-manifest',
+    'topic-filter',
+    'draft-continuity',
+    'topic-instructions',
 )
 
 
@@ -229,13 +232,19 @@ for path, colors in zip(sys.argv[1:], (
                             f'event: {kind}\ndata: {json.dumps(event)}\n\n'.encode()
                         )
                     return
-                last_user = next(
+                last_user_content = next(
                     (
-                        str(m.get('content'))
+                        m.get('content')
                         for m in reversed(request['messages'])
                         if m.get('role') == 'user'
                     ),
                     '',
+                )
+                parts = last_user_content if isinstance(last_user_content, list) else []
+                last_user = (
+                    '\n'.join(p['text'] for p in parts if p.get('type') == 'text')
+                    if suite == 'topic-instructions' and parts
+                    else str(last_user_content)
                 )
                 if (
                     suite == 'topic-running'
@@ -292,12 +301,6 @@ for path, colors in zip(sys.argv[1:], (
                         else 'Quote missing or changed.'
                     )
                 elif suite == 'clipboard-paste':
-                    content = next(
-                        m.get('content')
-                        for m in reversed(request['messages'])
-                        if m.get('role') == 'user'
-                    )
-                    parts = content if isinstance(content, list) else []
                     has_image = any(
                         p.get('type') == 'image_url'
                         and p['image_url']['url'].startswith('data:image/')
@@ -325,6 +328,11 @@ for path, colors in zip(sys.argv[1:], (
                     reply = 'The original reply finished.'
                 elif 'Late steering guidance' in last_user:
                     reply = 'Stock Hermes ran a follow-up.'
+                elif suite == 'topic-instructions' and any(
+                    f'Topic instructions:\nPrivate guidance {version}' in last_user
+                    for version in ('alpha', 'beta')
+                ):
+                    reply = 'Fixture saw topic guidance.'
                 elif suite == 'native-timeline' and 'Timeline second turn' in last_user:
                     if not release_reply.wait(25):
                         self.send_error(
@@ -633,7 +641,7 @@ for path, colors in zip(sys.argv[1:], (
             'context_length': 131072,
             'base_url': model_origin + '/v1',
         }
-        if suite in ('clipboard-paste', 'topic-delete'):
+        if suite in ('clipboard-paste', 'topic-delete', 'topic-instructions'):
             model_config['supports_vision'] = True
         mcp_config = {}
         if suite == 'tool-labels':
@@ -796,7 +804,7 @@ server.run()'''
                             'SELECT id,?,?,0 FROM topics WHERE thread=8',
                             ('reply:230', time.time()),
                         )
-            if suite in ('keyboard', 'topic-running'):
+            if suite in ('keyboard', 'topic-running', 'topic-filter'):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
                     registry.execute(
                         "INSERT INTO scheduled_unread(topic,event,stamp,seen) "
@@ -806,7 +814,7 @@ server.run()'''
                             time.time(),
                         ),
                     )
-                    if suite == 'keyboard':
+                    if suite in ('keyboard', 'topic-filter'):
                         registry.executemany(
                             "INSERT INTO topics(id,title,name_source,recent,empty_target) VALUES (?,?,'custom',?,?)",
                             [
@@ -818,6 +826,11 @@ server.run()'''
                                 )
                                 for i in range(1, 34)
                             ],
+                        )
+                    if suite == 'topic-filter':
+                        registry.execute(
+                            'UPDATE topics SET pinned=1 WHERE id=?',
+                            (f'topic-{13:032x}',),
                         )
             browser_env = {
                 **os.environ,

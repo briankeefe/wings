@@ -384,7 +384,13 @@ function addMessageActions(article, message) {
   popup.setAttribute('aria-label', 'Message actions');
   trigger.popoverTargetElement = popup;
   popup.addEventListener('beforetoggle', event => {
-    if (event.newState === 'closed') delete actions.dataset.touchOpen;
+    if (
+      event.newState === 'closed' &&
+      actions.hasAttribute('data-touch-open')
+    ) {
+      delete actions.dataset.touchOpen;
+      popup.removeAttribute('style');
+    }
   });
   const status = node('span', 'message-copy-status');
   status.setAttribute('role', 'status');
@@ -429,7 +435,7 @@ function addMessageActions(article, message) {
       event.pointerType !== 'touch' ||
       !event.isPrimary ||
       trigger.getClientRects().length === 0 ||
-      event.target.closest('button,a,video,audio,pre')
+      event.target.closest('button,a,video,audio,.reply-code,pre')
     )
       return;
     press = {
@@ -451,10 +457,10 @@ function addMessageActions(article, message) {
   });
   article.addEventListener('pointerup', event => {
     if (press?.id !== event.pointerId) return;
-    const held = event.timeStamp - press.time;
+    const {x, y, time} = press;
     press = undefined;
     if (
-      held < 500 ||
+      event.timeStamp - time < 500 ||
       getSelection()?.isCollapsed === false ||
       popup.matches(':popover-open')
     )
@@ -467,8 +473,41 @@ function addMessageActions(article, message) {
         popup.matches(':popover-open')
       )
         return;
+      const frame = feed.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      const viewportX = viewport?.offsetLeft ?? 0;
+      const viewportY = viewport?.offsetTop ?? 0;
+      const left = Math.max(frame.left, viewportX);
+      const top = Math.max(frame.top, viewportY);
+      const right = Math.min(
+        frame.right,
+        viewportX + (viewport?.width ?? innerWidth)
+      );
+      const bottom = Math.min(
+        frame.bottom,
+        viewportY + (viewport?.height ?? innerHeight)
+      );
+      if (x < left || x >= right || y < top || y >= bottom) return;
+
+      const edge = 6;
       actions.dataset.touchOpen = '';
-      popup.showPopover({source: trigger});
+      Object.assign(popup.style, {
+        left: `${x}px`,
+        top: `${y}px`,
+        maxWidth: `${Math.max(0, right - left - edge * 2)}px`,
+        maxHeight: `${Math.max(0, bottom - top - edge * 2)}px`
+      });
+      popup.showPopover();
+      const {width, height} = popup.getBoundingClientRect();
+      const above = y - height - 8;
+      const near = above >= top + edge ? above : y + 8;
+      const clampedX = Math.max(left + edge, Math.min(x, right - width - edge));
+      const clampedY = Math.max(
+        top + edge,
+        Math.min(near, bottom - height - edge)
+      );
+      popup.style.left = `${clampedX}px`;
+      popup.style.top = `${clampedY}px`;
     });
   });
 }

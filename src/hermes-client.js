@@ -452,7 +452,7 @@ export class HermesClient {
     this.#link = undefined;
     link.abort.abort(error);
     for (const call of link.calls.values()) {
-      clearTimeout(call.timeout);
+      call.cleanup();
       call.reject(error);
     }
     link.calls.clear();
@@ -480,7 +480,8 @@ export class HermesClient {
     return link;
   }
 
-  #call(link, method, params = {}) {
+  #call(link, method, params = {}, signal) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.#link !== link || link.socket?.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Hermes disconnected.'));
     }
@@ -489,12 +490,21 @@ export class HermesClient {
       const timeout = setTimeout(() => {
         this.#drop(link, new Error(`Hermes ${method} timed out.`));
       }, TIMEOUT);
-      link.calls.set(id, {resolve, reject, timeout});
+      const cleanup = () => {
+        clearTimeout(timeout);
+        signal?.removeEventListener('abort', abort);
+        link.calls.delete(id);
+      };
+      const abort = () => {
+        cleanup();
+        reject(signal.reason);
+      };
+      signal?.addEventListener('abort', abort, {once: true});
+      link.calls.set(id, {resolve, reject, cleanup});
       try {
         link.socket.send(JSON.stringify({jsonrpc: '2.0', id, method, params}));
       } catch (error) {
-        clearTimeout(timeout);
-        link.calls.delete(id);
+        cleanup();
         reject(error);
       }
     });
@@ -536,8 +546,7 @@ export class HermesClient {
     if (frame.method !== undefined) return;
     const call = link.calls.get(frame.id);
     if (!call) return;
-    link.calls.delete(frame.id);
-    clearTimeout(call.timeout);
+    call.cleanup();
     if (frame.error) {
       const error = new Error(frame.error.message || 'Hermes RPC failed.');
       error.code = frame.error.code;
@@ -608,11 +617,13 @@ export class HermesClient {
     };
   }
 
-  async readTopic(id, event) {
-    await this.#call(await this.#connected(), 'topic.read', {
-      session_id: id,
-      event
-    });
+  async readTopic(id, event, signal) {
+    await this.#call(
+      await this.#connected(),
+      'topic.read',
+      {session_id: id, event},
+      signal
+    );
   }
 
   async createTopic(name) {
@@ -678,7 +689,8 @@ export class HermesClient {
       if (topic.root === id) this.#topics.delete(sid);
   }
 
-  #mount(link, id, root) {
+  #mount(link, id, root, signal) {
+    signal?.throwIfAborted();
     if (!LOCAL_SESSION.test(id)) throw new Error('Invalid execution binding.');
     let topic = this.#topics.get(id);
     if (!topic)
@@ -688,25 +700,47 @@ export class HermesClient {
       );
     if (topic.root !== root)
       throw new Error('Unexpected topic for execution binding.');
-    if (topic.mount?.link === link) return topic.mount.done;
+    if (topic.mount?.link === link) {
+      // An explicit operation can adopt an in-flight foreground mount.
+      if (!signal) topic.mount.keep?.();
+      return topic.mount.done;
+    }
     const mount = {link, events: [], subscription: Symbol()};
     topic.mount = mount;
-    mount.done = this.#restore(link, id, topic, mount).catch(error => {
+    const discard = () => {
       if (topic.mount === mount) topic.mount = undefined;
-      throw error;
-    });
+    };
+    const pending = signal && new AbortController();
+    if (pending) {
+      const abandon = () => {
+        discard();
+        pending.abort(signal.reason);
+      };
+      signal.addEventListener('abort', abandon, {once: true});
+      mount.keep = () => {
+        signal.removeEventListener('abort', abandon);
+        delete mount.keep;
+      };
+    }
+    mount.done = this.#restore(link, id, topic, mount, pending?.signal)
+      .catch(error => {
+        discard();
+        throw error;
+      })
+      .finally(() => mount.keep?.());
     return mount.done;
   }
 
-  #replay(link, session_id, replay_epoch, last_sequence) {
-    return this.#call(link, 'session.events.since', {
-      session_id,
-      replay_epoch,
-      last_sequence
-    });
+  #replay(link, session_id, replay_epoch, last_sequence, signal) {
+    return this.#call(
+      link,
+      'session.events.since',
+      {session_id, replay_epoch, last_sequence},
+      signal
+    );
   }
 
-  async #restore(link, id, topic, mount) {
+  async #restore(link, id, topic, mount, signal) {
     const previous = topic.target;
     // The stock reconnect order lets resume catch up frames published after this replay.
     if (topic.epoch) {
@@ -715,8 +749,10 @@ export class HermesClient {
           link,
           previous,
           topic.epoch,
-          topic.sequence
+          topic.sequence,
+          signal
         );
+        signal?.throwIfAborted();
         if (!replay.snapshot_required) {
           for (const event of replay.events)
             if (event.session_id === previous) this.#observe(topic, event);
@@ -728,9 +764,13 @@ export class HermesClient {
         if (error.reason !== 'not_found') throw error;
       }
     }
-    const snapshot = await this.#call(link, 'session.resume', {
-      session_id: previous
-    });
+    const snapshot = await this.#call(
+      link,
+      'session.resume',
+      {session_id: previous},
+      signal
+    );
+    signal?.throwIfAborted();
     if (snapshot.session_id !== previous || !present(snapshot.replay_epoch)) {
       throw new Error('Hermes did not resume the requested binding.');
     }
@@ -742,8 +782,10 @@ export class HermesClient {
         link,
         previous,
         snapshot.replay_epoch,
-        cursor
+        cursor,
+        signal
       );
+      signal?.throwIfAborted();
       if (!replay.snapshot_required) {
         for (const event of replay.events)
           if (
@@ -951,10 +993,14 @@ export class HermesClient {
     }
   }
 
-  async #binding(link, id) {
-    const {segments, target} = await this.#call(link, 'topic.history', {
-      session_id: id
-    });
+  async #binding(link, id, signal) {
+    const {segments, target} = await this.#call(
+      link,
+      'topic.history',
+      {session_id: id},
+      signal
+    );
+    signal?.throwIfAborted();
     if (
       !Array.isArray(segments) ||
       !segments.every(s => LOCAL_SESSION.test(s)) ||
@@ -1030,9 +1076,9 @@ export class HermesClient {
     return {target, segments, parts, preview: historyPreview(messages)};
   }
 
-  async openTopic(id, cache) {
+  async openTopic(id, cache, signal, onLatest) {
     const link = await this.#connected();
-    const {segments, target} = await this.#binding(link, id);
+    const {segments, target} = await this.#binding(link, id, signal);
     const saved = cache?.entry;
     const matches =
       saved?.target === target &&
@@ -1048,76 +1094,90 @@ export class HermesClient {
         fence: target,
         history: cache && {target, segments, parts: [], preview: []}
       };
-    const parts = [];
-    const messages = [];
-    let active;
-    let heldRows = 0;
-    let reply;
-    for (const [index, segment] of segments.entries()) {
-      active = await this.#mount(link, segment, id);
-      if (segment !== segments[0])
-        messages.push({
-          role: 'separator',
-          id: `fresh:${segment}`,
-          content: 'Fresh context'
-        });
-      const revision = active.historyRevision;
+    const parts = Array(segments.length).fill(null);
+    const groups = Array(segments.length);
+    const active = await this.#mount(link, target, id, signal);
+    const revision = active.historyRevision;
+    let remaining = topicCacheRows;
+    let latest;
+    // Verify the active context before requesting any older segment. Store
+    // results by binding order so older rows can only prepend to that context.
+    for (let index = segments.length - 1; index >= 0; index--) {
+      const segment = segments[index];
+      const current = segment === target;
+      const mounted = current
+        ? active
+        : await this.#mount(link, segment, id, signal);
+      signal.throwIfAborted();
       // Use the live read path while the transcript can still be changing.
       const history =
-        cache && !active.busy
+        cache && !mounted.busy
           ? await this.#pollMessages(
               link,
               segment,
               matches ? saved.parts?.[index] : undefined,
-              () => cache.invalidate()
+              () => cache.invalidate(undefined, segment),
+              undefined,
+              signal
             )
           : null;
-      if (cache) {
-        const part = history?.part;
-        parts.push(part ?? null);
-        heldRows += part?.rows.length ?? 0;
-        for (let i = 0; heldRows > topicCacheRows; i++) {
-          heldRows -= parts[i]?.rows.length ?? 0;
-          parts[i] = null;
-        }
+      const part = history?.part;
+      if (part) {
+        if (part.rows.length <= remaining) parts[index] = part;
+        remaining = Math.max(0, remaining - part.rows.length);
       }
-      const result = await this.#messages(
+      const {messages, reply} = await this.#messages(
         link,
-        active,
+        mounted,
         segment,
-        segment === target,
-        history?.pages
+        current,
+        history?.pages,
+        signal
       );
-      if (segment === target) {
-        // A saved-row read racing completion is not a settlement snapshot.
+      signal.throwIfAborted();
+      if (index)
+        messages.unshift({
+          role: 'separator',
+          id: `fresh:${segment}`,
+          content: 'Fresh context'
+        });
+      groups[index] = messages;
+      if (current) {
         if (active.historyRevision !== revision) return null;
-        reply = result.reply;
+        latest = {
+          messages,
+          busy: active.busy,
+          fence: target,
+          subscription: active.mount?.subscription,
+          reply,
+          runningGeneration:
+            active.running && Number.isSafeInteger(active.generation)
+              ? active.generation
+              : null
+        };
+        if (index && messages.some(message => rowId(message.id)))
+          onLatest(latest);
       }
-      messages.push(...result.messages);
     }
+    // An event while loading older contexts also invalidates settlement.
+    if (active.historyRevision !== revision) return null;
+    const messages = groups.length === 1 ? latest.messages : groups.flat();
     return {
+      ...latest,
       messages,
       history: cache && {
         target,
         segments,
         parts,
         preview: historyPreview(messages)
-      },
-      busy: active.busy,
-      fence: target,
-      subscription: active.mount?.subscription,
-      reply,
-      runningGeneration:
-        active.running && Number.isSafeInteger(active.generation)
-          ? active.generation
-          : null
+      }
     };
   }
 
   // Only the stock oldest-order cursor proves the covered prefix was unchanged.
   // ponytail: an over-limit segment keeps a preview, but reads its whole history
   // again; the stock API has no cursor to validate a latest-order tail in place.
-  async #pollMessages(link, session_id, held, reset, canRead) {
+  async #pollMessages(link, session_id, held, reset, canRead, signal) {
     let cursor =
       typeof held?.cursor === 'string' && Array.isArray(held.rows)
         ? held.cursor
@@ -1129,17 +1189,18 @@ export class HermesClient {
       if (canRead && !canRead()) return null;
       let page;
       try {
-        page = await this.#call(link, 'session.transcript', {
-          session_id,
-          order: 'oldest',
-          limit: 100,
-          ...(cursor && {cursor})
-        });
+        page = await this.#call(
+          link,
+          'session.transcript',
+          {session_id, order: 'oldest', limit: 100, ...(cursor && {cursor})},
+          signal
+        );
       } catch (error) {
         if (error.reason !== 'invalid_params') throw error;
         reset();
         return null;
       }
+      signal?.throwIfAborted();
       if (
         page.session_id !== session_id ||
         !Array.isArray(page.rows) ||
@@ -1180,16 +1241,17 @@ export class HermesClient {
     }
   }
 
-  async #latestMessages(link, session_id) {
+  async #latestMessages(link, session_id, signal) {
     const pages = [];
     let cursor;
     do {
-      const page = await this.#call(link, 'session.transcript', {
-        session_id,
-        order: 'latest',
-        limit: 100,
-        ...(cursor && {cursor})
-      });
+      const page = await this.#call(
+        link,
+        'session.transcript',
+        {session_id, order: 'latest', limit: 100, ...(cursor && {cursor})},
+        signal
+      );
+      signal?.throwIfAborted();
       if (
         page.session_id !== session_id ||
         (cursor && (page.reset || cursor === page.next_cursor))
@@ -1202,8 +1264,9 @@ export class HermesClient {
     return pages.reverse();
   }
 
-  async #messages(link, topic, session_id, current, pages) {
-    pages ??= await this.#latestMessages(link, session_id);
+  async #messages(link, topic, session_id, current, pages, signal) {
+    signal?.throwIfAborted();
+    pages ??= await this.#latestMessages(link, session_id, signal);
     const rows = new Map();
     const messages = [];
     const traces = new Map();
@@ -1269,9 +1332,13 @@ export class HermesClient {
           // Only the raw kind on the same persisted row proves it was synthetic.
           if (role === 'user' && row.display_kind === 'auto_continue') {
             if (!recoveryRows) {
-              const snapshot = await this.#call(link, 'session.resume', {
-                session_id
-              });
+              const snapshot = await this.#call(
+                link,
+                'session.resume',
+                {session_id},
+                signal
+              );
+              signal?.throwIfAborted();
               if (snapshot.session_id !== session_id)
                 throw new Error('Hermes did not resume the requested binding.');
               recoveryRows = new Set();
@@ -1323,14 +1390,11 @@ export class HermesClient {
         calls: [...topic.tools.values()],
         live: true
       });
-    for (const [admissionId, entry] of topic.admissions) {
-      if (
-        (entry.user && !rows.has(entry.user)) ||
-        (entry.reply && !rows.has(entry.reply))
-      )
-        continue;
-      const proof = await this.#proof(link, session_id, admissionId, entry);
-      if (!proof) continue;
+    const receipts = [];
+    const applyReceipt = async ([entry, pending]) => {
+      const proof = await pending;
+      signal?.throwIfAborted();
+      if (!proof) return;
       const user = rows.get(proof.user)?.row;
       const reply = rows.get(proof.reply);
       if (
@@ -1339,7 +1403,7 @@ export class HermesClient {
           user.display_metadata?.submission_id !== entry.submissionId) ||
         reply?.row.role !== 'assistant'
       )
-        continue;
+        return;
       if (!reply.row.truncated) reply.message.files = proof.files;
       if (proof.calls.length) {
         const trace = traces.get(proof.user);
@@ -1352,7 +1416,22 @@ export class HermesClient {
             live: false
           });
       }
+    };
+    // Read ahead on the same authenticated socket, but apply in admission
+    // order even if a later receipt arrives first.
+    for (const [admissionId, entry] of topic.admissions) {
+      if (
+        (entry.user && !rows.has(entry.user)) ||
+        (entry.reply && !rows.has(entry.reply))
+      )
+        continue;
+      if (receipts.length === 4) await applyReceipt(receipts.shift());
+      const pending = this.#proof(link, session_id, admissionId, entry, signal);
+      // A later receipt can fail before its turn to be applied.
+      void pending.catch(() => {});
+      receipts.push([entry, pending]);
     }
+    for (const receipt of receipts) await applyReceipt(receipt);
     const reply = topic.reply;
     let preview;
     if (
@@ -1398,68 +1477,58 @@ export class HermesClient {
     return {messages, reply: preview};
   }
 
-  #proof(link, session_id, admission_id, entry) {
+  async #proof(link, session_id, admission_id, entry, signal) {
     if (entry.proof !== undefined) return entry.proof;
-    if (entry.read?.link === link) return entry.read.done;
-    const read = {link};
-    entry.read = read;
-    read.done = this.#call(link, 'prompt.receipt', {
-      session_id,
-      admission_id,
-      include_result: true
-    })
-      .then(
-        receipt => {
-          if (
-            receipt.admission_id !== admission_id ||
-            receipt.ref?.session_id !== session_id ||
-            receipt.ref?.profile_id !== this.#profile
-          )
-            throw new Error('Hermes receipt destination mismatch.');
-          if (receipt.status !== 'terminal') return null;
-          const result = receipt.result;
-          const exact = result?.persisted_turn;
-          const user = exact?.user_row_id;
-          const reply = exact?.final_assistant_row_id;
-          let proof = null;
-          if (
-            receipt.outcome === 'completed' &&
-            result?.session_id === session_id &&
-            rowId(user) &&
-            rowId(reply) &&
-            user !== reply &&
-            Array.isArray(exact.row_ids) &&
-            exact.row_ids.includes(user) &&
-            exact.row_ids.includes(reply) &&
-            (!entry.user || entry.user === user) &&
-            (!entry.reply || entry.reply === reply)
-          ) {
-            // Signed reply files need exact row anchors, not proof of the entire turn.
-            const complete = exact.complete === true;
-            const files = complete
-              ? generatedFilesFromTurn(result, receipt.ref.profile_id)
-              : [];
-            if (Array.isArray(result.channel_files))
-              files.push(...result.channel_files);
-            const calls = complete ? receiptTools(result) : [];
-            if (files.length || calls.length)
-              proof = {user, reply, files, calls};
-          }
-          return (entry.proof = proof);
-        },
-        error => {
-          if (
-            error.reason === 'not_found' ||
-            error.reason === 'permission_denied'
-          )
-            return (entry.proof = null);
-          throw error;
-        }
-      )
-      .finally(() => {
-        if (entry.read === read) entry.read = undefined;
-      });
-    return read.done;
+    let receipt;
+    try {
+      receipt = await this.#call(
+        link,
+        'prompt.receipt',
+        {session_id, admission_id, include_result: true},
+        signal
+      );
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error.reason === 'not_found' || error.reason === 'permission_denied')
+        return (entry.proof = null);
+      throw error;
+    }
+    signal?.throwIfAborted();
+    if (
+      receipt.admission_id !== admission_id ||
+      receipt.ref?.session_id !== session_id ||
+      receipt.ref?.profile_id !== this.#profile
+    )
+      throw new Error('Hermes receipt destination mismatch.');
+    if (receipt.status !== 'terminal') return null;
+    const result = receipt.result;
+    const exact = result?.persisted_turn;
+    const user = exact?.user_row_id;
+    const reply = exact?.final_assistant_row_id;
+    let proof = null;
+    if (
+      receipt.outcome === 'completed' &&
+      result?.session_id === session_id &&
+      rowId(user) &&
+      rowId(reply) &&
+      user !== reply &&
+      Array.isArray(exact.row_ids) &&
+      exact.row_ids.includes(user) &&
+      exact.row_ids.includes(reply) &&
+      (!entry.user || entry.user === user) &&
+      (!entry.reply || entry.reply === reply)
+    ) {
+      // Signed reply files need exact row anchors, not proof of the entire turn.
+      const complete = exact.complete === true;
+      const files = complete
+        ? generatedFilesFromTurn(result, receipt.ref.profile_id)
+        : [];
+      if (Array.isArray(result.channel_files))
+        files.push(...result.channel_files);
+      const calls = complete ? receiptTools(result) : [];
+      if (files.length || calls.length) proof = {user, reply, files, calls};
+    }
+    return (entry.proof = proof);
   }
 
   async send(id, text, submissionId, fence, attachments, {guard, onSubmit}) {

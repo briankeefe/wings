@@ -130,7 +130,7 @@ Codex and Claude thinking levels need the matching stock Python environment. Goo
 
 ## Topic and attachment limits
 
-Start fresh preserves the topic's bookmark, instructions, and model settings. Previous turns stay visible while Hermes retains them, and they don't go to the new session. The Hermes profile, memory, skills, tools, and filesystem are still shared. Wings includes topic instructions as plain text in each subsequent message to Hermes, including in history; clear the field to stop sending them. An operator who deletes a transcript or media file in Hermes also removes it from Wings.
+Start fresh preserves the topic's bookmark, instructions, and model settings. Previous turns stay visible while Hermes retains them, and they don't go to the new session. The Hermes profile, memory, skills, tools, and filesystem are still shared. Wings includes topic instructions as plain text in each subsequent Send to Hermes; clear the field to stop sending them. Hermes still stores the wrapped prompt. Wings records a digest and text boundaries per wrapped submission so Chat and Search can omit the generated wrapper without storing a second transcript or stripping stock attachment context. Old rows without matching proof are unchanged. Rollback does not rewrite Hermes history and may show the wrapper again. An operator who deletes a transcript or media file in Hermes also removes it from Wings.
 
 To set a topic emoji, focus its emoji field in Topic settings. On macOS, press Ctrl+Cmd+Space or Fn+E to open the [Character Viewer](https://support.apple.com/en-us/102650). On Windows, press Win+. to open the [emoji panel](https://support.microsoft.com/en-us/windows/hardware/input-devices/windows-keyboard-tips-and-tricks). On Linux, the shortcut depends on your desktop and input method; [KDE's picker](https://linux.kde.org/docs/char-input/) copies the emoji for you to paste. To replace an emoji, select it first.
 
@@ -166,6 +166,17 @@ Prefetch does not mark topics read or authorize sending. An explicit Send can
 wait in the open page during a transient connection or history check; it cannot
 submit until Wings verifies the same signed-in account and idle topic binding.
 No pending message is saved to the history cache or submitted on reload.
+
+### Unsent drafts
+
+The signed-in tab keeps up to 12 active topic drafts in `sessionStorage`, with
+limits of 16,384 UTF-16 code units per draft and 131,072 total including metadata.
+Reload restores only operator text, scoped to the verified account, Hermes
+profile, topic, and original context. Quote and attachment presence is recorded
+for review, not their contents or filenames. No pending submissions or transcript
+text are saved as drafts. Draft records are removed on clear, submission, topic
+deletion, sign-out, expired sign-in, or an account or profile change. Drafts
+still work in memory if tab storage is unavailable or the draft exceeds the limits.
 
 ### Session rotation and media
 

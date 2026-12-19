@@ -18,9 +18,75 @@
   align-items: center;
   gap: 4px;
 }
+#topic-filter-toggle {
+  margin-inline-start: auto;
+}
+#topic-filter-toggle[aria-expanded='true'] {
+  background: var(--hover);
+  color: var(--accent);
+  box-shadow: none;
+}
+#topic-filter {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  padding: 8px max(12px, env(safe-area-inset-right)) 8px
+    max(12px, env(safe-area-inset-left));
+  background: var(--panel);
+}
+#topics:has(#topic-filter:not([hidden])) {
+  scroll-padding-block-start: 62px;
+}
+.topic-filter-field {
+  display: flex;
+  background: var(--field);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+}
+#topic-filter-name {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  color: var(--heading);
+}
+#topic-filter-name::-webkit-search-cancel-button {
+  appearance: none;
+}
+#topic-filter-clear {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  border-radius: 5px;
+}
+#topic-filter-name:placeholder-shown + #topic-filter-clear {
+  visibility: hidden;
+}
+.topic-filter-field > :focus-visible {
+  outline-offset: -2px;
+}
+
+@media (min-width: 741px) and (min-height: 601px),
+  (min-width: 741px) and (orientation: portrait) {
+  /* Keep all three header actions at 44px in the existing rail. */
+  #app .identity:has(#topic-filter-toggle) {
+    padding-inline: 8px 4px;
+    gap: 0;
+  }
+  .identity .brand {
+    gap: 4px;
+    min-width: 0;
+  }
+  .identity .brand > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
 #new-topic {
   width: 44px;
-  margin-inline-start: auto;
   color: var(--link);
 }
 .channel-item {
@@ -75,11 +141,13 @@
   margin-inline: calc((var(--unread-badge-size) - 8px) / 2);
 }
 #topics-status,
+#topic-filter-status,
 #topics-empty {
   font: normal 0.875rem/1.45 var(--sans);
   color: var(--muted);
 }
 #topics-status:not(:empty):not(.sr),
+#topic-filter-status:not(.sr),
 #topics-empty {
   padding: 8px 16px;
 }
@@ -669,14 +737,14 @@ dialog .scope-bar button:not(.primary) {
 #app[data-page='topics'] .archive-arrow {
   display: none;
 }
-#topic-rows:not(:empty) {
+#topic-rows:has(.topic-row:not([hidden])) {
   border-bottom: 1px solid var(--divider);
   background: color-mix(in srgb, var(--panel) 70%, var(--canvas));
 }
 .archive-meta {
   font-variant-numeric: tabular-nums;
 }
-.topic-row + .topic-row {
+.topic-row:not([hidden]) ~ .topic-row:not([hidden]) {
   border-top: 1px solid var(--divider);
 }
 button.channel-item:is(:hover, :active) {
