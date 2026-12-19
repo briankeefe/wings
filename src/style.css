@@ -266,6 +266,12 @@ dialog {
 #feed[data-anchor-send] {
   overflow-anchor: none;
 }
+/* Keep a short, nonempty fresh context at the same position when older rows prepend. */
+#feed:not([data-anchor-send])
+  #thread:has(> .context-separator):not(:has(> .context-separator:last-child)) {
+  min-height: 100%;
+  align-content: end;
+}
 #feed::after {
   content: '';
   display: block;

@@ -99,6 +99,7 @@ FILE_BYTES = 16 << 20
 FILE_UPLOAD = re.compile(rf'/media/file-uploads/({SUBMISSION})')
 FILE_OUTPUT = re.compile(rf'/media/outputs/({DIGEST})/([^/]+)')
 STOCK_UPLOAD = re.compile(r'web-[a-f0-9]{16}-[A-Za-z0-9_.-]{1,120}')
+TOPIC_INSTRUCTIONS = 'Topic instructions:\n'
 VISION_NOTE = re.compile(
     r"\[The user sent an image(?:~ Here's what I can see| but I couldn't quite see it|"
     r" but something went wrong)[\s\S]*?image_url: ([^\r\n\]]+?)(?: ~)?\](?:\n\n|\Z)"
@@ -991,6 +992,12 @@ class Topics:
                 topic TEXT NOT NULL, session TEXT NOT NULL, submission TEXT NOT NULL, note TEXT,
                 PRIMARY KEY(topic, session, submission)
             );
+            CREATE TABLE IF NOT EXISTS topic_instruction_submissions (
+                topic TEXT NOT NULL, session TEXT NOT NULL, submission TEXT NOT NULL,
+                body_offset INTEGER NOT NULL, wrapped_length INTEGER NOT NULL,
+                wrapped_digest BLOB NOT NULL,
+                PRIMARY KEY(topic, session, submission)
+            );
             CREATE TABLE IF NOT EXISTS topics (
                 id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, name_source TEXT NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0, recent REAL NOT NULL, empty_target TEXT NOT NULL,
@@ -1181,6 +1188,7 @@ class Topics:
                     'topic_emoji',
                     'scheduled_unread',
                     'image_guidance_submissions',
+                    'topic_instruction_submissions',
                 ):
                     self.db.execute(f'DELETE FROM {table} WHERE topic=?', (root,))
                 for table in ('topics', 'native_topics', 'web_roots', 'picker_updates'):
@@ -1630,6 +1638,7 @@ class ChannelSocket:
                     instructions = db.execute(
                         'SELECT text FROM topic_instructions WHERE topic=?', (root,)
                     ).fetchone()
+                    projection = None
                     if instructions and (
                         has_caption or uploads or params.get('attachments')
                     ):
@@ -1642,7 +1651,15 @@ class ChannelSocket:
                                 else 'Please look at the attached image(s).'
                             )
                         )
-                        text = f'Topic instructions:\n{instructions[0]}\n\nMessage:\n{message}'
+                        prefix = f'{TOPIC_INSTRUCTIONS}{instructions[0]}\n\nMessage:\n'
+                        text = prefix + message
+                        projection = (
+                            len(prefix) if has_caption else len(text),
+                            len(text),
+                            hashlib.sha256(
+                                text.encode('utf-8', 'surrogatepass')
+                            ).digest(),
+                        )
                     if refs:
                         text = '\n\n'.join(
                             part for part in ('\n'.join(refs), text) if part
@@ -1683,6 +1700,13 @@ class ChannelSocket:
                                 'INSERT INTO image_guidance_submissions VALUES (?,?,?,?)',
                                 (*key, note),
                             )
+                            if projection is not None:
+                                # Only the first payload for this binding and submission
+                                # can authorize hiding text from the stock transcript.
+                                db.execute(
+                                    'INSERT INTO topic_instruction_submissions VALUES (?,?,?,?,?,?)',
+                                    (*key, *projection),
+                                )
                     if refs:
                         with db:
                             db.execute(
@@ -1908,6 +1932,31 @@ class ChannelSocket:
                         row['text'] = ''
                     elif row['text'].startswith(prefix + '\n\n'):
                         row['text'] = row['text'][len(prefix) + 2 :]
+                text = row.get('text')
+                if not isinstance(text, str) or not text.startswith(TOPIC_INSTRUCTIONS):
+                    continue
+                projection = self.topics.db.execute(
+                    'SELECT body_offset, wrapped_length, wrapped_digest '
+                    'FROM topic_instruction_submissions '
+                    'WHERE topic=? AND session=? AND submission=?',
+                    (root, sid, submission),
+                ).fetchone()
+                if not projection:
+                    continue
+                offset, length, digest = projection
+                # Stock can append expanded file context to a verified upload.
+                # Match the entire original prompt and leave that suffix intact.
+                if len(text) != length and not (
+                    files and text.startswith('\n\n--- Attached Context ---\n', length)
+                ):
+                    continue
+                if (
+                    digest
+                    == hashlib.sha256(
+                        text[:length].encode('utf-8', 'surrogatepass')
+                    ).digest()
+                ):
+                    row['text'] = text[offset:]
         if method == 'prompt.receipt':
             self.topics.images.output_files(result, sid, params.get('admission_id'))
         return result

@@ -59,9 +59,13 @@ Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to
 
 Use [`--suite reply-to-message`](../tests/e2e/reply-to-message.browser.mjs) to check the exact quoted prompt at the model after **Start fresh**, plus cancel, failed upload, topic switching, and the no-Steer guard.
 
-Use `--suite link-reply-actions` to check a wrapped, link-only reply at the bottom of a scrollable transcript: default action visibility, link activation, exact Markdown on the clipboard, and Reply focus on phone and desktop.
+Use `--suite link-reply-actions` to compare plain reply geometry across warm history validation, check that unrevealed actions are not pointer targets, and verify a wrapped link-only reply, exact clipboard Markdown, and Reply focus on both layouts. The phone check also holds visible prose while the end of a long reply is offscreen, then taps Copy and Reply without moving the transcript.
 
 Use `--suite clipboard-paste` for Chromium clipboard and Ctrl+V checks, synthetic mixed and over-limit payloads, and deliberate sending through stock Hermes on both layouts. After checking draft recovery from a rejected upload, it holds the retry to verify the decoded outgoing preview before submission, then checks reuse without a sender download and persisted images on a fresh page.
+
+Use `--suite draft-continuity` to check multiline selection and inner scroll across topic switches, same-tab reload, context and omission review, account and profile isolation, cleanup, storage failure, and no replay after an explicit pending Send.
+
+Use `--suite topic-instructions` to check that stock Hermes receives topic guidance while the saved chat, attachment captions, and search show only what the operator typed, even after an instruction edit and reload. It also checks the pending and saved photo position and literal instruction examples.
 
 Use `--suite tool-labels` for live and expanded vision and MCP labels, matching accessible status, and separate groups for tool IDs that produce the same readable label.
 
@@ -70,10 +74,13 @@ Use `--suite topic-delete` (Node 22.13+ for built-in SQLite) to check cancel, a 
 Use `--suite topic-cache` to measure first-open transcript requests and bytes,
 hold the foreground `topic.history` reply while opening a warm topic, and
 verify that its preview has no message actions or persistent writes and does
-not mark the unread reply before validation. The same suite checks draft focus,
-fast switches, legacy storage purge without reads or writes, appends, rewrites,
-cold reload, reconnect, account and profile changes, Start fresh, deletion, and
-sign-out on both layouts.
+not mark the unread reply before validation. It switches A → B → A while an
+abandoned response is held, verifies that B is editable on the same socket,
+and checks that abandoned reads neither continue nor submit a deferred draft.
+It also holds an older **Start fresh** segment to check the latest context's
+position and controls, and delays eight real receipts to check that at most
+four are in flight. The suite also covers legacy storage purge, appends,
+rewrites, reconnect, account and profile changes, deletion, and sign-out.
 
 Use `--suite accepted-history` to hold real history replies during an idle
 refresh. It checks that explicit Send appears immediately, submits once after
@@ -81,6 +88,8 @@ validation, and restores the draft if validation fails. It also checks offline
 Send and recovery after a missing history row or admission acknowledgement.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It also checks that prefetch and repeated projection never mark or count an event twice.
+
+Use `--suite topic-filter` to check local filtering of Topics on phone and desktop. It checks case-insensitive matches, pin order and unread status, zero list or history requests while filtering, offline use, clear and Escape restoration, draft isolation, and fit at 320 CSS px.
 
 For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve the status slots even when neither indicator is visible.
 

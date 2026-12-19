@@ -49,6 +49,10 @@ const topicsPane = $('#topics'),
   feed = $('#feed'),
   workspace = $('#workspace');
 const topicsToggle = $('#topics-toggle');
+const topicFilterToggle = $('#topic-filter-toggle'),
+  topicFilter = $('#topic-filter'),
+  topicFilterName = $('#topic-filter-name'),
+  topicFilterStatus = $('#topic-filter-status');
 const topicsStatus = $('#topics-status'),
   topicsSkeleton = $('#topics-skeleton');
 const skeletonRow = topicsSkeleton.firstElementChild;
@@ -230,6 +234,19 @@ const drafts = new Map(),
   operations = new Map();
 const submittedDrafts = new Map(),
   unsentDrafts = new Map();
+const tabDraftKey = 'channels.webapp.drafts.v1';
+const tabDraftLimit = 12,
+  tabDraftTextLimit = 16 * 1024,
+  tabDraftStorageLimit = 128 * 1024;
+const omittedDraftParts = [
+  '',
+  'The reply quote was',
+  'Attached files were',
+  'The reply quote and attached files were'
+];
+let loadedDraftScope,
+  draftSaveTimer,
+  draftAccountEpoch = 0;
 const deliveryMarkers = new Map(),
   stopRequested = new Set(),
   notices = new Map();
@@ -305,9 +322,117 @@ function releaseDraft(composition) {
     if (item.url) URL.revokeObjectURL(item.url);
 }
 
+function saveTabDrafts() {
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = undefined;
+  if (!cacheScope || loadedDraftScope !== cacheScope) return;
+  const scope = JSON.stringify(cacheScope);
+  const entries = [];
+  let remaining = tabDraftStorageLimit - scope.length - 5;
+  // ponytail: keep the newest bounded drafts; oversized text stays in memory.
+  for (const [id, composition] of [...drafts].reverse()) {
+    const {value, fence, reply, images, mayHaveSteered} = composition;
+    if (!fence || value.length > tabDraftTextLimit || mayHaveSteered) continue;
+    const omitted =
+      (composition.omitted ?? 0) |
+      Number(Boolean(reply)) |
+      (images.length ? 2 : 0);
+    const entry = JSON.stringify([id, fence, value, omitted]);
+    const size = entry.length + Number(entries.length > 0);
+    if (size > remaining) continue;
+    entries.push(entry);
+    remaining -= size;
+    if (entries.length === tabDraftLimit) break;
+  }
+  try {
+    if (entries.length)
+      sessionStorage.setItem(
+        tabDraftKey,
+        `[${scope},[${entries.reverse().join(',')}]]`
+      );
+    else sessionStorage.removeItem(tabDraftKey);
+  } catch {
+    // A failed overwrite must not leave an older, possibly submitted draft.
+    discardTabDrafts();
+  }
+}
+
+function discardTabDrafts() {
+  try {
+    sessionStorage.removeItem(tabDraftKey);
+  } catch {} // Memory drafts still work if storage is blocked.
+}
+
+function loadTabDrafts() {
+  if (loadedDraftScope === cacheScope) return;
+  loadedDraftScope = cacheScope;
+  try {
+    const saved = sessionStorage.getItem(tabDraftKey);
+    if (!saved) return;
+    const state = saved.length <= tabDraftStorageLimit && JSON.parse(saved);
+    if (
+      state?.[0] !== cacheScope ||
+      !Array.isArray(state[1]) ||
+      state[1].length > tabDraftLimit
+    ) {
+      discardTabDrafts();
+      return;
+    }
+    for (const entry of state[1]) {
+      if (!Array.isArray(entry)) continue;
+      const [id, fence, value, omitted] = entry;
+      if (
+        topics.has(id) &&
+        typeof fence === 'string' &&
+        fence &&
+        typeof value === 'string' &&
+        value.length <= tabDraftTextLimit &&
+        [0, 1, 2, 3].includes(omitted) &&
+        (value || omitted)
+      )
+        drafts.set(id, {value, fence, omitted, images: []});
+    }
+    if (drafts.size !== state[1].length) saveTabDrafts();
+  } catch {
+    discardTabDrafts();
+  }
+}
+
+function rememberDraft(id, composition) {
+  const existed = drafts.delete(id);
+  if (composition.value || composition.images.length || composition.reply) {
+    drafts.set(id, composition);
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(saveTabDrafts, 200);
+  } else if (existed) saveTabDrafts();
+}
+
+function rememberDraftView() {
+  if (
+    document.activeElement !== draft ||
+    !current ||
+    current.restoreDraftView ||
+    location.hash !== chatHash + encodeURIComponent(current.id)
+  )
+    return;
+  const composition = drafts.get(current?.id);
+  if (!composition) return;
+  composition.selection = [
+    draft.selectionStart,
+    draft.selectionEnd,
+    draft.selectionDirection
+  ];
+  composition.scrollTop = draft.scrollTop;
+}
+
 function showDraft(id) {
   if (current?.id === id) {
-    draft.value = drafts.get(id)?.value ?? '';
+    const composition = drafts.get(id);
+    draft.value = composition?.value ?? '';
+    current.restoreDraftView = Boolean(
+      composition?.selection || composition?.scrollTop
+    );
+    draft.scrollTop = 0;
     renderDraftImages();
   }
 }
@@ -316,6 +441,15 @@ function clearDraft(id) {
   releaseDraft(drafts.get(id));
   drafts.delete(id);
   showDraft(id);
+  saveTabDrafts();
+}
+
+function discardTopicDrafts(id) {
+  if (drafts.has(id)) clearDraft(id);
+  settleSubmittedDraft(id);
+  for (const composition of unsentDrafts.get(id) ?? [])
+    releaseDraft(composition);
+  unsentDrafts.delete(id);
 }
 
 function restoreDraft(id, composition) {
@@ -324,7 +458,7 @@ function restoreDraft(id, composition) {
     queued.push(composition);
     unsentDrafts.set(id, queued);
   } else {
-    drafts.set(id, composition);
+    rememberDraft(id, composition);
     showDraft(id);
   }
 }
@@ -373,12 +507,7 @@ function renderDraftImages() {
       if (current !== owner || draft.readOnly) return;
       composition.images.splice(composition.images.indexOf(item), 1);
       if (item.url) URL.revokeObjectURL(item.url);
-      if (
-        !composition.value &&
-        !composition.images.length &&
-        !composition.reply
-      )
-        drafts.delete(owner.id);
+      rememberDraft(owner.id, composition);
       notices.delete(operationKey(owner.id));
       renderDraftImages();
       controls();
@@ -429,6 +558,7 @@ function controls() {
   const composition = topic && drafts.get(topic.id);
   const fence = composerFence(topic);
   const staleDraft = composition && fence && composition.fence !== fence;
+  const omitted = composition?.omitted;
   const canSend =
     navigator.onLine &&
     !op &&
@@ -468,6 +598,7 @@ function controls() {
   send.disabled =
     !composition ||
     staleDraft ||
+    Boolean(omitted) ||
     (steering
       ? !confirmed ||
         pendingStop ||
@@ -479,9 +610,11 @@ function controls() {
         deliveryPending ||
         images.some(item => item.invalid) ||
         (!draft.value.trim() && (reply || !images.length)));
-  review.hidden = !confirmed || !staleDraft;
+  review.hidden = !confirmed || !(staleDraft || omitted);
+  text(review, omitted ? 'Use draft as shown' : 'Use draft in this context');
   stop.hidden = !busy;
-  search.disabled = files.disabled = !topic?.snapshot;
+  search.disabled = files.disabled =
+    !topic?.snapshot || topic.snapshot.partial || topic.scheduled !== undefined;
   newTopic.disabled = !ready || backPending || Boolean(creation);
   const staleFresh =
     freshIntent &&
@@ -639,6 +772,9 @@ function controls() {
         : '',
       reply && busy && !op ? 'Send your reply when Hermes is idle.' : '',
       ready && topicsNote,
+      omitted
+        ? `${omittedDraftParts[omitted]} not restored. Review the draft before sending.`
+        : '',
       staleDraft
         ? 'This draft was written in an earlier context. Review the conversation before using it here.'
         : ''
@@ -652,6 +788,21 @@ function controls() {
     !confirmed ||
     busy ||
     !(missingAccepted || (unresolved && !delivery.admitted));
+  if (topic?.restoreDraftView === true && !draft.disabled) {
+    // Let the browser settle the new route and composer layout before restoring.
+    const frame = requestAnimationFrame(() => {
+      if (current !== topic || topic.restoreDraftView !== frame) return;
+      if (draft.disabled) {
+        topic.restoreDraftView = true;
+        return;
+      }
+      delete topic.restoreDraftView;
+      const saved = drafts.get(topic.id);
+      draft.scrollTop = saved?.scrollTop ?? 0;
+      if (saved?.selection) draft.setSelectionRange(...saved.selection);
+    });
+    topic.restoreDraftView = frame;
+  }
 }
 
 function updateCurrentRow() {
@@ -664,8 +815,60 @@ function renderTopicEmoji(element, emoji, fallback) {
   text(element, emoji || fallback);
   element.classList.toggle('topic-emoji', Boolean(emoji));
 }
+let unfilteredScroll = 0;
+function renderTopicFilter() {
+  const query = topicFilterName.value.trim().toLowerCase();
+  let matches = 0;
+  for (const [id, topic] of topics) {
+    const match = !query || topic.name.toLowerCase().includes(query);
+    topicButtons.get(id).parentElement.hidden = !match;
+    if (match) matches++;
+  }
+  const noMatch = Boolean(query && topics.size && !matches);
+  topicFilterStatus.classList.toggle('sr', !noMatch);
+  text(
+    topicFilterStatus,
+    noMatch
+      ? 'No matching topics.'
+      : query && matches
+        ? `${matches} ${matches === 1 ? 'topic' : 'topics'} found.`
+        : ''
+  );
+}
+function setTopicFilter(open, restoreFocus = true) {
+  if (open === !topicFilter.hidden) return;
+  if (open) unfilteredScroll = topicsPane.scrollTop;
+  topicFilter.hidden = !open;
+  topicFilterToggle.ariaExpanded = String(open);
+  topicFilterToggle.title = open ? 'Close topic search' : 'Search topics';
+  topicFilterToggle.ariaLabel = topicFilterToggle.title;
+  if (open) {
+    topicsPane.scrollTop = 0;
+    topicFilterName.focus({preventScroll: true});
+  } else {
+    topicFilterName.value = '';
+    renderTopicFilter();
+    topicsPane.scrollTop = unfilteredScroll;
+    if (restoreFocus) topicFilterToggle.focus({preventScroll: true});
+  }
+}
+function applyTopicFilter() {
+  renderTopicFilter();
+  topicsPane.scrollTop = topicFilterName.value.trim() ? 0 : unfilteredScroll;
+}
+topicFilterToggle.onclick = () => setTopicFilter(topicFilter.hidden);
+topicFilterName.oninput = applyTopicFilter;
+$('#topic-filter-clear').onclick = () => {
+  topicFilterName.value = '';
+  applyTopicFilter();
+  topicFilterName.focus({preventScroll: true});
+};
+
 function renderTopics() {
   const template = $('#topic-row');
+  const focus = topicRows.contains(document.activeElement)
+    ? document.activeElement
+    : null;
   for (const [id, button] of topicButtons) {
     if (!topics.has(id)) {
       button.parentElement.remove();
@@ -673,7 +876,6 @@ function renderTopics() {
     }
   }
   let cursor = topicRows.firstElementChild;
-  const focus = document.activeElement;
   for (const [id, topic] of topics) {
     let button = topicButtons.get(id);
     if (!button) {
@@ -711,12 +913,16 @@ function renderTopics() {
     if (row === cursor) cursor = cursor.nextElementSibling;
     else topicRows.insertBefore(row, cursor);
   }
-  if (
-    focus !== document.activeElement &&
-    focus?.isConnected &&
-    topicRows.contains(focus)
-  )
-    focus.focus({preventScroll: true});
+  topicFilterToggle.disabled = !registryKnown;
+  if (!registryKnown) setTopicFilter(false, false);
+  else if (!topicFilter.hidden) renderTopicFilter();
+  if (focus) {
+    if (focus.isConnected && !focus.parentElement.hidden) {
+      if (focus !== document.activeElement) focus.focus({preventScroll: true});
+    } else if (!topicFilter.hidden) {
+      topicFilterName.focus({preventScroll: true});
+    }
+  }
   updateCurrentRow();
   if (!topicSettings.hidden) syncTopicFields();
   controls();
@@ -742,21 +948,36 @@ function isUnmodifiedKey(event) {
 function isPlainEscape(event) {
   return event.key === 'Escape' && !event.repeat && isUnmodifiedKey(event);
 }
+app.addEventListener('keydown', event => {
+  if (
+    topicFilter.hidden ||
+    !isPlainEscape(event) ||
+    !(topicsPane.contains(event.target) || event.target === topicFilterToggle)
+  )
+    return;
+  event.preventDefault();
+  setTopicFilter(false);
+});
 app.addEventListener('focusin', event => {
   if (!topicRows.contains(event.target)) setTopicSwitch(false);
 });
 
+function visibleTopicRow(row, direction) {
+  while (row?.hidden) row = row[direction];
+  return row;
+}
+
 function pageTopicRow(row, nextSibling) {
   const start = row.getBoundingClientRect().top;
-  const height = topicsPane.clientHeight;
+  const height = topicsPane.clientHeight - topicFilter.offsetHeight;
   // Use actual row positions: topic names and badges can make rows taller.
-  let destination = row[nextSibling];
-  while (
-    destination?.[nextSibling] &&
-    Math.abs(destination[nextSibling].getBoundingClientRect().top - start) <=
-      height
+  let destination = visibleTopicRow(row[nextSibling], nextSibling);
+  for (
+    let next = visibleTopicRow(destination?.[nextSibling], nextSibling);
+    next && Math.abs(next.getBoundingClientRect().top - start) <= height;
+    next = visibleTopicRow(next[nextSibling], nextSibling)
   ) {
-    destination = destination[nextSibling];
+    destination = next;
   }
   return destination;
 }
@@ -778,16 +999,28 @@ topicRows.addEventListener('keydown', event => {
   let destination;
   switch (event.key) {
     case 'ArrowUp':
-      destination = row.previousElementSibling;
+      destination = visibleTopicRow(
+        row.previousElementSibling,
+        'previousElementSibling'
+      );
       break;
     case 'ArrowDown':
-      destination = row.nextElementSibling;
+      destination = visibleTopicRow(
+        row.nextElementSibling,
+        'nextElementSibling'
+      );
       break;
     case 'Home':
-      destination = topicRows.firstElementChild;
+      destination = visibleTopicRow(
+        topicRows.firstElementChild,
+        'nextElementSibling'
+      );
       break;
     case 'End':
-      destination = topicRows.lastElementChild;
+      destination = visibleTopicRow(
+        topicRows.lastElementChild,
+        'previousElementSibling'
+      );
       break;
     case 'PageUp':
     case 'PageDown':
@@ -851,6 +1084,7 @@ function canSlideToTopics() {
 }
 
 function slideToTopics(update) {
+  connection?.reading?.abort();
   if (!canSlideToTopics()) {
     update();
     return;
@@ -876,9 +1110,9 @@ function showRoute(id, focus = false, scheduled) {
       current.topic = topic;
       if (
         listedTarget !== topic.historyTarget &&
-        composerFence(current) &&
         composerFence(current) !== topic.historyTarget
       ) {
+        connection?.reading?.abort();
         invalidateTopicHistory(current, topic.historyTarget);
         refreshCurrent();
       }
@@ -895,6 +1129,7 @@ function showRoute(id, focus = false, scheduled) {
   menu.hidePopover();
   closeTopicSettings(false);
   const previous = current?.id;
+  connection?.reading?.abort();
   current?.finishSendCheck?.();
   clearTimeout(current?.historyCheck);
   current?.cancelSend?.();
@@ -935,19 +1170,27 @@ function showRoute(id, focus = false, scheduled) {
     renderDraftImages();
   }
   updateCurrentRow();
-  if (current) refreshCurrent();
-  controls();
   if (focus) {
-    const restoreRow = !(compact.matches && pointerNavigation);
+    const row = topics.has(previous) && topicButtons.get(previous);
+    const restoreRow =
+      row &&
+      !row.parentElement.hidden &&
+      !(compact.matches && pointerNavigation);
     const destination = current
       ? $('#feed')
-      : (restoreRow && topics.has(previous) && topicButtons.get(previous)) ||
-        $('#topics-title');
+      : restoreRow
+        ? row
+        : $('#topics-title');
     destination.focus({preventScroll: true});
   }
+  if (current) refreshCurrent();
+  controls();
 }
 function applyLocation(focus = false) {
   if (!registryKnown) return;
+  for (const compositions of [drafts, submittedDrafts, unsentDrafts])
+    for (const id of compositions.keys())
+      if (!topics.has(id)) discardTopicDrafts(id);
   let id = null;
   let scheduled;
   if (location.hash.startsWith(chatHash)) {
@@ -1029,6 +1272,7 @@ window.addEventListener('popstate', () => {
 });
 topicsBack.onclick = () => {
   if (topicsReturn || backPending || !current || dismissWorkspace()) return;
+  connection?.reading?.abort();
   current.finishSendCheck?.();
   current.cancelSend?.();
   if (history.state?.channelsTopicsParent === true) {
@@ -1211,10 +1455,8 @@ async function warmHistory(owner) {
   }
 }
 
-// Only the current connection can publish its reads. Serialize openTopic on
-// that connection because opening a different topic can change its subscription.
 function refreshCurrent() {
-  if (!current || phase !== 'ready') return;
+  if (!current || phase !== 'ready' || backPending || topicsReturn) return;
   current.fresh = false;
   current.dirty = true;
   current.readFailed = false;
@@ -1242,114 +1484,152 @@ function invalidateTopicHistory(view, nextTarget) {
 }
 
 async function readCurrent(owner) {
-  if (owner.reading) return;
-  owner.reading = true;
+  if (owner.reading && !owner.reading.signal.aborted) return;
+  const read = (owner.reading = new AbortController());
+  const {signal} = read;
+  const target = current;
+  const scope = cacheScope;
+  const listedTarget = target.topic.historyTarget;
+  const ownsRead = () =>
+    !signal.aborted &&
+    connection === owner &&
+    current === target &&
+    scope === cacheScope;
+  const matchesListing = snapshot =>
+    target.topic.historyTarget === listedTarget ||
+    target.topic.historyTarget === snapshot.fence;
+  target.dirty = false;
   try {
-    while (connection === owner && current?.dirty) {
-      const target = current;
-      target.dirty = false;
-      try {
-        const scope = cacheScope;
-        const entry = cachedTopicHistory(scope, target.id);
-        const listedTarget = target.topic.historyTarget;
-        const snapshot = await owner.client.openTopic(target.id, {
-          entry,
-          fence: composerFence(target),
-          invalidate(nextTarget) {
-            if (connection !== owner || scope !== cacheScope) return;
-            if (
-              current === target ||
-              (entry && current?.cachedHistory === entry)
-            )
-              invalidateTopicHistory(current, nextTarget);
-            else if (entry && cachedTopicHistory(scope, target.id) === entry)
-              pruneTopicCache(scope, id => id !== target.id);
-          }
-        });
-        if (connection !== owner || current !== target) continue;
-        if (
-          !snapshot ||
-          (target.topic.historyTarget !== listedTarget &&
-            target.topic.historyTarget !== snapshot.fence)
-        ) {
-          target.dirty = true;
-          continue;
-        }
-        const previous = target.snapshot;
-        const settlingCache = target.cachedHistory;
-        delete target.cachedHistory;
-        const history = snapshot.history;
-        delete snapshot.history;
-        target.snapshot = snapshot;
-        // A change during a read requires another check before submitting.
-        target.fresh = !target.dirty;
-        target.readFailed = false;
-        if (target.fresh && !snapshot.busy)
-          stopRequested.delete(operationKey(target.id));
-        if (target.fresh) {
-          reconcileDelivery(owner, target);
-          target.finishSendCheck?.(owner);
-        }
-        // A notification landing needs a settled snapshot before painting its target.
-        if (target.scheduled === undefined || target.fresh) {
-          if (history) rememberTopicHistory(scope, target.id, history);
-          // A new connection or a replay-gap remount catches up history without motion.
-          renderTopicMessages(
-            target,
-            target.scheduled === undefined &&
-              target.liveHistory &&
-              (previous?.fence !== snapshot.fence ||
-                previous?.subscription === snapshot.subscription),
-            settlingCache
-          );
-          target.liveHistory = true;
-          if (target.scheduled !== undefined) {
-            revealScheduled(snapshot.messages, target.scheduled);
-            delete target.scheduled;
-          }
-        }
-        const unread = target.topic.unread;
-        if (
-          target.fresh &&
-          unread &&
-          !document.hidden &&
-          !settings.open &&
-          topicSettings.hidden &&
-          snapshot.messages.some(row => row.event === unread)
-        ) {
-          void owner.client.readTopic(target.id, unread).catch(() => {});
-        }
-      } catch (error) {
-        if (connection !== owner || current !== target) continue;
-        target.finishSendCheck?.();
-        if (error.reason === 'profile_mismatch') {
-          invalidateAccount();
-          disconnected();
-          break;
-        }
-        if (
-          ['not_found', 'topic_not_listed', 'binding_changed'].includes(
-            error.reason
+    const snapshot = await owner.client.openTopic(
+      target.id,
+      {
+        entry: cachedTopicHistory(scope, target.id),
+        fence: composerFence(target),
+        invalidate(nextTarget, segment) {
+          if (!ownsRead()) return;
+          if (
+            target.snapshot?.partial &&
+            segment &&
+            segment !== target.snapshot.fence
           )
-        )
-          invalidateTopicHistory(target);
-        target.fresh = false;
-        target.readFailed = !target.dirty;
-      }
-      controls();
-      if (target.focusDraft && (!draft.disabled || target.readFailed)) {
-        delete target.focusDraft;
+            pruneTopicCache(scope, id => id !== target.id);
+          else invalidateTopicHistory(target, nextTarget);
+        }
+      },
+      signal,
+      latest => {
         if (
-          !compact.matches &&
-          !draft.disabled &&
-          document.activeElement === $('#feed')
+          !ownsRead() ||
+          !matchesListing(latest) ||
+          target.scheduled !== undefined ||
+          target.snapshot ||
+          target.cachedHistory ||
+          pendingMessages.has(target.id)
         )
-          draft.focus({preventScroll: true});
+          return;
+        // Keep previews read-only until the complete thread is verified.
+        target.snapshot = {
+          ...latest,
+          partial: true,
+          messages: latest.messages.map(row => ({
+            ...row,
+            files: [],
+            cached: true
+          }))
+        };
+        renderTopicMessages(target, false);
+        controls();
+      }
+    );
+    if (!ownsRead()) return;
+    if (!snapshot || !matchesListing(snapshot)) {
+      target.dirty = true;
+      return;
+    }
+    const previous = target.snapshot;
+    const settlingCache = target.cachedHistory || previous?.partial;
+    delete target.cachedHistory;
+    const history = snapshot.history;
+    delete snapshot.history;
+    target.snapshot = snapshot;
+    // A change during a read requires another check before submitting.
+    target.fresh = !target.dirty;
+    target.readFailed = false;
+    if (target.fresh && !snapshot.busy)
+      stopRequested.delete(operationKey(target.id));
+    if (target.fresh) {
+      reconcileDelivery(owner, target);
+      target.finishSendCheck?.(owner);
+    }
+    // A notification landing needs a settled snapshot before painting its target.
+    if (target.scheduled === undefined || target.fresh) {
+      if (history) rememberTopicHistory(scope, target.id, history);
+      // A new connection or a replay-gap remount catches up history without motion.
+      renderTopicMessages(
+        target,
+        target.scheduled === undefined &&
+          target.liveHistory &&
+          (previous?.fence !== snapshot.fence ||
+            previous?.subscription === snapshot.subscription),
+        settlingCache
+      );
+      target.liveHistory = true;
+      if (target.scheduled !== undefined) {
+        revealScheduled(snapshot.messages, target.scheduled);
+        delete target.scheduled;
       }
     }
+    const unread = target.topic.unread;
+    if (
+      target.fresh &&
+      unread &&
+      !document.hidden &&
+      !settings.open &&
+      topicSettings.hidden &&
+      snapshot.messages.some(row => row.event === unread)
+    ) {
+      void owner.client.readTopic(target.id, unread, signal).catch(() => {});
+    }
+  } catch (error) {
+    if (!ownsRead()) return;
+    read.abort();
+    target.finishSendCheck?.();
+    if (error.reason === 'profile_mismatch') {
+      invalidateAccount();
+      disconnected();
+      return;
+    }
+    if (
+      ['not_found', 'topic_not_listed', 'binding_changed'].includes(
+        error.reason
+      )
+    )
+      invalidateTopicHistory(target);
+    target.fresh = false;
+    target.readFailed = !target.dirty;
   } finally {
-    owner.reading = false;
-    scheduleHistory(owner);
+    if (owner.reading === read) {
+      owner.reading = undefined;
+      if (
+        connection === owner &&
+        current === target &&
+        !backPending &&
+        !topicsReturn
+      ) {
+        controls();
+        if (target.focusDraft && (!draft.disabled || target.readFailed)) {
+          delete target.focusDraft;
+          if (
+            !compact.matches &&
+            !draft.disabled &&
+            document.activeElement === $('#feed')
+          )
+            draft.focus({preventScroll: true});
+        }
+        if (target.dirty) void readCurrent(owner);
+      }
+      scheduleHistory(owner);
+    }
   }
 }
 function renderTopicMessages(target, live, settlingCache) {
@@ -1449,6 +1729,7 @@ function reconcileDelivery(owner, target) {
 function closeConnection() {
   const owner = connection;
   connection = null;
+  owner?.reading?.abort();
   if (current) {
     clearTimeout(current.historyCheck);
     current.historyCheck = undefined;
@@ -1478,9 +1759,14 @@ function disconnected() {
 }
 function invalidateAccount() {
   clearPreviews();
+  discardTabDrafts();
   clearAccount();
 }
 function clearAccount() {
+  draftAccountEpoch++;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = undefined;
+  loadedDraftScope = undefined;
   menu.hidePopover();
   if (taskDialog.open) taskDialog.close();
   closeTopicSettings(false);
@@ -1551,7 +1837,6 @@ async function connect() {
   const owner = {
     auth: new AbortController(),
     client: null,
-    reading: false,
     warmQueue: [],
     created: new Map()
   };
@@ -1618,6 +1903,7 @@ async function connect() {
     for (const [id, topic] of owner.created) topics.set(id, topic);
     owner.created.clear();
     registryKnown = true;
+    loadTabDrafts();
     topicsNote = '';
     phase = 'ready';
     retryDelay = 1000;
@@ -1674,6 +1960,7 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('offline', disconnected);
 window.addEventListener('pagehide', () => {
+  if (draftSaveTimer !== undefined) saveTabDrafts();
   suspended = true;
   clearTimeout(retryTimer);
   retryTimer = undefined;
@@ -2215,11 +2502,7 @@ deleteButton.onclick = async event => {
     await connection.client.deleteTopic(id, fence);
     if (account !== actor) return;
     pruneTopicCache(cacheScope, topicId => topicId !== id);
-    clearDraft(id);
-    settleSubmittedDraft(id);
-    for (const composition of unsentDrafts.get(id) ?? [])
-      releaseDraft(composition);
-    unsentDrafts.delete(id);
+    discardTopicDrafts(id);
     markDelivery(id);
     deliveryMarkers.delete(id);
     notices.delete(key);
@@ -2360,6 +2643,9 @@ async function chatAction(action) {
   const actor = account,
     key = operationKey(id),
     scope = cacheScope;
+  const epoch = draftAccountEpoch;
+  const sameDraftAccount = () =>
+    account === actor && cacheScope === scope && draftAccountEpoch === epoch;
   let owner = connection;
   const composition = drafts.get(id);
   const intent = action === 'send' && !view.fresh && new AbortController();
@@ -2369,9 +2655,14 @@ async function chatAction(action) {
   if (action !== 'stop' && document.activeElement === send)
     draft.focus({preventScroll: true});
   if (submissionId) {
+    rememberDraftView();
     submittedDrafts.set(id, composition);
     drafts.delete(id);
+    saveTabDrafts();
     showDraft(id);
+  } else if (action === 'steer') {
+    composition.mayHaveSteered = true;
+    saveTabDrafts();
   }
   controls();
   try {
@@ -2461,11 +2752,11 @@ async function chatAction(action) {
             delete view.cancelSend;
             message.fence = fence;
             message.uploadedImages = uploadedImages;
-            if (account === actor) markDelivery(id, submissionId);
+            if (sameDraftAccount()) markDelivery(id, submissionId);
           }
         }
       );
-      if (account === actor) {
+      if (sameDraftAccount()) {
         if (marker(id)?.submissionId === submissionId)
           markDelivery(id, admitted ? submissionId : null, admitted);
         if (admitted) {
@@ -2495,13 +2786,15 @@ async function chatAction(action) {
         snapshot.runningGeneration,
         text
       );
-      if (account === actor) {
-        if (!accepted)
+      if (sameDraftAccount()) {
+        if (!accepted) {
+          delete composition.mayHaveSteered;
+          saveTabDrafts();
           notices.set(
             key,
             'Hermes didn’t accept the steering request. Your draft is intact.'
           );
-        else {
+        } else {
           let group = acknowledgedSteers.get(id);
           if (
             group?.fence !== snapshot.fence ||
@@ -2537,7 +2830,7 @@ async function chatAction(action) {
       if (account === actor) stopRequested.add(key);
     }
   } catch (error) {
-    if (submissionId && error?.notSubmitted === true && account === actor) {
+    if (submissionId && error?.notSubmitted === true && sameDraftAccount()) {
       markDelivery(id, null);
       settleSubmittedDraft(id, true);
       if (current?.id === id) renderWithoutPending(current);
@@ -2547,13 +2840,17 @@ async function chatAction(action) {
           error.imageNotice ??
           'Not sent. Your draft is intact. Check the current conversation before trying again.'
       );
-    } else if (action === 'steer' && account === actor) {
+    } else if (action === 'steer' && sameDraftAccount()) {
       const refused = [
         'stale_generation',
         'stale_topic',
         'topic_not_listed',
         'unsupported_control'
       ].includes(error.reason);
+      if (refused) {
+        delete composition.mayHaveSteered;
+        saveTabDrafts();
+      }
       notices.set(
         key,
         refused
@@ -2591,7 +2888,7 @@ $('#thread').addEventListener('message-reply', event => {
     images: []
   };
   composition.reply = event.detail;
-  drafts.set(current.id, composition);
+  rememberDraft(current.id, composition);
   controls();
   draft.focus({preventScroll: true});
 });
@@ -2599,8 +2896,7 @@ removeReply.onclick = () => {
   const composition = drafts.get(current?.id);
   if (!composition?.reply || draft.readOnly) return;
   delete composition.reply;
-  if (!composition.value && !composition.images.length)
-    drafts.delete(current.id);
+  rememberDraft(current.id, composition);
   controls();
   draft.focus({preventScroll: true});
 };
@@ -2672,7 +2968,7 @@ function stageAttachments(picked) {
         file,
         url: IMAGE_TYPES.includes(file.type) ? URL.createObjectURL(file) : null
       });
-    drafts.set(current.id, composition);
+    rememberDraft(current.id, composition);
     notices.delete(key);
     renderDraftImages();
   }
@@ -2680,17 +2976,38 @@ function stageAttachments(picked) {
 }
 draft.oninput = () => {
   if (current) {
+    delete current.restoreDraftView;
     const composition = drafts.get(current.id) ?? {
       fence: composerFence(current),
       images: []
     };
+    if (composition.value !== draft.value) delete composition.mayHaveSteered;
     composition.value = draft.value;
-    if (draft.value || composition.images.length || composition.reply)
-      drafts.set(current.id, composition);
-    else drafts.delete(current.id);
+    rememberDraft(current.id, composition);
+    rememberDraftView();
   }
   controls();
 };
+// History traversal and disabling the reused field can reset its selection.
+draft.addEventListener('select', rememberDraftView);
+draft.addEventListener('selectionchange', rememberDraftView);
+draft.addEventListener('scroll', () => {
+  const composition = drafts.get(current?.id);
+  if (
+    composition &&
+    !current.restoreDraftView &&
+    location.hash === chatHash + encodeURIComponent(current.id)
+  )
+    composition.scrollTop = draft.scrollTop;
+});
+app.addEventListener(
+  'pointerdown',
+  event => {
+    if (event.target !== draft) rememberDraftView();
+    else if (current) delete current.restoreDraftView;
+  },
+  true
+);
 // Focused transcript content already pages natively. Handle only the unfocused Chat route.
 window.addEventListener('keydown', event => {
   const {key} = event;
@@ -2724,10 +3041,12 @@ window.addEventListener('keydown', event => {
   const row = topicButtons.get(current.id);
   if (!row) return;
   event.preventDefault();
+  if (row.parentElement.hidden) setTopicFilter(false, false);
   setTopicSwitch(true);
   row.focus();
 });
 draft.onkeydown = event => {
+  if (event.key === 'Tab' || event.key === 'Escape') rememberDraftView();
   if (
     event.key === 'Enter' &&
     !event.shiftKey &&
@@ -2742,6 +3061,8 @@ review.onclick = () => {
   if (review.hidden) return;
   const composition = drafts.get(current.id);
   composition.fence = current.snapshot.fence;
+  delete composition.omitted;
+  rememberDraft(current.id, composition);
   notices.delete(operationKey(current.id));
   controls();
   draft.focus();
@@ -2779,6 +3100,7 @@ renderTopicsSidebar();
 topicsToggle.onclick = () => {
   topicsToggle.focus({preventScroll: true});
   topicsCollapsed = topicsToggle.ariaExpanded === 'true';
+  if (topicsCollapsed) setTopicFilter(false, false);
   renderTopicsSidebar();
   try {
     localStorage.setItem(topicsPreference, String(topicsCollapsed));

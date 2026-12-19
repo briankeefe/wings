@@ -69,7 +69,10 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   }
   const openActions = async () => {
     if (phone) await hold();
-    else await actions.click();
+    else {
+      await original.hover();
+      await actions.click();
+    }
     await reply.waitFor();
   };
   const selectReply = async () => {

@@ -106,6 +106,17 @@
           ><span>Wings</span></div
         >
         <button
+          id="topic-filter-toggle"
+          class="channel-action"
+          type="button"
+          aria-label="Search topics"
+          title="Search topics"
+          aria-expanded="false"
+          aria-controls="topic-filter"
+          disabled
+          ><svg class="icon" aria-hidden="true"><use href="#i-search" /></svg
+        ></button>
+        <button
           id="new-topic"
           class="channel-action"
           type="button"
@@ -130,6 +141,25 @@
       </header>
       <nav id="topics" aria-labelledby="topics-title">
         <h2 id="topics-title" class="sr" tabindex="-1">Topics</h2>
+        <div id="topic-filter" role="search" aria-label="Topics" hidden>
+          <div class="topic-filter-field">
+            <input
+              id="topic-filter-name"
+              type="search"
+              aria-label="Search topics by name"
+              placeholder="Topic name"
+              autocomplete="off"
+            />
+            <button
+              id="topic-filter-clear"
+              type="button"
+              aria-label="Clear topic search"
+              title="Clear topic search"
+              ><svg class="icon" aria-hidden="true"><use href="#i-close" /></svg
+            ></button>
+          </div>
+        </div>
+        <p id="topic-filter-status" class="sr" role="status"></p>
         <p id="topics-status" class="sr" role="status">Connecting to Hermes…</p>
         <button
           id="topics-resume"
