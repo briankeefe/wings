@@ -4,6 +4,7 @@ import {button, createTopic, draft, run, status} from './browser.mjs';
 await run('tool-labels', async ({page, screenshot}) => {
   await createTopic(page, 'Tool labels');
   const live = page.locator('.tool-live');
+  const comet = page.locator('#reply-comet');
   const traces = page.locator('details.tool-trace');
   const checkRows = async (trace, labels) => {
     assert.equal(await trace.getAttribute('open'), null);
@@ -42,7 +43,7 @@ await run('tool-labels', async ({page, screenshot}) => {
       await page.getByRole('status').filter({hasText: label}).count(),
       1
     );
-    assert.equal(await page.locator('#typing-indicator').isVisible(), false);
+    assert.equal(await comet.isVisible(), true);
     await screenshot(`${name}-live`);
     assert.equal(
       (
@@ -55,6 +56,7 @@ await run('tool-labels', async ({page, screenshot}) => {
     await status(page, 'Ready');
     await checkRows(traces.last(), labels);
     assert.equal(await live.count(), 0);
+    assert.equal(await comet.isVisible(), false);
     assert.doesNotMatch(
       await page.locator('#thread').textContent(),
       /vision_analyze|mcp__|Private fixture (argument|output)/

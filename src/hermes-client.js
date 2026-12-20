@@ -1169,6 +1169,7 @@ export class HermesClient {
         latest = {
           messages,
           busy: active.busy,
+          running: active.running,
           fence: target,
           subscription: active.mount?.subscription,
           reply,

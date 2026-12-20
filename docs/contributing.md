@@ -45,15 +45,17 @@ python3 -B tests/e2e/run.py /tmp/channels-e2e-hermes --artifacts "$(mktemp -d)/r
 
 Use the stock revision pinned in `tests/e2e/run.py`. If Chromium can't start because of missing system libraries, install the ones Playwright reports. Use `--suite native-timeline` (or another name from `tests/e2e/run.py --help`) and `--device phone|desktop` to limit the run.
 
+For changes to the Chat reply comet, run `native-timeline` on phone and desktop. It measures horizontal motion along the header divider, compares idle and active control positions, and checks that reduced motion leaves a steady accent line. Run `active-steering` for continuity through Steer, live tools, and history refresh, plus recovery after a failed read. `topic-running` checks the separate Topics row dots, and `accepted-history` distinguishes Send intake from a confirmed reply.
+
 Use `--suite pwa-manifest` to verify that Chromium sends the signed-in
 stock Hermes session cookie when fetching the Wings install manifest and parses
 it as a standalone app on phone and desktop.
 
 Use `--suite internal-transcript` to check persisted Hermes automation and recovery inputs, turn-scoped silence, scheduled results, in-topic search, and reconnect on both layouts. The fixture seeds synthetic transcript rows through stock Hermes persistence without running a background command. It also verifies that a real message quoting recovery wording stays visible even when Hermes infers a recovery display kind from the quote.
 
-Use `--suite live-reply` to gate three real model chunks and completion independently on stock Hermes. It checks Markdown safety, reconnect replay, topic isolation, Stop, sent-message anchoring, and manual scrolling on both layouts.
+Use `--suite live-reply` to gate three real model chunks and completion independently on stock Hermes. It checks Markdown safety, reconnect replay, topic isolation, Stop, sent-message anchoring, and manual scrolling on both layouts. The Chat header comet stays active as text streams, goes quiet during disconnect or Stop, and returns on reconnect only if the topic is still replying.
 
-Use `--suite background-work` to check a real detached stock Hermes delegation, foreground priority, topic isolation, Send, Start fresh, reconnect, and completion on both layouts.
+Use `--suite background-work` to check a real detached stock Hermes delegation, foreground priority, topic isolation, Send, Start fresh, reconnect, and completion on both layouts. Detached work alone shows its own status without lighting the Chat header or Topics row.
 
 Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to check JPEG and PNG previews, original download names and bytes, reload, and Files Jump through authenticated stock receipts. A steered turn exercises two attachments on a receipt that identifies the committed reply without proving the whole turn. The suite also checks ordinary links and file downloads, and that Markdown images, scratch paths, and Desktop preview directives don't become attachments.
 

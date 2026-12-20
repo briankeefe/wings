@@ -196,6 +196,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const probe = await context.newPage();
   await probe.goto(`${origin}/channels-icon.svg`);
   const send = button(page, 'Send');
+  const comet = page.locator('#reply-comet');
   const resume = button(page, 'Resume sending');
   const notice = page.locator('#notice');
   const user = page.getByRole('article', {name: 'User', exact: true});
@@ -269,9 +270,11 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await draft(page).fill('Do not replay this next draft');
   await draft(page).press('Enter');
   assert.equal(await button(page, 'Sending message').isEnabled(), false);
+  assert.equal(await comet.isVisible(), false);
   assert.equal(attempts.length, 1);
   releaseAck();
   await status(page, 'Waiting for history…');
+  assert.equal(await comet.isVisible(), false);
   assert.doesNotMatch(
     await notice.textContent(),
     /isn’t in history|wasn’t confirmed/
@@ -367,6 +370,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const spinner = sending.locator('.send-spinner');
   await spinner.waitFor();
   assert.equal(await sending.isEnabled(), false);
+  assert.equal(await comet.isVisible(), false);
   assert.equal(await sending.locator('.send-arrow').isVisible(), false);
   assert.equal(await spinner.evaluate(icon => icon.getAnimations().length), 1);
   await screenshot('sending-spinner');
@@ -408,6 +412,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await draft(page).fill(nextDraft);
   await draft(page).press('Enter');
   assert.equal(await sending.isEnabled(), false);
+  assert.equal(await comet.isVisible(), false);
   assert.equal(await draft(page).inputValue(), nextDraft);
   assert.equal(
     attempts.length,
