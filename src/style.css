@@ -363,8 +363,35 @@ dialog {
 #feed:focus-visible {
   outline: none;
 }
-.conversation:has(> #feed:focus-visible) {
+.conversation {
   position: relative;
+}
+.timeline-jump {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding-inline: 11px;
+  color: var(--link);
+  font: 500 0.875rem/1.25 var(--sans);
+}
+#return-place {
+  align-self: center;
+  border-radius: 6px;
+}
+#jump-latest {
+  flex: none;
+  margin-inline-start: auto;
+  border-radius: 6px;
+}
+#app:has(.conversation[hidden]) #jump-latest {
+  display: none;
+}
+.timeline-jump:enabled:active {
+  background-color: var(--selected);
+}
+#latest-unread:empty {
+  display: none;
 }
 .conversation:has(> #feed:focus-visible)::after {
   content: '';

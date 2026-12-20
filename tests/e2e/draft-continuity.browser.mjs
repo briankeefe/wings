@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   button,
+  checkBlockedReturn,
   createTopic,
   draft,
   eventually,
@@ -139,7 +140,7 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     /reply quote and attached files were not restored/i
   );
   assert.equal(await send.isEnabled(), false);
-  await message.press('Enter');
+  await checkBlockedReturn(page);
   await screenshot('restored-review');
   await button(page, 'Use draft as shown').click();
   assert.equal(await send.isEnabled(), true);
@@ -291,12 +292,187 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await status(peer, 'Ready');
   assert.equal(await draft(peer).inputValue(), '');
   await peer.close();
+
+  const deviceKey = 'channels.webapp.device-drafts.v1';
+  const device = (tab = page) =>
+    tab.evaluate(key => JSON.parse(localStorage.getItem(key)), deviceKey);
+  const toggle = page.getByRole('switch', {name: 'Keep drafts on this device'});
+  const toggleRecovery = async enabled => {
+    if (phone && (await page.locator('#topics-back').isVisible()))
+      await page.locator('#topics-back').click();
+    await button(page, 'App settings').click();
+    if (!enabled) page.once('dialog', dialog => dialog.accept());
+    await toggle.click();
+    await eventually(
+      async () =>
+        (await toggle.getAttribute('aria-checked')) === String(enabled),
+      'The recovery setting changed'
+    );
+    await page.locator('#app-back').click();
+  };
+  assert.equal(await device(), null);
+  const c = 'Unassigned note destination';
+  await createTopic(page, c);
+  const cUrl = page.url();
+  await toggleRecovery(true);
+  await open(a);
+  await eventually(
+    async () => (await device()).rows[0]?.[2] === textA,
+    'Opt-in saves existing text'
+  );
+  if (phone) await page.locator('#topics-back').click();
+  const row = button(page, a);
+  assert.equal(await row.getAttribute('aria-description'), 'Draft');
+  assert.ok(await row.getByText('Draft', {exact: true}).isVisible());
+  assert.doesNotMatch(await row.innerText(), /Planning line/);
+  await screenshot('draft-marker');
+  await open(a);
+  const second = await context.newPage();
+  await second.goto(aUrl);
+  await status(second, 'Ready');
+  assert.equal(await draft(second).inputValue(), textA);
+  const newer = 'Updated from the other window';
+  await draft(second).fill(newer);
+  await eventually(
+    async () => (await device()).rows[0]?.[2] === newer,
+    'The peer saved its edit'
+  );
+  await second.close();
+  await message.fill('Stale edit');
+  await page.getByText(/Couldn’t update this device draft/).waitFor();
+  assert.equal((await device()).rows[0][2], newer);
+  await reload();
+  assert.equal(await message.inputValue(), newer);
+
+  // Sessionless C has no history preview. An authorized listing suffices
+  // for writing offline, but never for execution.
+  await context.setOffline(true);
+  if (phone) await page.locator('#topics-back').click();
+  await button(page, c).click();
+  await message.fill(textB);
+  assert.ok(await send.isDisabled());
+  await eventually(
+    async () => (await device()).rows.some(row => row[2] === textB),
+    'Offline edits persist'
+  );
+  await message.fill('');
+  await eventually(
+    async () => (await device()).rows.length === 1,
+    'Clearing removes only this topic'
+  );
+  await page.goto('about:blank');
+
+  // Chromium's context offline emulation leaves the service worker's own
+  // loopback transport online. Disconnect that fetch too, not its response.
+  const disconnectWorker = route =>
+    route.request().serviceWorker()
+      ? route.abort('internetdisconnected')
+      : route.continue();
+  await context.route(`${origin}/`, disconnectWorker);
+  const note = 'Unassigned train note';
+  const cold = await context.newPage();
+  await cold.goto(aUrl);
+  const editor = tab => tab.getByRole('textbox', {name: 'New offline note'});
+  assert.equal(await editor(cold).inputValue(), '');
+  await editor(cold).fill(note);
+  await cold.getByText(/Saved on this device/).waitFor();
+  await cold.close();
+  await page.goto(cUrl);
+  assert.equal(await editor(page).inputValue(), '');
+  assert.doesNotMatch(
+    await page.locator('body').innerText(),
+    /train note|Updated from|continuity|destination/
+  );
+  assert.deepEqual(await page.evaluate(() => caches.keys()), []);
+  await screenshot('offline-editor');
+  await context.unroute(`${origin}/`, disconnectWorker);
+  await context.setOffline(false);
+  await button(page, 'Reconnect').click();
+  await status(page, 'Ready');
+  assert.equal(await message.inputValue(), '');
+  await open(a);
+  assert.equal(await message.inputValue(), newer);
+  const transfer = button(page, 'Review offline note here');
+  assert.ok(!(await transfer.isVisible()));
+  await open(c);
+  await transfer.click();
+  await button(page, 'Use draft in this context').waitFor();
+  assert.equal(await message.inputValue(), note);
+  assert.equal((await device()).notes.length, 0);
+  await reload();
+  assert.equal(await message.inputValue(), note);
+  assert.ok(await send.isDisabled());
+  await message.press('Enter');
+  assert.equal(submissions.length, 2);
+  await button(page, 'Use draft in this context').click();
+  await send.click();
+  await eventually(() => submissions.length === 3, 'One deliberate submission');
+  assert.ok(!(await device()).rows.some(row => row[2] === note));
+  const nextDraft = 'Next draft while delivery is uncertain';
+  await message.fill(nextDraft);
+  await eventually(
+    async () => (await device()).rows.some(row => row[2] === nextDraft),
+    'A distinct newer draft persists'
+  );
+  await reload();
+  assert.equal(await message.inputValue(), nextDraft);
+  assert.ok(await send.isDisabled());
+  await toggleRecovery(false);
+  assert.equal(await device(), null);
+  await toggleRecovery(true);
+  await createTopic(page, 'Device cleanup');
+  await message.fill('Deleted topic draft');
+  await eventually(
+    async () =>
+      (await device()).rows.some(row => row[2] === 'Deleted topic draft'),
+    'Draft before deletion'
+  );
+  await openSettings();
+  await button(page, 'Delete topic').click();
+  await button(page, 'Confirm').click();
+  await page.waitForURL('**/#/topics');
+  await eventually(
+    async () =>
+      !(await device()).rows.some(row => row[2] === 'Deleted topic draft'),
+    'Deletion drops device copy'
+  );
+  await createTopic(page, 'Device scope');
+  changedProfile = true;
+  await reload();
+  assert.equal(await device(), null, 'Profile change revokes device recovery');
+  changedProfile = false;
+  await reload();
+  await page.evaluate(key => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key)
+        throw new DOMException('Fixture quota', 'QuotaExceededError');
+      return setItem.call(this, name, value);
+    };
+  }, deviceKey);
+  if (phone) await page.locator('#topics-back').click();
+  await button(page, 'App settings').click();
+  await toggle.click();
+  await page.getByText(/Could not save on this device/).waitFor();
+  assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+  await page.locator('#app-back').click();
+  await page.reload();
+  await page.goto(aUrl);
+  await status(page, 'Ready');
+  await toggleRecovery(true);
+  await open(a);
+  await message.fill('Private until sign-out');
+  await eventually(
+    async () => (await device()).rows.length > 0,
+    'Device record before sign-out'
+  );
   if (phone) await page.locator('#topics-back').click();
   await button(page, 'App settings').click();
   await button(page, 'Sign out').click();
   await page.waitForURL(`${origin}/login**`);
   assert.equal(await stored(), null);
-  assert.equal(submissions.length, 2);
+  assert.equal(await device(), null);
+  assert.equal(submissions.length, 3);
   return {
     original,
     storedDrafts: 2,

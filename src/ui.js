@@ -9,11 +9,17 @@ import {
 import {
   clearView,
   dismissWorkspace,
+  jump,
   liveToolLabel,
+  messageResult,
+  offerPlace,
   openWorkspace,
+  readingPlace,
   renderMessages,
   revealScheduled,
-  setWorkspaceTopicName
+  searchPattern,
+  setWorkspaceTopicName,
+  watchUnread
 } from './channels-view.js';
 import {clearPreviews, loadPushSettings} from './push-settings.js';
 import {
@@ -23,7 +29,8 @@ import {
   openRecentHistory,
   pruneTopicCache,
   purgeLegacyTopicCache,
-  rememberTopicHistory
+  rememberTopicHistory,
+  savedText
 } from './topic-cache.js';
 
 purgeLegacyTopicCache();
@@ -56,7 +63,11 @@ const topicFilterToggle = $('#topic-filter-toggle'),
   topicFilter = $('#topic-filter'),
   topicFilterName = $('#topic-filter-name'),
   topicFilterStatus = $('#topic-filter-status');
+const recentMessages = $('#recent-messages'),
+  recentResults = $('#recent-results');
 const topicsStatus = $('#topics-status'),
+  topicsRetry = $('#topics-retry'),
+  chatRetry = $('#chat-retry'),
   topicsSkeleton = $('#topics-skeleton');
 const skeletonRow = topicsSkeleton.firstElementChild;
 app.addEventListener('animationstart', event => {
@@ -233,6 +244,7 @@ const compact = matchMedia(
 const topicsHash = '#/topics',
   chatHash = '#/chat/';
 const drafts = new Map(),
+  places = new Map(),
   topicButtons = new Map(),
   operations = new Map();
 const outbox = new Map();
@@ -240,6 +252,14 @@ const tabDraftKey = 'channels.webapp.drafts.v1';
 const tabDraftLimit = 12,
   tabDraftTextLimit = 16 * 1024,
   tabDraftStorageLimit = 128 * 1024;
+const deviceKey = 'channels.webapp.device-drafts.v1';
+const deviceToggle = $('#device-drafts'),
+  deviceStatus = $('#device-drafts-status'),
+  useOfflineNote = $('#use-offline-note');
+let deviceGeneration,
+  offlineNote,
+  changingDevice = false;
+const draftVersions = new Map();
 const outboxLimit = 12;
 const outboxLifetime = 24 * 60 * 60 * 1000;
 const submissionPattern = /^[a-f0-9]{32}$/;
@@ -270,7 +290,9 @@ let phase = 'disconnected',
   suspended = false,
   backPending = false;
 let retryTimer,
-  retryDelay = 1000;
+  retryDelay = 1000,
+  failedAttempts = 0,
+  failureStatus = '';
 let topicsSkeletonTimer;
 let freshIntent,
   settingsSave,
@@ -336,6 +358,269 @@ function releaseDraft(composition) {
     if (item.url) URL.revokeObjectURL(item.url);
 }
 
+function markDraft(id) {
+  const button = topicButtons.get(id);
+  if (!button) return;
+  const visible = drafts.has(id) && !drafts.get(id).mayHaveSteered;
+  button.querySelector('.draft-mark').hidden = !visible;
+  if (visible) button.setAttribute('aria-description', 'Draft');
+  else button.removeAttribute('aria-description');
+}
+
+function readDevice() {
+  const raw = localStorage.getItem(deviceKey);
+  if (!raw) return;
+  const state = raw.length <= tabDraftStorageLimit && JSON.parse(raw);
+  if (
+    !state.generation ||
+    !Array.isArray(state.rows) ||
+    !Array.isArray(state.notes) ||
+    state.rows.length > tabDraftLimit ||
+    state.notes.length > 4
+  )
+    throw new Error('Invalid device drafts');
+  return state;
+}
+
+function forgetDevice() {
+  deviceGeneration = offlineNote = undefined;
+  draftVersions.clear();
+  deviceToggle.setAttribute('aria-checked', 'false');
+}
+
+function eraseDevice() {
+  localStorage.removeItem(deviceKey);
+  forgetDevice();
+}
+
+function deviceUnavailable() {
+  text(deviceStatus, 'Could not save on this device. Check browser storage.');
+}
+
+// The browser lock serializes read/modify/write across windows, including the
+// offline editor. A stale tab may neither replace nor consume a newer draft.
+function changeDevice(update) {
+  const generation = deviceGeneration;
+  return navigator.locks
+    .request(deviceKey, () => {
+      if (!generation || generation !== deviceGeneration) return false;
+      const state = readDevice();
+      if (state?.generation !== generation || state.scope !== cacheScope)
+        return false;
+      const changed = update(state);
+      if (!changed) return false;
+      if (changed === 'unchanged') return true;
+      const evicted = [];
+      let raw = JSON.stringify(state);
+      while (
+        state.rows.length > tabDraftLimit ||
+        raw.length > tabDraftStorageLimit
+      ) {
+        if (state.rows.length <= 1) return false;
+        evicted.push(state.rows.shift());
+        raw = JSON.stringify(state);
+      }
+      localStorage.setItem(deviceKey, raw);
+      for (const [id, , , , version] of evicted) {
+        if (draftVersions.get(id) !== version) continue;
+        draftVersions.delete(id);
+        const composition = drafts.get(id);
+        if (composition) composition.deviceError = true;
+      }
+      offlineNote = state.notes[0];
+      return true;
+    })
+    .catch(() => {
+      deviceUnavailable();
+      return false;
+    });
+}
+
+function saveDeviceDraft(id, deleting = false) {
+  markDraft(id);
+  if (!deviceGeneration) return;
+  const composition = drafts.get(id);
+  const keep =
+    composition?.value &&
+    !composition.mayHaveSteered &&
+    composition.value.length <= tabDraftTextLimit;
+  const row = keep && [
+    id,
+    composition.fence,
+    composition.value,
+    draftOmissions(composition),
+    requestId()
+  ];
+  return changeDevice(state => {
+    const previous = state.rows.find(entry => entry[0] === id);
+    if (!deleting && previous?.[4] !== draftVersions.get(id)) return false;
+    if (!previous && !row) return 'unchanged';
+    state.rows = state.rows.filter(entry => entry[0] !== id);
+    if (row) state.rows.push(row);
+    return true;
+  }).then(saved => {
+    if (saved) {
+      if (row) draftVersions.set(id, row[4]);
+      else draftVersions.delete(id);
+    }
+    if (composition && drafts.get(id) === composition) {
+      const error =
+        !saved ||
+        Boolean(composition.value && !keep && !composition.mayHaveSteered);
+      if (Boolean(composition.deviceError) !== error) {
+        composition.deviceError = error;
+        if (current?.id === id) controls();
+      }
+    }
+    return saved;
+  });
+}
+
+function loadDeviceDrafts() {
+  try {
+    const state = readDevice();
+    if (!state) return;
+    if (state.scope !== cacheScope) return eraseDevice();
+    if (!navigator.locks) throw new Error('No storage lock');
+    deviceGeneration = state.generation;
+    deviceToggle.setAttribute('aria-checked', 'true');
+    offlineNote = state.notes[0];
+    for (const [id, fence, value, omitted, version] of state.rows) {
+      if (!topics.has(id)) {
+        void saveDeviceDraft(id, true);
+        continue;
+      }
+      if (
+        !(bindingPattern.test(fence) || fence === 'offline') ||
+        typeof value !== 'string' ||
+        !value ||
+        value.length > tabDraftTextLimit ||
+        ![0, 1, 2, 3].includes(omitted) ||
+        !submissionPattern.test(version)
+      )
+        continue;
+      if (!drafts.has(id) && marker(id)?.composition.value !== value) {
+        draftVersions.set(id, version);
+        drafts.set(id, {value, fence, omitted, images: []});
+      }
+    }
+  } catch {
+    deviceUnavailable();
+  }
+}
+
+deviceToggle.onclick = async () => {
+  if (changingDevice || !registryKnown) return;
+  const epoch = draftAccountEpoch;
+  changingDevice = true;
+  text(deviceStatus, '');
+  controls();
+  try {
+    if (deviceGeneration) {
+      if (
+        !confirm(
+          'Delete saved device drafts and offline notes? Open drafts stay in their tabs.'
+        )
+      )
+        return;
+      eraseDevice();
+    } else {
+      if (!navigator.locks) throw new Error('No storage lock');
+      await navigator.serviceWorker.register('/push-worker.js');
+      await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, reject) => setTimeout(reject, 8000))
+      ]);
+      await navigator.locks.request(deviceKey, () => {
+        if (epoch !== draftAccountEpoch || !registryKnown) return;
+        if (readDevice()) throw new Error('Device changed in another tab');
+        const generation = requestId();
+        localStorage.setItem(
+          deviceKey,
+          JSON.stringify({
+            scope: cacheScope,
+            generation,
+            rows: [],
+            notes: []
+          })
+        );
+        deviceGeneration = generation;
+        deviceToggle.setAttribute('aria-checked', 'true');
+      });
+      if (epoch !== draftAccountEpoch) return;
+      for (const id of drafts.keys()) void saveDeviceDraft(id);
+    }
+    saveTabDrafts();
+  } catch {
+    deviceUnavailable();
+  } finally {
+    changingDevice = false;
+    controls();
+  }
+};
+
+window.addEventListener('storage', event => {
+  if (!deviceGeneration || (event.key && event.key !== deviceKey)) return;
+  try {
+    const state = readDevice();
+    if (state?.generation !== deviceGeneration) {
+      forgetDevice();
+      saveTabDrafts();
+    } else {
+      offlineNote = state.notes[0];
+      for (const [id, composition] of drafts) {
+        if (
+          state.rows.find(row => row[0] === id)?.[4] !== draftVersions.get(id)
+        )
+          composition.deviceError = true;
+      }
+    }
+    controls();
+  } catch {
+    deviceUnavailable();
+  }
+});
+
+useOfflineNote.onclick = async () => {
+  if (useOfflineNote.hidden || !offlineNote) return;
+  const topic = current;
+  const {id, snapshot} = topic;
+  const [noteId, value] = offlineNote;
+  const version = requestId();
+  const moved = await changeDevice(state => {
+    if (
+      topic !== current ||
+      !topic.fresh ||
+      !navigator.onLine ||
+      topic.snapshot.fence !== snapshot.fence ||
+      useOfflineNote.hidden ||
+      drafts.has(id) ||
+      state.rows.some(row => row[0] === id) ||
+      state.notes[0]?.[0] !== noteId ||
+      state.notes[0][1] !== value ||
+      typeof value !== 'string' ||
+      !value ||
+      value.length > tabDraftTextLimit
+    )
+      return false;
+    state.notes.shift();
+    state.rows.push([id, 'offline', value, 0, version]);
+    return true;
+  });
+  if (moved) {
+    draftVersions.set(id, version);
+    drafts.set(id, {value, fence: 'offline', images: []});
+    markDraft(id);
+    showDraft(id);
+  } else if (topic === current) {
+    notices.set(
+      operationKey(id),
+      'Couldn’t move this note. Reopen Wings and try an empty topic.'
+    );
+  }
+  controls();
+};
+
 function saveTabDrafts() {
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;
@@ -379,6 +664,8 @@ function saveTabDrafts() {
   for (const [id, composition] of [...drafts].reverse()) {
     const {value, fence, mayHaveSteered} = composition;
     if (!fence || value.length > tabDraftTextLimit || mayHaveSteered) continue;
+    // Never leave a second editable copy after a peer consumes a device draft.
+    if (deviceGeneration && value) continue;
     const omitted = draftOmissions(composition);
     const entry = JSON.stringify([id, fence, value, omitted]);
     const size = entry.length + Number(entries.length > 0);
@@ -506,6 +793,7 @@ function rememberDraft(id, composition) {
     clearTimeout(draftSaveTimer);
     draftSaveTimer = setTimeout(saveTabDrafts, 200);
   } else if (existed) saveTabDrafts();
+  void saveDeviceDraft(id);
 }
 
 function rememberDraftView() {
@@ -538,15 +826,16 @@ function showDraft(id) {
   }
 }
 
-function clearDraft(id) {
+function clearDraft(id, deleting = false) {
   releaseDraft(drafts.get(id));
   drafts.delete(id);
+  void saveDeviceDraft(id, deleting);
   showDraft(id);
   saveTabDrafts();
 }
 
 function discardTopicDrafts(id) {
-  if (drafts.has(id)) clearDraft(id);
+  clearDraft(id, true);
   discardTopicDeliveries(id);
 }
 
@@ -614,6 +903,13 @@ function composerFence(view) {
   );
 }
 
+function editingFence(view) {
+  return (
+    composerFence(view) ??
+    (phase !== 'ready' && registryKnown ? view?.topic.historyTarget : undefined)
+  );
+}
+
 function execution(view) {
   return (
     phase === 'ready' &&
@@ -667,7 +963,7 @@ function controls() {
         !topic.topic.running &&
         !pendingStop &&
         topics.get(topic.id)?.historyTarget === fence));
-  draft.disabled = !fence;
+  draft.disabled = !editingFence(topic);
   draft.readOnly = op === 'steer';
   addImage.disabled = !fence || draft.readOnly;
   for (const button of draftImages.querySelectorAll('button'))
@@ -712,6 +1008,11 @@ function controls() {
         (!draft.value.trim() && (reply || !images.length)));
   review.hidden = !confirmed || !(staleDraft || omitted);
   text(review, omitted ? 'Use draft as shown' : 'Use draft in this context');
+  deviceToggle.disabled = !registryKnown || changingDevice;
+  useOfflineNote.hidden =
+    !confirmed ||
+    !offlineNote ||
+    Boolean(composition || delivery || unsent(topic.id));
   stop.hidden = !running;
   search.disabled = files.disabled =
     !topic?.snapshot || topic.snapshot.partial || topic.scheduled !== undefined;
@@ -798,15 +1099,21 @@ function controls() {
   resume.hidden = !ready || !topic?.readFailed;
   const recovery = !navigator.onLine
     ? 'Offline. Reconnecting when back online…'
-    : 'Reconnecting…';
-  topicsStatus.classList.toggle('sr', !registryKnown && starting);
+    : failureStatus || 'Reconnecting…';
+  const retry = !ready && !suspended && (!navigator.onLine || !!failureStatus);
+  topicsRetry.hidden = !retry || !!current;
+  chatRetry.hidden = !retry || !current;
+  topicsRetry.ariaDisabled = chatRetry.ariaDisabled = String(starting);
+  topicsStatus.classList.toggle('sr', !registryKnown && starting && !retry);
   text(
     topicsStatus,
     ready
       ? topicsNote
-      : registryKnown || !starting
-        ? recovery
-        : 'Connecting to Hermes…'
+      : current
+        ? ''
+        : registryKnown || !starting || retry
+          ? recovery
+          : 'Connecting to Hermes…'
   );
   const label = !ready
     ? recovery
@@ -868,6 +1175,7 @@ function controls() {
         (topic?.readFailed
           ? 'Could not load this conversation. Try again.'
           : key && notices.get(key)),
+      topic?.messageUnavailable && 'That message is no longer available.',
       deliveryNotice,
       unresolved &&
         (delivery.reviewed
@@ -888,11 +1196,16 @@ function controls() {
         outbox.size >= outboxLimit &&
         'Check earlier sends before sending more.',
       reply && busy && !op ? 'Send your reply when Hermes is idle.' : '',
+      deviceGeneration &&
+        composition?.deviceError &&
+        'Couldn’t update this device draft. Another tab may have changed it. Copy your text before closing.',
+      composition?.fence === 'offline' &&
+        'Review this offline note before using it in this topic.',
       ready && topicsNote,
       omitted
         ? `${omittedDraftParts[omitted]} not restored. Review the draft before sending.`
         : '',
-      staleDraft
+      staleDraft && composition.fence !== 'offline'
         ? 'This draft was written in an earlier context. Review the conversation before using it here.'
         : ''
     ]
@@ -935,6 +1248,8 @@ function controls() {
 }
 
 function updateCurrentRow() {
+  const topic = current?.topic;
+  text($('#latest-unread'), topic?.unread ? `${topic.unreadCount} unread` : '');
   for (const [id, button] of topicButtons) {
     if (current?.id === id) button.setAttribute('aria-current', 'true');
     else button.removeAttribute('aria-current');
@@ -944,6 +1259,83 @@ function renderTopicEmoji(element, emoji, fallback) {
   text(element, emoji || fallback);
   element.classList.toggle('topic-emoji', Boolean(emoji));
 }
+const recentLimit = 10;
+text($('#recent-limit'), `Up to ${recentLimit} from loaded topics`);
+
+function searchableHistory(id) {
+  if (phase !== 'ready' || !navigator.onLine || topicsNote) return;
+  const entry = cachedTopicHistory(cacheScope, id);
+  if (
+    connection.searchable.has(entry) &&
+    topics.get(id)?.historyTarget === entry.target
+  )
+    return entry;
+}
+
+function openRecentMessage(id, entry, row) {
+  if (backPending || searchableHistory(id) !== entry) {
+    renderTopicFilter();
+    topicFilterStatus.classList.remove('sr');
+    text(topicFilterStatus, 'That message is no longer available.');
+    return;
+  }
+  const alreadyOpen = current?.id === id;
+  visit(id);
+  current.recentJump = {target: entry.target, row};
+  current.messageUnavailable = false;
+  if (alreadyOpen) refreshCurrent();
+}
+
+function revealRecentMessage(view) {
+  const {target, row} = view.recentJump;
+  delete view.recentJump;
+  const {fence, messages} = view.snapshot;
+  if (target === fence && target === topics.get(view.id)?.historyTarget) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message.role === 'separator') break;
+      if (message.id !== row.id) continue;
+      if (message.role === row.role && message.text === row.text)
+        return jump(String(row.id));
+      break;
+    }
+  }
+  view.messageUnavailable = true;
+}
+
+// Only display projections verified on this connection, never disk previews,
+// raw cursor rows, or an archive carried over by background warming.
+function recentMatches(query) {
+  const found = [];
+  if (!query) return found;
+  const pattern = searchPattern(query);
+  for (const [id, topic] of topics) {
+    const entry = searchableHistory(id);
+    if (!entry) continue;
+    for (let i = entry.preview.length - 1; i >= 0; i--) {
+      const row = entry.preview[i];
+      if (row.role === 'separator') break;
+      if (!savedText(row.text, row.truncated)) continue;
+      const hit = pattern.exec(row.text);
+      if (!hit) continue;
+      const result = messageResult(
+        row,
+        hit,
+        () => openRecentMessage(id, entry, row),
+        topic.name
+      );
+      result.dataset.message = `${id}:${row.id}`;
+      found.push(result);
+      if (found.length === recentLimit) return found;
+    }
+  }
+  return found;
+}
+
+function updateRecentMessages() {
+  if (topicFilterName.value.trim()) renderTopicFilter();
+}
+
 let unfilteredScroll = 0;
 function renderTopicFilter() {
   const query = topicFilterName.value.trim().toLowerCase();
@@ -953,14 +1345,29 @@ function renderTopicFilter() {
     topicButtons.get(id).parentElement.hidden = !match;
     if (match) matches++;
   }
-  const noMatch = Boolean(query && topics.size && !matches);
+  const found = recentMatches(query);
+  const focused = document.activeElement?.dataset.message;
+  recentResults.replaceChildren(...found);
+  recentMessages.hidden = !found.length;
+  if (focused) {
+    const next = found.find(item => item.dataset.message === focused);
+    (next ?? topicFilterName).focus({preventScroll: true});
+  }
+  const noMatch = Boolean(query && topics.size && !matches && !found.length);
   topicFilterStatus.classList.toggle('sr', !noMatch);
+  const counts = [];
+  if (query && matches)
+    counts.push(`${matches} ${matches === 1 ? 'topic' : 'topics'}`);
+  if (found.length)
+    counts.push(
+      `${found.length} recent ${found.length === 1 ? 'message' : 'messages'}`
+    );
   text(
     topicFilterStatus,
     noMatch
       ? 'No matching topics.'
-      : query && matches
-        ? `${matches} ${matches === 1 ? 'topic' : 'topics'} found.`
+      : counts.length
+        ? `${counts.join(' and ')} found.`
         : ''
   );
 }
@@ -1015,6 +1422,7 @@ function renderTopics() {
       topicButtons.set(id, button);
     }
     text(button.querySelector('.topic-name'), topic.name);
+    markDraft(id);
     renderTopicEmoji(button.querySelector('.topic-glyph'), topic.emoji, '#');
     const source = button.querySelector('.name-source');
     const label =
@@ -1258,6 +1666,15 @@ function showRoute(id, focus = false, scheduled) {
   menu.hidePopover();
   closeTopicSettings(false);
   const previous = current?.id;
+  const snapshot = current?.snapshot;
+  if (
+    snapshot &&
+    !snapshot.partial &&
+    snapshot.fence === topics.get(previous)?.historyTarget
+  ) {
+    const place = readingPlace();
+    if (place) places.set(previous, {...place, target: snapshot.fence});
+  }
   connection?.reading?.abort();
   current?.finishSendCheck?.();
   clearTimeout(current?.historyCheck);
@@ -1458,6 +1875,7 @@ async function refreshTopics() {
         return;
       }
       topicsNote = 'Could not refresh Topics. The list may be out of date.';
+      updateRecentMessages();
       for (const button of topicButtons.values())
         button.querySelector('.running-mark').hidden = true;
       controls();
@@ -1475,7 +1893,14 @@ function updateHistoryQueue(owner, previous) {
   let bindingsChanged = !previous || previous.size !== topics.size;
   for (const [id, topic] of topics) {
     const old = previous?.get(id);
+    if (!topic.unread) owner.readEvents.delete(id);
     if (old?.historyTarget !== topic.historyTarget) bindingsChanged = true;
+    if (
+      id !== current?.id &&
+      (old?.recent !== topic.recent ||
+        (topic.unread && old?.unread !== topic.unread))
+    )
+      owner.searchable.delete(cachedTopicHistory(cacheScope, id));
     if (!topic.historyTarget?.startsWith('local-') || topic.running) continue;
     if (
       !old ||
@@ -1505,6 +1930,7 @@ function updateHistoryQueue(owner, previous) {
 }
 
 function pruneHistory(keep, invalidate = false) {
+  for (const [id, place] of places) if (!keep(id, place)) places.delete(id);
   pruneTopicCache(cacheScope, keep);
   void connection?.recent?.then(cache => cache?.prune(keep, invalidate));
 }
@@ -1534,6 +1960,13 @@ function scheduleHistory(owner) {
     owner.warmTimer = undefined;
     if (canWarm(owner) && !owner.listing) void warmHistory(owner);
   }, 250);
+}
+
+function rememberHistory(owner, id, history, verified) {
+  rememberTopicHistory(cacheScope, id, history);
+  const entry = cachedTopicHistory(cacheScope, id);
+  if (verified && entry) owner.searchable.add(entry);
+  updateRecentMessages();
 }
 
 async function warmHistory(owner) {
@@ -1573,7 +2006,7 @@ async function warmHistory(owner) {
     if (history && canRead()) {
       if (reconcileSavedRows(id, history.target, history.preview)) controls();
       void disk?.save(history);
-      rememberTopicHistory(scope, id, history);
+      rememberHistory(owner, id, history, true);
     } else if (history === null && canRead()) discardHistory(id);
     if (!canWarm(owner) && unchanged() && !owner.warmQueue.includes(id)) {
       owner.warmQueue.unshift(id);
@@ -1588,6 +2021,7 @@ async function warmHistory(owner) {
     )
       discardHistory(id);
   } finally {
+    if (!cachedTopicHistory(scope, id)) updateRecentMessages();
     owner.warming = false;
     scheduleHistory(owner);
   }
@@ -1595,6 +2029,8 @@ async function warmHistory(owner) {
 
 function refreshCurrent() {
   if (!current || phase !== 'ready' || backPending || topicsReturn) return;
+  if (connection.searchable.delete(cachedTopicHistory(cacheScope, current.id)))
+    updateRecentMessages();
   current.fresh = false;
   current.dirty = true;
   current.readFailed = false;
@@ -1604,6 +2040,7 @@ function refreshCurrent() {
 
 function invalidateTopicHistory(view, nextTarget, prune = true) {
   view.finishSendCheck?.();
+  places.delete(view.id);
   if (prune) discardHistory(view.id);
   else pruneTopicCache(cacheScope, id => id !== view.id);
   // Initialization changes the empty fence without replacing rendered history.
@@ -1624,6 +2061,32 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
   view.fresh = view.liveHistory = false;
   clearView();
   controls();
+}
+
+function watchTopicUnread(owner, view) {
+  const {id, snapshot, topic} = view;
+  const event = topic.unread;
+  if (!event || owner.readEvents.get(id) === event) return watchUnread();
+  const message = snapshot.messages.find(row => row.event === event);
+  watchUnread(message?.id, () => {
+    if (
+      current !== view ||
+      connection !== owner ||
+      view.snapshot !== snapshot ||
+      !view.fresh ||
+      view.scheduled !== undefined ||
+      view.topic.unread !== event ||
+      backPending ||
+      topicsReturn ||
+      app.inert
+    )
+      return false;
+    owner.readEvents.set(id, event);
+    void owner.client.readTopic(id, event, owner.auth.signal).catch(() => {
+      if (owner.readEvents.get(id) === event) owner.readEvents.delete(id);
+    });
+    return true;
+  });
 }
 
 async function readCurrent(owner) {
@@ -1756,7 +2219,7 @@ async function readCurrent(owner) {
           void disk?.then(held => {
             if (ownsRead()) return held?.save(history);
           });
-        rememberTopicHistory(scope, target.id, history);
+        rememberHistory(owner, target.id, history, target.fresh);
       }
       // A new connection or a replay-gap remount catches up history without motion.
       renderTopicMessages(
@@ -1768,22 +2231,23 @@ async function readCurrent(owner) {
         settlingCache
       );
       target.liveHistory = true;
+      const place = places.get(target.id);
+      if (target.fresh && place) {
+        places.delete(target.id);
+        if (
+          place.target === snapshot.fence &&
+          target.scheduled === undefined &&
+          !target.recentJump
+        )
+          offerPlace(place);
+      }
       if (target.scheduled !== undefined) {
         revealScheduled(snapshot.messages, target.scheduled);
         delete target.scheduled;
       }
+      if (target.fresh && target.recentJump) revealRecentMessage(target);
     }
-    const unread = target.topic.unread;
-    if (
-      target.fresh &&
-      unread &&
-      !document.hidden &&
-      !settings.open &&
-      topicSettings.hidden &&
-      snapshot.messages.some(row => row.event === unread)
-    ) {
-      void owner.client.readTopic(target.id, unread, signal).catch(() => {});
-    }
+    if (target.fresh) watchTopicUnread(owner, target);
   } catch (error) {
     if (!ownsRead()) return;
     read.abort();
@@ -1801,6 +2265,7 @@ async function readCurrent(owner) {
       invalidateTopicHistory(target);
     target.fresh = false;
     target.readFailed = !target.dirty;
+    if (target.readFailed) delete target.recentJump;
     if (target.readFailed && target.snapshot) target.snapshot.running = false;
   } finally {
     if (owner.reading === read) {
@@ -2177,20 +2642,29 @@ function closeConnection() {
     current.historyCheck = undefined;
     current.fresh = false;
     current.liveHistory = false;
+    delete current.recentJump;
   }
   clearTimeout(owner?.warmTimer);
   owner?.auth.abort();
   owner?.client?.disconnect();
 }
-function disconnected() {
+function disconnected(error) {
   if (!navigator.onLine) {
     current?.finishSendCheck?.();
     current?.cancelSend?.();
     clearTimeout(retryTimer);
     retryTimer = undefined;
+    failedAttempts = 0;
+    failureStatus = '';
+  } else if (phase === 'connecting' && ++failedAttempts >= 2) {
+    failureStatus =
+      !connection?.client || error?.reason === 'ticket_failed'
+        ? 'Couldn’t verify sign-in. Retrying…'
+        : 'Couldn’t connect to chat. Retrying…';
   }
   closeConnection();
   phase = 'disconnected';
+  updateRecentMessages();
   controls();
   if (suspended || !navigator.onLine || retryTimer !== undefined) return;
   retryTimer = setTimeout(() => {
@@ -2203,6 +2677,13 @@ function invalidateAccount(clearDisk = true) {
   const cleared = clearDisk && clearRecentHistory();
   clearPreviews();
   discardTabDrafts();
+  if (clearDisk) {
+    try {
+      eraseDevice();
+    } catch {
+      deviceUnavailable();
+    }
+  }
   clearAccount();
   return cleared;
 }
@@ -2211,6 +2692,7 @@ function clearAccount() {
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;
   loadedDraftScope = undefined;
+  forgetDevice();
   menu.hidePopover();
   if (taskDialog.open) taskDialog.close();
   closeTopicSettings(false);
@@ -2222,6 +2704,7 @@ function clearAccount() {
   outbox.clear();
   operations.clear();
   acknowledgedSteers.clear();
+  places.clear();
   current?.finishSendCheck?.();
   current?.cancelSend?.();
   current = null;
@@ -2273,8 +2756,9 @@ async function signedInAccount(owner, cancel) {
   if (!identity?.user_id) throw new Error('No verified identity');
   return JSON.stringify([identity.provider, identity.org_id, identity.user_id]);
 }
-async function connect() {
-  if (suspended || phase === 'connecting' || !navigator.onLine) return;
+async function connect(manual = false) {
+  if (suspended || phase !== 'disconnected' || (!manual && !navigator.onLine))
+    return;
   clearTimeout(retryTimer);
   retryTimer = undefined;
   closeConnection();
@@ -2282,6 +2766,8 @@ async function connect() {
     auth: new AbortController(),
     client: null,
     warmQueue: [],
+    searchable: new WeakSet(),
+    readEvents: new Map(),
     created: new Map()
   };
   connection = owner;
@@ -2300,6 +2786,11 @@ async function connect() {
       const active = new HermesClient({
         onChange(id, readAck = false, target, deleted = false) {
           if (connection?.client !== active) return;
+          if (
+            !readAck &&
+            connection.searchable.delete(cachedTopicHistory(cacheScope, id))
+          )
+            updateRecentMessages();
           if (deleted && operations.get(operationKey(id)) !== 'delete') {
             topics.delete(id);
             discardTopicDrafts(id);
@@ -2356,7 +2847,9 @@ async function connect() {
     for (const [id, topic] of owner.created) topics.set(id, topic);
     owner.created.clear();
     registryKnown = true;
+    const firstLoad = loadedDraftScope !== cacheScope;
     loadTabDrafts();
+    if (firstLoad) loadDeviceDrafts();
     for (const entry of outbox.values()) {
       entry.checks = 0;
       entry.receiptChecked = entry.reviewed = false;
@@ -2364,6 +2857,8 @@ async function connect() {
     topicsNote = '';
     phase = 'ready';
     retryDelay = 1000;
+    failedAttempts = 0;
+    failureStatus = '';
     const previous = current;
     updateHistoryQueue(owner);
     renderTopics();
@@ -2377,11 +2872,12 @@ async function connect() {
       invalidateAccount();
     if (error.reason === 'profile_changed')
       accountEvents.postMessage('identity-changed');
-    disconnected();
+    disconnected(error);
   }
 }
 resume.onclick = refreshCurrent;
 $('#topics-resume').onclick = refreshTopics;
+topicsRetry.onclick = chatRetry.onclick = () => connect(true);
 // Stock streams events for mounted sessions only. Poll metadata to discover
 // changes in background topics without mounting them.
 // ponytail: one profile-wide snapshot every 5s in the foreground; use a stock
@@ -2401,6 +2897,8 @@ $('#account').addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.currentTarget;
   accountEvents.postMessage('signed-out');
+  suspended = true;
+  clearTimeout(retryTimer);
   closeConnection();
   const cleared = invalidateAccount();
   setUnreadBadge(0);
@@ -2442,6 +2940,8 @@ window.addEventListener('pagehide', () => {
   clearTimeout(retryTimer);
   retryTimer = undefined;
   retryDelay = 1000;
+  failedAttempts = 0;
+  failureStatus = '';
   closeConnection();
   phase = 'disconnected';
   clearAccount();
@@ -3158,6 +3658,7 @@ async function chatAction(action) {
     composition.mayHaveSteered = true;
     saveTabDrafts();
   }
+  const consumed = action !== 'stop' && saveDeviceDraft(id);
   controls();
   try {
     if (delivery) {
@@ -3179,6 +3680,9 @@ async function chatAction(action) {
         if (item.url) message.stagedImages.push(item);
         else message.fileNames.push(item.file.name);
       }
+      // Optimistic rows are shallow snapshots. Share the receipt even if
+      // saved history arrives before a settled optimistic row is rendered.
+      if (message.stagedImages.length) message.uploadedImages = [];
       delivery.message = message;
       renderTopicMessages(view, false, false, submissionId);
       const notSent = () =>
@@ -3232,6 +3736,7 @@ async function chatAction(action) {
         }
         if (!view.fresh || !canSubmit()) throw notSent();
       }
+      if (consumed && !(await consumed)) throw notSent();
       if (!canSubmit()) throw notSent();
       const ack = new AbortController();
       const admission = await owner.client.send(
@@ -3253,7 +3758,10 @@ async function chatAction(action) {
             ) {
               view.initialized = target;
               const next = drafts.get(id);
-              if (next?.fence === fence) next.fence = target;
+              if (next?.fence === fence) {
+                next.fence = target;
+                void saveDeviceDraft(id);
+              }
               renderTopicMessages(view, false);
               controls();
             }
@@ -3261,7 +3769,7 @@ async function chatAction(action) {
           },
           onSubmit(fence, uploadedImages) {
             delete view.cancelSend;
-            message.uploadedImages = uploadedImages;
+            if (uploadedImages) message.uploadedImages?.push(...uploadedImages);
             delivery.state = 'attempted';
             delivery.abortAck = () => ack.abort();
             saveTabDrafts();
@@ -3285,11 +3793,20 @@ async function chatAction(action) {
         }
       }
     } else if (action === 'steer') {
+      if (
+        consumed &&
+        (!(await consumed) || !sameDraftAccount() || connection !== owner)
+      ) {
+        delete composition.mayHaveSteered;
+        markDraft(id);
+        return;
+      }
       const text = composition.value.trim();
       const accepted = await owner.client.steer(id, fence, generation, text);
       if (sameDraftAccount()) {
         if (!accepted) {
           delete composition.mayHaveSteered;
+          void saveDeviceDraft(id);
           saveTabDrafts();
           notices.set(
             key,
@@ -3354,6 +3871,7 @@ async function chatAction(action) {
       ].includes(error.reason);
       if (refused) {
         delete composition.mayHaveSteered;
+        void saveDeviceDraft(id);
         saveTabDrafts();
       }
       notices.set(
@@ -3499,7 +4017,7 @@ draft.oninput = () => {
   if (current) {
     delete current.restoreDraftView;
     const composition = drafts.get(current.id) ?? {
-      fence: composerFence(current),
+      fence: editingFence(current),
       images: []
     };
     if (composition.value !== draft.value) delete composition.mayHaveSteered;
@@ -3570,6 +4088,7 @@ draft.onkeydown = event => {
   if (event.key === 'Tab' || event.key === 'Escape') rememberDraftView();
   if (
     event.key === 'Enter' &&
+    !compact.matches &&
     !event.shiftKey &&
     !event.isComposing &&
     event.keyCode !== 229
@@ -3638,6 +4157,7 @@ topicsToggle.onclick = () => {
 
 function placeActions() {
   const narrow = compact.matches;
+  draft.enterKeyHint = narrow ? 'enter' : 'send';
   $('#keyboard-help').hidden = narrow;
   if (narrow) {
     draft.removeAttribute('aria-keyshortcuts');
@@ -3651,9 +4171,10 @@ function placeActions() {
   const focused = document.activeElement,
     wasOpen = menu.matches(':popover-open');
   menu.hidePopover();
+  const jumpLatest = $('#jump-latest');
   topicsToggle.hidden = narrow;
   if (narrow) {
-    $('#topic-header').append(title, search, overflow, replyComet);
+    $('#topic-header').append(title, jumpLatest, search, overflow, replyComet);
     $('.topic-action-list').append(files);
     if (focused === files) overflow.focus({preventScroll: true});
     if (
@@ -3663,7 +4184,7 @@ function placeActions() {
       topicsBack.focus({preventScroll: true});
     }
   } else {
-    $('.chat-head > div').append(title);
+    $('.chat-head > div').append(title, jumpLatest);
     $('.chat-head').append(search, files, overflow, replyComet);
     if (focused === topicsBack || focused === files) {
       (files.disabled ? $('#feed') : files).focus({preventScroll: true});
@@ -3671,6 +4192,7 @@ function placeActions() {
   }
   if (wasOpen || focused === overflow) overflow.focus({preventScroll: true});
   if (focused === search) search.focus({preventScroll: true});
+  if (focused === jumpLatest) jumpLatest.focus({preventScroll: true});
 }
 compact.addEventListener('change', placeActions);
 placeActions();

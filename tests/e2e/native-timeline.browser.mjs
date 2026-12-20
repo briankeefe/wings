@@ -654,7 +654,8 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     'Timeline reduced-motion turn' +
       '\nRetain the current reading position.'.repeat(24)
   );
-  await draft(page).press('Enter');
+  if (desktop) await draft(page).press('Enter');
+  else await send.tap();
   await eventually(
     async () => (await assistant.count()) === 3,
     'reduced motion preserves both messages'
@@ -1005,10 +1006,15 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     assert.equal(await message.inputValue(), unsent);
     assert.equal(page.url(), bookmark);
     await page.keyboard.press('Tab');
+    const jumpLatest = button(page, 'Jump to latest');
+    assert.ok(await jumpLatest.evaluate(el => el.matches(':focus-visible')));
+    await page.keyboard.press('Tab');
     assert.equal(
       await search.evaluate(el => el === document.activeElement),
       true
     );
+    await page.keyboard.press('Shift+Tab');
+    assert.ok(await jumpLatest.evaluate(el => el.matches(':focus-visible')));
     await page.keyboard.press('Shift+Tab');
     assert.equal(
       await showTopics.evaluate(el => el === document.activeElement),

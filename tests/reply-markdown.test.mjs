@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
+  actionableReply,
   isQuotableReplyLine,
-  renderReplyMarkdown
+  renderReplyMarkdown,
+  replyExcerpt
 } from '../src/reply-markdown.mjs';
 
 test('formats assistant Markdown without loading remote media or rendering raw HTML', () => {
@@ -65,4 +67,29 @@ test('retains web links but excludes lines containing local paths or internal di
   ]) {
     assert.equal(isQuotableReplyLine(line), false, line);
   }
+});
+
+test('copy and targeted quotes use only eligible source lines, even across markup', () => {
+  const opening = 'Project background. '.repeat(52);
+  const final = '**Decision:** use the [guide](https://example.org/guide).';
+  const {safe, lines, omitted} = actionableReply(
+    [
+      opening,
+      '',
+      'Step 2: `src/proxy.py`',
+      'Step 3: src&#47;proxy.py',
+      'M**EDIA**:private',
+      '',
+      final
+    ].join('\n')
+  );
+  assert.equal(omitted, 3);
+  assert.equal(safe, `${opening}\n\n\n${final}`);
+  assert.doesNotMatch(replyExcerpt(safe), /Decision/);
+  assert.equal(replyExcerpt(lines.at(-1)), final);
+  assert.equal(replyExcerpt('a'.repeat(499) + '𐐀'), 'a'.repeat(499) + '…');
+  const table = actionableReply(
+    'Item | State\n---|---\nM**EDIA**:private | done'
+  );
+  assert.equal(table.safe, 'Item | State\n---|---');
 });

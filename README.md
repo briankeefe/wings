@@ -104,7 +104,17 @@ Open [http://wings.localhost:8500/](http://wings.localhost:8500/) and sign in as
 
 When a scheduled result arrives, its timestamp updates the topic order even if Wings is closed. Pinned topics stay above unpinned topics.
 
-While Wings is visible and connected, it fetches recent messages for a few active or changed topics in the background. Opening a warmed topic shows those messages while Wings checks for updates. Prefetch does not clear unread badges. This happens automatically: Wings keeps recent history only in memory for the open page and fetches it from Hermes again after a full reload.
+On a phone, Return adds a line. Tap **Send** to start a turn or **Steer** to guide an active reply. On desktop, Enter sends or steers; Shift+Enter adds a line.
+
+Wings keeps [recent messages](docs/operations.md#recent-topic-history) for quick reopening. It checks your sign-in and the topic before showing saved text, including after a restart. Background checks cover a few active or changed topics and don’t mark replies as read.
+
+Chats open at the latest message. If you leave while reading earlier messages, **Return to place** takes you back during the same visit. **Jump to latest** shows unread replies below you. Loading a reply offscreen doesn’t mark it read.
+
+**Search topics** finds topic names and up to ten matching messages from recently loaded conversations. For older messages, open the topic and use **Search**.
+
+If the connection drops, Wings keeps the open chat on screen and reconnects automatically. **Retry** checks the connection without resending messages. A messaging-only Wi-Fi plan that supports Telegram may not provide access to your Wings server or private network.
+
+To write without a connection, turn on **App settings → Draft recovery → Keep drafts on this device** while online. Only use this on a trusted device: the browser stores unsent text unencrypted. Reopening Wings offline gives you a blank note, not access to previous drafts or chats. Once connected, open a topic with an empty composer, choose **Review offline note here**, review the text, then send it yourself. [Storage limits and cleanup](docs/operations.md#unsent-drafts)
 
 **Background work running** means stock Hermes reports live delegated workers for the topic, including earlier **Start fresh** sessions. Sending stays available. Wings rechecks while visible and on reconnect; it does not infer activity from transcripts or track commands, schedules, nested workers separately, or work outside Hermes's live roster.
 

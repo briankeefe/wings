@@ -195,6 +195,24 @@ clear, submission, topic deletion, sign-out, expired sign-in, or a detected
 account or profile change. Drafts still work in memory if tab storage is
 unavailable or the draft exceeds the limits.
 
+**App settings → Draft recovery → Keep drafts on this device** opts this
+browser into unencrypted `localStorage` for unsent text. Use a trusted browser:
+anyone with access to its site data can read it. The same size and topic-count
+limits apply to the device copy, with room for up to four unassigned offline
+notes within the total. Newer topic drafts take precedence. Pending deliveries
+remain tab-only. Web Locks and revision checks prevent an outdated tab from
+silently overwriting another tab's edits. If a save fails, copy the text before
+leaving. Turning recovery off removes the shared copies, not open tab drafts.
+Sign-out, detected sign-in loss and identity or profile changes revoke recovery.
+
+Opt in online first. The service worker handles failed navigations to `/` and
+`/index.html` without a query string. It generates a blank writing page, not
+a cached copy of the app. It never substitutes that page for an HTTP error,
+sign-in page or API response. Previously saved notes, messages and drafts
+remain hidden until Wings reconnects and verifies the signed-in scope. Choose
+**Review offline note here** in a topic with an empty composer, review the
+draft and submit explicitly. A connection is required for delivery.
+
 ### Delivery recovery
 
 The same tab retains up to 12 deliberate Sends for up to 24 hours, in the same

@@ -24,12 +24,15 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
     .getByRole('article', {name: 'Assistant', exact: true})
     .filter({hasText: 'Earlier observations.'});
   const earlierActions = button(earlier, 'Message actions');
+  const submissions = [];
   let gate;
   await page.routeWebSocket('**/api/ws?*', browser => {
     const stock = browser.connectToServer();
     let binding;
     browser.onMessage(raw => {
       const request = JSON.parse(raw);
+      if (request.method === 'prompt.submit')
+        submissions.push(request.params.text);
       if (gate && request.method === 'topic.history') binding = request.id;
       stock.send(raw);
     });
@@ -85,6 +88,8 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   await status(page, 'Ready');
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const touchHolds = [];
+  const notes = 'An older field note.\n'.repeat(40);
+  const targeted = `${notes.slice(0, 500).trimEnd()}…`;
   if (phone) {
     // Keep the long reply's end offscreen, then press at both edges of the feed.
     const viewport = page.viewportSize();
@@ -153,8 +158,7 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
       .getByRole('status')
       .filter({hasText: /^Copied$/})
       .waitFor();
-    const plain =
-      `Earlier observations.\n\n${'An older field note.\n'.repeat(40)}`.trimEnd();
+    const plain = `Earlier observations.\n\n${notes}`.trimEnd();
     assert.equal(
       await page.evaluate(() => navigator.clipboard.readText()),
       plain
@@ -162,10 +166,7 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
     assert.ok(Math.abs((await scroll()) - beforeCopy) <= 1);
     const beforeReply = await hold('bottom');
     await button(earlier, 'Reply').tap();
-    assert.equal(
-      await page.locator('#reply-excerpt').textContent(),
-      `${plain.slice(0, 500).trimEnd()}…`
-    );
+    assert.equal(await page.locator('#reply-excerpt').textContent(), targeted);
     assert.ok(await draft(page).evaluate(el => el === document.activeElement));
     assert.ok(Math.abs((await scroll()) - beforeReply) <= 1);
     await button(page, 'Remove reply quote').tap();
@@ -262,6 +263,37 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   assert.equal(await page.locator('#reply-excerpt').textContent(), expected);
   assert.ok(await draft(page).evaluate(el => el === document.activeElement));
   assert.equal(await button(page, 'Send').isEnabled(), false);
+  await button(page, 'Remove reply quote').click();
+  if (!phone) {
+    const first = prose.locator('p').first();
+    await first.click({clickCount: 3});
+    await earlierActions.press('Enter');
+    await button(earlier, 'Reply').click();
+    assert.equal(
+      await page.locator('#reply-excerpt').textContent(),
+      'Earlier observations.',
+      'Native paragraph selection must not quote the following paragraph'
+    );
+    await button(page, 'Remove reply quote').click();
+  }
+  const paragraph = prose.locator('p').last();
+  await earlierActions.evaluate(el => el.scrollIntoView({block: 'center'}));
+  await paragraph.evaluate(el => getSelection().selectAllChildren(el));
+  await earlierActions.press('Enter');
+  await button(earlier, 'Reply').click();
+  assert.equal(await page.locator('#reply-excerpt').textContent(), targeted);
+  const followup = 'Which note was most useful?';
+  await draft(page).fill(followup);
+  await button(page, 'Send').click();
+  await eventually(
+    () => submissions.length === 3,
+    'Explicit follow-up reached stock'
+  );
+  assert.equal(
+    submissions.at(-1),
+    `Replying to an earlier assistant message:\n${targeted.replace(/^/gm, '> ')}\n\n${followup}`
+  );
+  await status(page, 'Ready');
   return {
     exactMarkdownCopied: true,
     activatedURL: northURL,

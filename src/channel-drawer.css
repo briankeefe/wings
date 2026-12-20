@@ -68,6 +68,24 @@
 .topic-filter-field > :focus-visible {
   outline-offset: -2px;
 }
+#recent-title {
+  margin: 0;
+  padding: 10px 16px 0;
+  font: 600 0.875rem/1.4 var(--sans);
+  color: var(--heading);
+}
+#recent-limit {
+  padding: 2px 16px 6px;
+  font: 0.75rem/1.4 var(--sans);
+  color: var(--muted);
+}
+#recent-messages .result {
+  overflow-wrap: anywhere;
+  background: transparent;
+}
+#recent-messages .result:hover {
+  background: var(--hover);
+}
 
 @media (min-width: 741px) and (min-height: 601px),
   (min-width: 741px) and (orientation: portrait) {

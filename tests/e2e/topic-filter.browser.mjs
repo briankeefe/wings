@@ -9,7 +9,9 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   const open = button(page, 'Search topics');
   const close = button(page, 'Close topic search');
   const clear = button(page, 'Clear topic search');
-  const field = page.getByRole('searchbox', {name: 'Search topics by name'});
+  const field = page.getByRole('searchbox', {
+    name: 'Search topics by name or recent message'
+  });
   const pinned = list.getByRole('button', {
     name: /^Research notes 13\b.*Pinned/
   });
@@ -26,10 +28,18 @@ await run('topic-filter', async ({context, page, screenshot}) => {
     list.locator('.topic-row:not([hidden]) .topic-name').allTextContents();
   const requests = [];
   let tracking = false;
-  page.on('websocket', ws => {
-    ws.on('framesent', ({payload}) => {
-      const {method} = JSON.parse(payload);
-      if (tracking && /^(topic|session)\./.test(method)) requests.push(method);
+  let gate;
+  await page.routeWebSocket('**/api/ws?*', socket => {
+    const stock = socket.connectToServer();
+    socket.onMessage(async raw => {
+      const {method} = JSON.parse(raw);
+      if (tracking && /^(topic|session|prompt)\./.test(method))
+        requests.push(method);
+      if (gate && method === 'topic.history') {
+        gate.started.resolve();
+        await gate.release.promise;
+      }
+      stock.send(raw);
     });
   });
   page.on('request', request => {
@@ -164,6 +174,96 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   }
   assert.equal(await scroll(), before);
 
+  if (phone) {
+    await activate(target);
+    await status(page, 'Ready');
+  }
+  const phrase = 'Garden reply 115';
+  await draft(page).fill(phrase);
+  await activate(button(page, 'Send'));
+  await page.getByRole('article', {name: 'Assistant'}).waitFor();
+  await status(page, 'Ready');
+  const message = page.getByRole('article', {name: 'User', exact: true});
+  const row = await message.getAttribute('data-id');
+  await draft(page).fill('Private unsent text');
+  const leave = async () => {
+    if (phone) await activate(back);
+    else await page.goBack();
+    await page.waitForURL(topicsPage);
+    await list.waitFor();
+    if (!(await field.isVisible())) await activate(open);
+  };
+  await leave();
+  const recent = list.getByRole('region', {name: 'Recent messages'});
+  const result = recent.getByRole('button', {
+    name: /Research notes 23.*You.*Garden reply 115/
+  });
+  tracking = true;
+  await field.fill('Private unsent');
+  assert.equal(await recent.isVisible(), false);
+  await field.fill('Fixture reply');
+  await recent.getByRole('button', {name: /Hermes.*Fixture reply/}).waitFor();
+  await field.fill(phrase.toUpperCase());
+  await result.waitFor();
+  tracking = false;
+  assert.deepEqual(requests, [], 'Message filtering must be entirely local');
+  assert.deepEqual(await names(), []);
+  assert.equal(await result.locator('mark').textContent(), phrase);
+  assert.equal(await recent.getByRole('button').count(), 1);
+  await screenshot('recent');
+
+  const selectHeld = async () => {
+    gate = {started: Promise.withResolvers(), release: Promise.withResolvers()};
+    await activate(result);
+    await gate.started.promise;
+    await message.waitFor();
+    assert.equal(await focused(message), false, 'Never jump to a warm preview');
+  };
+  const release = () => {
+    gate.release.resolve();
+    gate = undefined;
+  };
+  await selectHeld();
+  release();
+  await status(page, 'Ready');
+  assert.equal(page.url(), targetChat);
+  assert.equal(await message.getAttribute('data-id'), row);
+  assert.equal(await focused(message), true);
+  assert.equal(await draft(page).inputValue(), 'Private unsent text');
+  await leave();
+  assert.equal(await field.inputValue(), phrase.toUpperCase());
+  await result.waitFor();
+
+  await context.setOffline(true);
+  await recent.waitFor({state: 'hidden'});
+  assert.equal(await list.getByText(phrase).count(), 0);
+  await context.setOffline(false);
+  await result.waitFor();
+
+  // The exact old row still exists after Start fresh, but is now archived.
+  const second = await context.newPage();
+  await second.goto(targetChat);
+  await status(second, 'Ready');
+  await button(second, 'Topic actions').click();
+  await button(second, 'Topic settings').click();
+  await button(second, 'Start fresh').click();
+  await selectHeld();
+  await button(second, 'Confirm start fresh').click();
+  await second.getByRole('separator', {name: 'Fresh context'}).waitFor();
+  release();
+  await page.getByRole('separator', {name: 'Fresh context'}).waitFor();
+  await status(page, 'Ready');
+  assert.match(
+    await page.locator('#notice').textContent(),
+    /no longer available/
+  );
+  assert.equal(await focused(message), false);
+  await second.close();
+  await leave();
+  assert.equal(await recent.isVisible(), false, 'No prior context results');
+  await activate(close);
+  const beforeOffline = await names();
+
   await context.setOffline(true);
   await activate(open);
   await field.fill('fIxTuRe mAtRiX');
@@ -173,7 +273,7 @@ await run('topic-filter', async ({context, page, screenshot}) => {
     unfiltered.filter(name => /fixture matrix/i.test(name))
   );
   await press('Escape');
-  assert.deepEqual(await names(), unfiltered);
+  assert.deepEqual(await names(), beforeOffline);
   assert.equal(await unread.isVisible(), true);
   return {
     dataRequestsWhileFiltering: requests.length,

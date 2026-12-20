@@ -470,11 +470,7 @@ export class HermesClient {
     return link.connected;
   }
 
-  async #connect(link) {
-    const signal = AbortSignal.any([
-      link.abort.signal,
-      AbortSignal.timeout(TIMEOUT)
-    ]);
+  async #ticket(signal) {
     const response = await fetch('/api/auth/ws-ticket', {
       method: 'POST',
       mode: 'same-origin',
@@ -489,6 +485,19 @@ export class HermesClient {
     if (typeof ticket !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(ticket)) {
       throw new Error('Hermes did not return a WebSocket ticket.');
     }
+    return ticket;
+  }
+
+  async #connect(link) {
+    const signal = AbortSignal.any([
+      link.abort.signal,
+      AbortSignal.timeout(TIMEOUT)
+    ]);
+    const ticket = await this.#ticket(signal).catch(() => {
+      throw Object.assign(new Error('Could not verify sign-in.'), {
+        reason: 'ticket_failed'
+      });
+    });
     signal.throwIfAborted();
     const url = new URL('/api/ws?native_dial=browser', window.location.origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';

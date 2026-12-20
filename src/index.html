@@ -146,8 +146,8 @@
             <input
               id="topic-filter-name"
               type="search"
-              aria-label="Search topics by name"
-              placeholder="Topic name"
+              aria-label="Search topics by name or recent message"
+              placeholder="Topic or recent message"
               autocomplete="off"
             />
             <button
@@ -160,7 +160,19 @@
           </div>
         </div>
         <p id="topic-filter-status" class="sr" role="status"></p>
-        <p id="topics-status" class="sr" role="status">Connecting to Hermes…</p>
+        <div class="connection-status">
+          <p id="topics-status" class="sr" role="status"
+            >Connecting to Hermes…</p
+          >
+          <button
+            id="topics-retry"
+            class="connection-action"
+            type="button"
+            aria-describedby="topics-status"
+            hidden
+            >Retry</button
+          >
+        </div>
         <button
           id="topics-resume"
           class="connection-action"
@@ -179,6 +191,11 @@
           </div>
           <div id="topic-rows"></div>
         </div>
+        <section id="recent-messages" aria-labelledby="recent-title" hidden>
+          <h3 id="recent-title">Recent messages</h3>
+          <p id="recent-limit"></p>
+          <div id="recent-results"></div>
+        </section>
         <template id="topic-row"
           ><div class="topic-row">
             <button class="channel-item" type="button">
@@ -188,7 +205,10 @@
               <span class="topic-copy"
                 ><span class="topic-name"></span
                 ><span class="name-source" hidden></span
-              ></span>
+                ><span class="draft-mark" aria-hidden="true" hidden
+                  >Draft</span
+                ></span
+              >
               <span class="topic-status-slot"
                 ><span class="running-mark" hidden
                   ><span class="typing-dots" aria-hidden="true"
@@ -227,6 +247,19 @@
             ></button>
             <span id="heading-emoji" aria-hidden="true">#</span
             ><h1 id="title"></h1>
+            <button
+              type="button"
+              id="jump-latest"
+              class="timeline-jump"
+              title="Jump to latest"
+              hidden
+            >
+              <span class="sr">Jump to latest</span>
+              <span id="latest-unread"></span>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 5v14m-6-6 6 6 6-6" />
+              </svg>
+            </button>
           </div>
           <button
             type="button"
@@ -262,10 +295,23 @@
           >
             <div id="thread" class="measure stream"></div>
           </div>
+          <button type="button" id="return-place" class="timeline-jump" hidden
+            >Return to place</button
+          >
           <form id="composer" class="composer">
             <div class="measure">
               <div class="run-info">
-                <span id="chat-status" class="sr" role="status"></span>
+                <div class="connection-status">
+                  <span id="chat-status" class="sr" role="status"></span>
+                  <button
+                    id="chat-retry"
+                    class="connection-action"
+                    type="button"
+                    aria-describedby="chat-status"
+                    hidden
+                    >Retry</button
+                  >
+                </div>
                 <span id="background-status" role="status"></span>
                 <p id="notice" role="status"></p>
                 <button id="resume" type="button" hidden>Try again</button>
@@ -296,6 +342,13 @@
                   type="button"
                   hidden
                   >Use draft in this context</button
+                >
+                <button
+                  id="use-offline-note"
+                  class="connection-action"
+                  type="button"
+                  hidden
+                  >Review offline note here</button
                 >
                 <span id="steer-hint" class="sr">Text only.</span>
               </div>
@@ -337,8 +390,8 @@
                 <textarea
                   id="draft"
                   rows="1"
+                  autocomplete="off"
                   aria-label="Message"
-                  enterkeyhint="send"
                   disabled
                 ></textarea>
                 <button
@@ -837,6 +890,30 @@
                   >Always show Copy and Reply<span aria-hidden="true"></span
                 ></button>
                 <p id="message-actions-status" role="status"></p>
+              </div>
+            </section>
+            <section class="settings-row">
+              <div>
+                <h3>Draft recovery</h3>
+                <p id="device-drafts-help">
+                  On a trusted device, keep unsent text after closing Wings and
+                  write new notes offline. Text is stored unencrypted in this
+                  browser. Turning this off or signing out deletes saved copies
+                  and offline notes.
+                </p>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  class="appearance-toggle"
+                  id="device-drafts"
+                  role="switch"
+                  aria-checked="false"
+                  aria-describedby="device-drafts-help device-drafts-status"
+                  disabled
+                  >Keep drafts on this device<span aria-hidden="true"></span
+                ></button>
+                <p id="device-drafts-status" role="status"></p>
               </div>
             </section>
             <section
