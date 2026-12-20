@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import {origin, run} from './browser.mjs';
+import {button, draft, origin, run, status as chatStatus} from './browser.mjs';
 
-await run('topic-loading', async ({page, screenshot}) => {
+await run('topic-loading', async ({context, page, screenshot}) => {
   const skeleton = page.locator('#topics-skeleton');
   const rows = page.locator('#topics-rows-state');
   const fixture = page.getByRole('button', {name: /^Fixture Matrix topic\b/});
@@ -10,12 +10,21 @@ await run('topic-loading', async ({page, screenshot}) => {
   let listingHeld = Promise.withResolvers();
   let hold = true;
   let drop;
+  let rejectChat = false;
+  let dropped = 0;
+  let submissions = 0;
+  const retry = button(page, 'Retry');
   await page.routeWebSocket('**/api/ws?*', socket => {
     const upstream = socket.connectToServer();
     const listing = new Set();
     drop = () => socket.close();
     socket.onMessage(message => {
       const frame = JSON.parse(message);
+      if (frame.method === 'prompt.submit') submissions++;
+      if (rejectChat && frame.method === 'runtime.describe') {
+        dropped++;
+        return socket.close();
+      }
       if (frame.method === 'topic.list') listing.add(frame.id);
       upstream.send(message);
     });
@@ -90,6 +99,38 @@ await run('topic-loading', async ({page, screenshot}) => {
   assert.equal(await rows.getAttribute('aria-busy'), 'true');
   gate.resolve();
   await status.waitFor({state: 'hidden'});
+  await fixture.click();
+  await chatStatus(page, 'Ready');
+  await draft(page).fill('Check the connection.');
+  await button(page, 'Send').click();
+  const reply = page.getByRole('article', {name: 'Assistant', exact: true});
+  await reply.waitFor();
+  await chatStatus(page, 'Ready');
+  await draft(page).fill('Keep this unsent.');
+  await context.setOffline(true);
+  await chatStatus(page, 'Offline. Reconnecting when back online…');
+  await retry.waitFor();
+  assert.equal(await button(page, 'Send').isEnabled(), false);
+  await screenshot('offline');
+  rejectChat = true;
+  await context.setOffline(false);
+  await chatStatus(page, 'Couldn’t connect to chat. Retrying…');
+  assert.equal(
+    dropped,
+    2,
+    'Two authenticated sockets failed before escalation'
+  );
+  assert.equal(await reply.isVisible(), true);
+  assert.equal(await button(page, 'Send').isEnabled(), true);
+  await screenshot('chat-unavailable');
+  rejectChat = false;
+  await retry.press('Enter');
+  await chatStatus(page, 'Ready');
+  assert.equal(await retry.count(), 0);
+  assert.equal(await draft(page).inputValue(), 'Keep this unsent.');
+  assert.equal(submissions, 1, 'Retry cannot submit or replay a message');
+
+  await page.goto(`${origin}/#/topics`);
 
   // Freeze browser time so a real registry response can finish inside the reveal window.
   hold = false;
@@ -105,8 +146,60 @@ await run('topic-loading', async ({page, screenshot}) => {
     'No delayed reveal after a fast load'
   );
   await screenshot('fast');
+
+  let failAt = 'me';
+  let checks = 0;
+  await page.route('**/api/auth/*', route => {
+    if (route.request().url().endsWith('/me')) checks++;
+    if (route.request().url().endsWith(`/${failAt}`))
+      return route.fulfill({
+        contentType: 'text/html',
+        body: '<p>private-host.invalid: private-ticket</p>'
+      });
+    return route.continue();
+  });
+  await page.reload();
+  await status.filter({hasText: 'Reconnecting…'}).waitFor();
+  assert.equal(await retry.count(), 0);
+  await page.clock.runFor(1001);
+  await retry.waitFor();
+  assert.equal(checks, 2);
+  assert.equal(
+    await status.textContent(),
+    'Couldn’t verify sign-in. Retrying…'
+  );
+  await screenshot('sign-in-unavailable');
+  failAt = 'ws-ticket';
+  const ticket = page.waitForResponse('**/api/auth/ws-ticket');
+  await retry.click();
+  await ticket;
+  await page.locator('#topics-retry[aria-disabled=false]').waitFor();
+  assert.equal(
+    await status.textContent(),
+    'Couldn’t verify sign-in. Retrying…'
+  );
+  failAt = '';
+  hold = true;
+  gate = Promise.withResolvers();
+  listingHeld = Promise.withResolvers();
+  await retry.click();
+  await listingHeld.promise;
+  assert.equal(await retry.isDisabled(), true);
+  await retry.press('Enter');
+  await page.clock.runFor(5000);
+  gate.resolve();
+  await fixture.waitFor();
+  assert.equal(checks, 4, 'Retry coalesces with the in-flight connection');
+  assert.equal(await retry.count(), 0);
+  await context.clearCookies();
+  await drop();
+  await status.filter({hasText: 'Reconnecting…'}).waitFor();
+  await page.clock.runFor(1001);
+  await page.waitForURL(`${origin}/login?**`);
   return {
     slowPlaceholderRows: slow.count,
+    dropped,
+    submissions,
     firstRowShiftPx: 0,
     warmRowsRetained: true,
     fastReveal: false

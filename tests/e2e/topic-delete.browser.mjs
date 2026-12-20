@@ -57,7 +57,6 @@ await run('topic-delete', async ({context, page, screenshot}) => {
     () => image.evaluateAll(images => images[0]?.naturalWidth),
     'The sent image should load'
   );
-  const media = await image.evaluate(el => el.src);
   await status(page, 'Ready');
   const [{segment}] = related('segments', id);
   const transcript = () =>
@@ -73,6 +72,11 @@ await run('topic-delete', async ({context, page, screenshot}) => {
   const peer = await context.newPage();
   await peer.goto(bookmark);
   await status(peer, 'Ready');
+  // The sender keeps its local blob. Check retention using the saved URL.
+  const media = await peer
+    .locator('#thread article[data-role=user] img')
+    .evaluate(el => el.src);
+  assert.ok(media.startsWith(`${origin}/media/inputs/`));
 
   await openSettings();
   await page
@@ -103,7 +107,7 @@ await run('topic-delete', async ({context, page, screenshot}) => {
   );
   await screenshot('filled');
   assert.match(
-    await page.locator('#delete-topic-note').textContent(),
+    await page.locator('#delete-topic-note').innerText(),
     /Disposable topic.*Hermes conversations, transcripts, and files stay intact/
   );
   assert.equal(

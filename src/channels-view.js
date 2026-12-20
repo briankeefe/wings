@@ -1,10 +1,16 @@
-import {isQuotableReplyLine, renderReplyMarkdown} from './reply-markdown.mjs';
+import {
+  actionableReply,
+  renderReplyMarkdown,
+  replyExcerpt
+} from './reply-markdown.mjs';
 
 const $ = selector => document.querySelector(selector);
 const screen = $('.screen'),
   conversation = $('.conversation'),
   feed = $('#feed'),
   thread = $('#thread');
+const returnPlace = $('#return-place'),
+  jumpLatest = $('#jump-latest');
 const workspace = $('#workspace'),
   find = $('#find'),
   keyword = $('#keyword'),
@@ -39,6 +45,7 @@ let optimisticRows = new Map(),
   settledImageRow;
 let sendAnchor,
   sendRoom = 0;
+let offeredPlace, hiddenPlace, unread, positionFrame;
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -165,19 +172,19 @@ function thumbnail(file, url, local) {
   return thumb;
 }
 
-async function copyText(value, status) {
+async function copyText(value, status, success = 'Copied') {
   status.textContent = '';
   try {
     await navigator.clipboard.writeText(value);
-    status.textContent = 'Copied';
+    status.textContent = success;
   } catch {
     status.textContent = 'Copy unavailable';
   }
 }
 
-function replyProse(text, cached) {
+function replyProse(html, cached) {
   const prose = node('div', 'reply-copy');
-  prose.innerHTML = renderReplyMarkdown(text);
+  prose.innerHTML = html;
   if (cached)
     for (const link of prose.querySelectorAll('a[href]'))
       link.removeAttribute('href');
@@ -360,27 +367,63 @@ function sameMessage(a, b) {
     )
   );
 }
-function addMessageActions(article, message) {
-  if (
-    message.role !== 'assistant' ||
-    message.cached ||
-    !Number.isSafeInteger(message.id) ||
-    !message.text
-  )
-    return;
-  const safe = message.text
-    .split(/\r?\n/)
-    .filter(isQuotableReplyLine)
-    .join('\n')
-    .trim();
-  if (!safe) return;
-  const excerpt =
-    safe.length > 500
-      ? `${safe
-          .slice(0, 500)
-          .replace(/[\uD800-\uDBFF]$/, '')
-          .trimEnd()}…`
-      : safe;
+function addMessageActions(article, {safe, omitted, lines}) {
+  const prose = article.querySelector('.reply-copy');
+  const skipped = `${omitted} ${omitted === 1 ? 'line' : 'lines'}`;
+
+  // Selection identifies the source passage, never the text to submit. Even
+  // selecting a single word from a path must exclude its entire source line.
+  function passage(start, end = start) {
+    const first = start.closest('[data-reply-lines]');
+    const last = end.closest('[data-reply-lines]');
+    if (!first || !last) return '';
+    const from = Number(first.dataset.replyLines.split(':')[0]);
+    const to = Number(last.dataset.replyLines.split(':')[1]);
+    return eligibleLines(from, to);
+  }
+  function eligibleLines(from, to) {
+    return lines
+      .slice(from, to)
+      .filter(line => line !== null)
+      .join('\n')
+      .trim();
+  }
+  function selection() {
+    const selected = getSelection();
+    if (!selected || selected.isCollapsed) return;
+    const range = selected.getRangeAt(0);
+    if (!range.intersectsNode(prose)) return;
+    const element = node => (node.nodeType === 1 ? node : node.parentElement);
+    const start = element(range.startContainer);
+    // Triple-click includes the next paragraph boundary, even outside the
+    // message at the end of the feed. Only quote the mapped source block.
+    const block = start.closest('[data-reply-lines]');
+    if (
+      block &&
+      prose.contains(block) &&
+      start.matches('pre > code') &&
+      range.startContainer === range.endContainer &&
+      range.startContainer.nodeType === Node.TEXT_NODE
+    ) {
+      const code = range.startContainer.data;
+      const base = Number(block.dataset.replyLines.split(':')[0]);
+      const line = offset =>
+        base + code.slice(0, offset).split('\n').length - 1;
+      return eligibleLines(
+        line(range.startOffset),
+        line(range.endOffset - 1) + 1
+      );
+    }
+    if (
+      block &&
+      prose.contains(block) &&
+      selected.toString().trim() === block.innerText.trim()
+    )
+      return passage(block);
+    if (!prose.contains(range.commonAncestorContainer)) return '';
+    return passage(start, element(range.endContainer));
+  }
+  let target;
   const actions = node('div', 'message-actions');
   const trigger = button('message-actions-trigger', '');
   trigger.innerHTML =
@@ -392,10 +435,10 @@ function addMessageActions(article, message) {
   popup.setAttribute('aria-label', 'Message actions');
   trigger.popoverTargetElement = popup;
   popup.addEventListener('beforetoggle', event => {
-    if (
-      event.newState === 'closed' &&
-      actions.hasAttribute('data-touch-open')
-    ) {
+    if (event.newState === 'open') {
+      target ??= selection();
+    } else {
+      target = undefined;
       delete actions.dataset.touchOpen;
       popup.removeAttribute('style');
     }
@@ -410,23 +453,40 @@ function addMessageActions(article, message) {
     );
     return control;
   }
-  const doCopy = () => void copyText(safe, status);
-  const doReply = () =>
-    article.dispatchEvent(
-      new CustomEvent('message-reply', {bubbles: true, detail: excerpt})
+  const doCopy = () => {
+    target = undefined;
+    void copyText(
+      safe,
+      status,
+      omitted ? `Copied with ${skipped} omitted` : 'Copied'
     );
+  };
+  const doReply = () => {
+    const text = target ?? selection() ?? safe;
+    popup.hidePopover();
+    target = undefined;
+    if (!text) {
+      status.textContent = 'This passage can’t be quoted.';
+      return;
+    }
+    article.dispatchEvent(
+      new CustomEvent('message-reply', {
+        bubbles: true,
+        detail: replyExcerpt(text)
+      })
+    );
+  };
   const copy = action('Copy', 'i-copy', () => {
     popup.hidePopover();
     doCopy();
   });
   copy.autofocus = true;
-  popup.append(
-    copy,
-    action('Reply', 'i-reply', () => {
-      popup.hidePopover();
-      doReply();
-    })
-  );
+  popup.append(copy, action('Reply', 'i-reply', doReply));
+  if (omitted) {
+    const hint = `Copy skips ${skipped}`;
+    copy.setAttribute('aria-description', hint);
+    popup.append(node('span', 'message-copy-status', hint));
+  }
   const inline = node('div', 'message-actions-inline');
   inline.append(
     action('Copy', 'i-copy', doCopy),
@@ -434,6 +494,10 @@ function addMessageActions(article, message) {
   );
   actions.append(trigger, popup, inline, status);
   article.append(actions);
+  // A pointer activation can collapse a native selection before click.
+  actions.addEventListener('pointerdown', () => {
+    if (!popup.matches(':popover-open')) target = selection();
+  });
 
   // Observe without capturing the pointer or canceling native scrolling, links or text selection.
   let press;
@@ -450,6 +514,7 @@ function addMessageActions(article, message) {
       id: event.pointerId,
       x: event.clientX,
       y: event.clientY,
+      block: event.target.closest('[data-reply-lines]'),
       time: event.timeStamp
     };
   });
@@ -465,7 +530,7 @@ function addMessageActions(article, message) {
   });
   article.addEventListener('pointerup', event => {
     if (press?.id !== event.pointerId) return;
-    const {x, y, time} = press;
+    const {x, y, time, block} = press;
     press = undefined;
     if (
       event.timeStamp - time < 500 ||
@@ -498,6 +563,7 @@ function addMessageActions(article, message) {
       if (x < left || x >= right || y < top || y >= bottom) return;
 
       const edge = 6;
+      target = block ? passage(block) : undefined;
       actions.dataset.touchOpen = '';
       Object.assign(popup.style, {
         left: `${x}px`,
@@ -521,15 +587,27 @@ function addMessageActions(article, message) {
 }
 
 function insertMessageBody(article, message, before = null) {
+  const reply =
+    message.role === 'assistant' &&
+    !message.cached &&
+    !message.provisional &&
+    Number.isSafeInteger(message.id) &&
+    message.text
+      ? actionableReply(message.text)
+      : null;
   if (message.text)
     article.insertBefore(
       message.role === 'assistant'
-        ? replyProse(message.text, message.cached)
+        ? replyProse(
+            reply?.html ?? renderReplyMarkdown(message.text),
+            message.cached
+          )
         : node('p', '', message.text),
       before
     );
   for (const name of message.fileNames ?? [])
     article.insertBefore(node('p', 'file-note', `Attached: ${name}`), before);
+  return reply;
 }
 
 function messageRow(message, id, images, existing) {
@@ -558,7 +636,7 @@ function messageRow(message, id, images, existing) {
   );
   article.tabIndex = -1;
   if (scheduled) article.append(node('span', 'meta', author));
-  insertMessageBody(article, message);
+  const reply = insertMessageBody(article, message);
   for (const file of message.files) {
     const url = fileURL(file.url);
     if (!url) continue;
@@ -576,7 +654,7 @@ function messageRow(message, id, images, existing) {
   }
   for (const local of images ?? [])
     article.append(thumbnail(local, local.url, local));
-  addMessageActions(article, message);
+  if (reply?.safe) addMessageActions(article, reply);
   return article;
 }
 function placeChildren(parent, children) {
@@ -594,6 +672,8 @@ function placeChildren(parent, children) {
 }
 function restorePosition() {
   if (restoreScroll === undefined || !loaded || !feed.clientHeight) return;
+  // An empty resume frame can precede the first transcript by several paints.
+  if (restoreScroll === null && !rows.size) return;
   if (restoreScroll === null) followBottom();
   else feed.scrollTop = restoreScroll;
   restoreScroll = undefined;
@@ -601,6 +681,7 @@ function restorePosition() {
 function layoutWorkspace() {
   const full = page === 'search' || (page === 'files' && !wide.matches);
   if (full && !conversation.hidden) {
+    hiddenPlace = readingPlace();
     if (bottomPosition !== undefined) stopBottom();
     if (loaded && feed.clientHeight) restoreScroll = feed.scrollTop;
   }
@@ -612,6 +693,7 @@ function layoutWorkspace() {
     .querySelector('use')
     .setAttribute('href', split ? '#i-close' : '#i-back');
   restorePosition();
+  schedulePosition();
 }
 wide.addEventListener('change', () => {
   const disappearing =
@@ -654,6 +736,97 @@ function clearMatch() {
 function bottomGap() {
   return feed.scrollHeight - feed.clientHeight - feed.scrollTop;
 }
+export function readingPlace() {
+  if (conversation.hidden) return hiddenPlace;
+  // An automatic Send anchor isn't a place the reader scrolled back to.
+  if (sendAnchor && !sendAnchor.manual) return;
+  if (!feed.clientHeight || bottomGap() < 36) return;
+  const top = feed.scrollTop;
+  for (const [id, {message, element}] of rows) {
+    if (!Number.isSafeInteger(message.id) || message.cached) continue;
+    const offset = element.offsetTop - top;
+    if (offset >= feed.clientHeight) break;
+    if (offset + element.offsetHeight > 0) return {id, offset};
+  }
+}
+export function offerPlace(place) {
+  if (place && (sendAnchor || !rows.has(place.id) || bottomGap() > 1)) return;
+  offeredPlace = place;
+  returnPlace.hidden = !place;
+  if (place) followBottom();
+}
+returnPlace.onclick = () => {
+  const row = rows.get(offeredPlace?.id)?.element;
+  if (!row) return;
+  stopBottom(true);
+  clearMatch();
+  feed.scrollTop = row.offsetTop - offeredPlace.offset;
+  offerPlace();
+  feed.focus({preventScroll: true});
+  schedulePosition();
+};
+jumpLatest.onclick = () => {
+  clearMatch();
+  if (sendAnchor) {
+    sendAnchor.streaming = true;
+    sendAnchor.manual = false;
+    sendAnchor.top = undefined;
+    updateSendAnchor();
+    feed.setAttribute('data-anchor-send', '');
+  } else followBottom();
+  feed.focus({preventScroll: true});
+};
+
+export function watchUnread(id, acknowledge) {
+  unread = id && {id: String(id), acknowledge};
+  if (unread) schedulePosition();
+}
+function schedulePosition() {
+  positionFrame ??= requestAnimationFrame(updatePosition);
+}
+function updatePosition() {
+  positionFrame = undefined;
+  if (!feed.clientHeight) return;
+  // A resize can run this frame before the bottom observer restores the tail.
+  if (bottomPosition !== undefined && bottomGap() > 1 && !movedUp()) return;
+  // Removing the inline action expands the feed. Don't pull a small scroll
+  // back to the bottom or leave the latest control visible at the bottom.
+  if (
+    offeredPlace &&
+    (bottomGap() >= 36 + returnPlace.offsetHeight || !rows.has(offeredPlace.id))
+  )
+    offerPlace();
+  const hideLatest = Boolean(offeredPlace) || bottomGap() < 36;
+  if (jumpLatest.hidden !== hideLatest) jumpLatest.hidden = hideLatest;
+  const row = unread && rows.get(unread.id)?.element;
+  if (!row || page || document.hidden || !document.hasFocus()) return;
+  // Clip to both the feed and the visible screen (including a mobile keyboard).
+  const rect = row.getBoundingClientRect();
+  const clip = feed.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const top = Math.max(rect.top, clip.top, viewport?.offsetTop ?? 0);
+  const bottom = Math.min(
+    rect.bottom,
+    clip.bottom,
+    viewport ? viewport.offsetTop + viewport.height : innerHeight
+  );
+  if (
+    bottom > top &&
+    !document.querySelector('dialog[open], :popover-open') &&
+    row.contains(
+      document.elementFromPoint(rect.x + rect.width / 2, (top + bottom) / 2)
+    ) &&
+    unread.acknowledge()
+  )
+    unread = undefined;
+}
+const positionObserver = new ResizeObserver(schedulePosition);
+positionObserver.observe(feed);
+positionObserver.observe(thread);
+window.visualViewport?.addEventListener('resize', schedulePosition);
+window.visualViewport?.addEventListener('scroll', schedulePosition);
+document.addEventListener('toggle', schedulePosition, true);
+document.addEventListener('close', schedulePosition, true);
 function movedUp() {
   // A shrinking transcript can clamp scrollTop without the reader moving.
   return (
@@ -721,6 +894,7 @@ function followBottom() {
 }
 feed.addEventListener('scroll', () => {
   if (!feed.clientHeight) return;
+  schedulePosition();
   if (sendAnchor) {
     if (!sendAnchor.manual) updateSendAnchor();
     else if (sendAnchor.streaming && bottomGap() <= 1) {
@@ -734,9 +908,10 @@ feed.addEventListener('scroll', () => {
   else if (followPaused && bottomGap() <= 1) followBottom();
 });
 
-function jump(id) {
+export function jump(id) {
   const row = rows.get(id)?.element;
   if (!row) return;
+  offerPlace();
   if (page === 'search' || !wide.matches) setWorkspace(null);
   stopSendAnchor();
   stopBottom();
@@ -747,6 +922,7 @@ function jump(id) {
   row.scrollIntoView({block: 'nearest'});
 }
 export function revealScheduled(messages, event) {
+  offerPlace();
   setWorkspace(null);
   stopSendAnchor();
   stopBottom();
@@ -809,6 +985,28 @@ function renderFiles() {
   );
   say(`${count} ${count === 1 ? 'attachment' : 'attachments'}.`);
 }
+export function searchPattern(query) {
+  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
+}
+export function messageResult(message, hit, action, topicName) {
+  const end = hit.index + hit[0].length;
+  const result = button('result', '', action);
+  const excerpt = node('span', 'item-copy');
+  const author =
+    message.role === 'user'
+      ? 'You'
+      : message.role === 'cron'
+        ? 'Scheduled result'
+        : 'Hermes';
+  excerpt.append(
+    node('span', 'meta', topicName ? `${topicName} · ${author}` : author),
+    message.text.slice(Math.max(0, hit.index - 45), hit.index),
+    node('mark', '', hit[0]),
+    message.text.slice(end, end + 65)
+  );
+  result.append(excerpt);
+  return result;
+}
 function renderSearch() {
   if (!query) {
     results.replaceChildren(
@@ -821,10 +1019,7 @@ function renderSearch() {
     say('');
     return;
   }
-  const pattern = new RegExp(
-    query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-    'iu'
-  );
+  const pattern = searchPattern(query);
   const found = [];
   for (const [id, {message}] of rows) {
     if (
@@ -835,26 +1030,7 @@ function renderSearch() {
     )
       continue;
     const hit = pattern.exec(message.text);
-    if (!hit) continue;
-    const end = hit.index + hit[0].length;
-    const result = button('result', '', () => jump(id));
-    const excerpt = node('span', 'item-copy');
-    excerpt.append(
-      node(
-        'span',
-        'meta',
-        message.role === 'user'
-          ? 'You'
-          : message.role === 'cron'
-            ? 'Scheduled result'
-            : 'Hermes'
-      ),
-      message.text.slice(Math.max(0, hit.index - 45), hit.index),
-      node('mark', '', hit[0]),
-      message.text.slice(end, end + 65)
-    );
-    result.append(excerpt);
-    found.push(result);
+    if (hit) found.push(messageResult(message, hit, () => jump(id)));
   }
   const count = found.length;
   const label = `${count} ${count === 1 ? 'match' : 'matches'}`;
@@ -909,6 +1085,8 @@ find.onsubmit = event => {
   renderSearch();
 };
 export function clearView() {
+  offeredPlace = hiddenPlace = unread = undefined;
+  returnPlace.hidden = jumpLatest.hidden = true;
   stopBottom();
   stopSendAnchor();
   if (preview.open) preview.close();
@@ -958,6 +1136,8 @@ export function renderMessages(messages, live, sent, settlingCache = false) {
     else if (movedUp()) stopBottom(true);
   }
   if (sent) {
+    restoreScroll = undefined;
+    offerPlace();
     stopBottom(true);
     sendAnchor = {id: sent, before: feed.scrollTop};
     feed.setAttribute('data-anchor-send', '');
@@ -1162,6 +1342,7 @@ export function renderMessages(messages, live, sent, settlingCache = false) {
     (steerArrived || thread.lastElementChild !== previousTail)
   )
     followBottom();
+  if (changed) schedulePosition();
   if (motion && sent && anchoredRow) animateArrival(anchoredRow, true);
   if (arrivals) for (const element of arrivals) animateArrival(element);
 }

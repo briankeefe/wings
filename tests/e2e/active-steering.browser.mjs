@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   button,
+  checkBlockedReturn,
   createTopic,
   draft,
   eventually,
@@ -9,6 +10,7 @@ import {
 } from './browser.mjs';
 
 await run('active-steering', async ({context, page, screenshot}) => {
+  const phone = process.argv[2] === 'phone';
   const submits = [],
     steers = [],
     replies = [],
@@ -108,7 +110,12 @@ await run('active-steering', async ({context, page, screenshot}) => {
   const comet = page.locator('#reply-comet');
   assert.equal(await live.count(), 0);
   await message.fill('Steering tool turn');
-  await send.click();
+  if (phone) {
+    await message.press('Enter');
+    assert.equal(await message.inputValue(), 'Steering tool turn\n');
+    assert.deepEqual(submits, []);
+    await send.tap();
+  } else await send.click();
   await status(page, 'Receiving reply');
   await comet.waitFor();
   assert.equal(
@@ -158,7 +165,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
     false,
     'Steer must not send or drop attached files'
   );
-  await message.press('Enter');
+  await checkBlockedReturn(page);
   await page.locator('#draft-images button').click();
   assert.equal(await steer.isEnabled(), true);
   await screenshot('steer-available');
@@ -189,6 +196,11 @@ await run('active-steering', async ({context, page, screenshot}) => {
   await screenshot('steer-refused');
   fault = undefined;
   await message.press('Enter');
+  if (phone) {
+    assert.equal(await message.inputValue(), 'Change the tool turn answer\n');
+    assert.equal(steers.length, 2, 'Return cannot issue new guidance');
+    await steer.tap();
+  }
   await eventually(
     async () => (await message.inputValue()) === '',
     'Confirmed steering clears the draft'

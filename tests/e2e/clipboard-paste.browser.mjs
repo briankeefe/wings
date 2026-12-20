@@ -322,7 +322,8 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   );
   await field.press(key);
   await pasted.waitFor();
-  await field.press('Enter');
+  if (process.argv[2] === 'phone') await button(page, 'Send').tap();
+  else await field.press('Enter');
   const imageOnly = userMessages.nth(1);
   await status(page, 'Ready');
   await eventually(
@@ -379,7 +380,8 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
     }
     assert.equal(await peerMessages.count(), 2);
     await draft(peer).fill('Sent from another client');
-    await draft(peer).press('Enter');
+    if (process.argv[2] === 'phone') await button(peer, 'Send').tap();
+    else await draft(peer).press('Enter');
     const remote = userMessages.getByText('Sent from another client', {
       exact: true
     });

@@ -65,13 +65,13 @@ Use `--suite background-work` to check a real detached stock Hermes delegation, 
 
 Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to check JPEG and PNG previews, original download names and bytes, reload, and Files Jump through authenticated stock receipts. A steered turn exercises two attachments on a receipt that identifies the committed reply without proving the whole turn. The suite also checks ordinary links and file downloads, and that Markdown images, scratch paths, and Desktop preview directives don't become attachments.
 
-Use [`--suite reply-to-message`](../tests/e2e/reply-to-message.browser.mjs) to check the exact quoted prompt at the model after **Start fresh**, plus cancel, failed upload, topic switching, and the no-Steer guard.
+Use [`--suite reply-to-message`](../tests/e2e/reply-to-message.browser.mjs) to check the exact quoted prompt at the model after **Start fresh**, warnings for lines omitted on Copy, refusing partial selections of file paths, cancel, failed upload, topic switching, and the no-Steer guard.
 
 Use `--suite link-reply-actions` to compare plain reply geometry across warm history validation, check that unrevealed actions are not pointer targets, and verify a wrapped link-only reply, exact clipboard Markdown, and Reply focus on both layouts. The phone check also holds visible prose while the end of a long reply is offscreen, then taps Copy and Reply without moving the transcript.
 
 Use `--suite clipboard-paste` for Chromium clipboard and Ctrl+V checks, synthetic mixed and over-limit payloads, and deliberate sending through stock Hermes on both layouts. After checking draft recovery from a rejected upload, it holds the retry to verify the decoded outgoing preview before submission, then checks reuse without a sender download and persisted images on a fresh page.
 
-Use `--suite draft-continuity` to check multiline selection and inner scroll across topic switches, same-tab reload, context and omission review, account and profile isolation, cleanup, storage failure, and no replay after an explicit pending Send.
+Use `--suite draft-continuity` to check multiline selection and inner scroll across topic switches, same-tab reload, context and omission review, account and profile isolation, cleanup, storage failure, and no replay after an explicit pending Send. It also covers opt-in device drafts, interrupted writes, stale listings, repeated text during an uncertain Send, recovery after upload failure, revocation while another tab holds the lock, and deliberate transfer of a cold offline note.
 
 Use `--suite topic-instructions` to check that stock Hermes receives topic guidance while the saved chat, attachment captions, and search show only what the operator typed, even after an instruction edit and reload. It also checks the pending and saved photo position and literal instruction examples.
 
@@ -89,6 +89,7 @@ It also holds an older **Start fresh** segment to check the latest context's
 position and controls, and delays eight real receipts to check that at most
 four are in flight. The suite also covers legacy storage purge, appends,
 rewrites, reconnect, account and profile changes, deletion, and sign-out.
+It measures the first populated frame with 0, 120 and 300 ms delays and checks **Return to place** across viewport changes.
 
 Use `--suite persistent-topic-cache` to close the signed-in page and open a new
 one with the same origin storage. On phone and desktop it holds stock auth,
@@ -104,13 +105,13 @@ Send, proven self-initialization, and recovery with held or lost
 acknowledgement and stale history. It reloads before and after stock admission,
 checks tab isolation and attachment omission, and counts actual Send frames.
 
-Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It also checks that prefetch and repeated projection never mark or count an event twice.
+Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It checks exact acknowledgment on reveal, not while above or below the viewport, in Search or Files, or behind a menu. Neither prefetch nor repeated projection should mark or count an event twice.
 
 Use `--suite background-outbox` to switch away from twelve separate deliberate
 Sends before stock receives them. The exact background completions free the
 outbox slots without opening or acknowledging those topics.
 
-Use `--suite topic-filter` to check local filtering of Topics on phone and desktop. It checks case-insensitive matches, pin order and unread status, zero list or history requests while filtering, offline use, clear and Escape restoration, draft isolation, and fit at 320 CSS px.
+Use `--suite topic-filter` to check local topic and recent-message matches on phone and desktop. It checks pin order and unread status, zero requests while filtering, offline names, clear and Escape restoration, draft isolation, fit at 320 CSS px, and jumping only after the exact result is verified, including a second client starting fresh.
 
 For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve the status slots even when neither indicator is visible.
 

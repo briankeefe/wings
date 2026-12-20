@@ -109,9 +109,78 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     if (phone) await row('Survey').click();
     await status(page, 'Ready');
   }
-  await draft(page).fill('Prepare the survey while Wings is closed.');
-  await button(page, 'Send').click();
-  await status(page, 'Receiving reply');
+  const feed = page.locator('#feed');
+  const send = async text => {
+    await draft(page).fill(text);
+    await button(page, 'Send').click();
+    await status(page, 'Receiving reply');
+  };
+  const long = 'A long survey question.\n'.repeat(60);
+  for (const location of ['below', 'search', 'files', 'menu', 'above']) {
+    await send(
+      location === 'below' ? long : `Prepare the survey (${location}).`
+    );
+    if (location === 'below') await feed.evaluate(el => (el.scrollTop = 0));
+    const events = await settle(prior.length + 1);
+    await status(page, 'Ready');
+    await eventually(
+      async () => (await reply.count()) === events.length,
+      'The saved reply is mounted before publication'
+    );
+    if (location === 'above') {
+      // This last send will finish while Wings is closed.
+      await send(long);
+      await feed.evaluate(el => (el.scrollTop = el.scrollHeight));
+    }
+    const bounds = await reply.last().boundingBox();
+    const viewport = await feed.boundingBox();
+    if (location === 'below')
+      assert.ok(bounds.y > viewport.y + viewport.height);
+    if (location === 'above') assert.ok(bounds.y + bounds.height < viewport.y);
+    if (location === 'search') {
+      assert.ok(
+        bounds.y >= viewport.y && bounds.y < viewport.y + viewport.height
+      );
+      await button(page, 'Search').click();
+      await feed.waitFor({state: 'hidden'});
+    } else if (location === 'files') {
+      if (phone) await button(page, 'Topic actions').click();
+      await button(page, 'Files').click();
+      await page.locator('#workspace').waitFor();
+    } else if (location === 'menu') {
+      await button(page, 'Topic actions').click();
+      await button(page, 'Topic settings').waitFor();
+    }
+    assert.deepEqual(await rpc('publish'), events);
+    await page.locator('#latest-unread', {hasText: '1 unread'}).waitFor({
+      state: 'attached'
+    });
+    await status(page, location === 'above' ? 'Receiving reply' : 'Ready');
+    await page.evaluate(
+      () =>
+        new Promise(done =>
+          requestAnimationFrame(() => requestAnimationFrame(done))
+        )
+    );
+    assert.deepEqual(reads, prior, `No read while ${location}`);
+    await screenshot(`unread-${location}`);
+    if (location === 'below')
+      await button(page, 'Jump to latest 1 unread').click();
+    else if (location === 'search') await button(page, 'Back to chat').click();
+    else if (location === 'files' || location === 'menu')
+      await page.keyboard.press('Escape');
+    else
+      await reply.last().evaluate(row => row.scrollIntoView({block: 'center'}));
+    prior = events.reverse();
+    await eventually(
+      () => reads.length === prior.length,
+      `One read after revealing the reply (${location})`
+    );
+    await page.waitForFunction(
+      () => !document.querySelector('#latest-unread').textContent
+    );
+    assert.deepEqual(reads, prior);
+  }
   await page.goto('about:blank');
   const events = await settle(prior.length + 1);
   assert.deepEqual(await rpc('publish'), events);
@@ -121,6 +190,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   assert.deepEqual(reads, prior);
   return [
     'before and after acknowledgement: switch, settle, project, prefetch, and exact read',
+    'exact foreground read after jumping down, closing Search or scrolling up',
     'unread persists when Wings is closed before the saved reply'
   ];
 });

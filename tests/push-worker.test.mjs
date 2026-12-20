@@ -26,9 +26,15 @@ function worker({actions = 0, badges = false} = {}) {
     TextEncoder,
     TextDecoder,
     URL,
+    Response,
     Notification: {maxActions: actions},
     navigator: badges ? {setAppBadge: async count => counts.push(count)} : {},
     fetch: async (path, options) => {
+      if (!options) {
+        requests.push(path);
+        if (response instanceof Error) throw response;
+        return response;
+      }
       const body = {path, ...JSON.parse(options.body)};
       requests.push(body);
       if (typeof response === 'function') return response(body);
@@ -68,6 +74,55 @@ function worker({actions = 0, badges = false} = {}) {
     push: data => dispatch('push', {data: {json: () => ({topic, ...data})}})
   };
 }
+
+test('only failed app navigations get a no-store, network-isolated blank editor', async () => {
+  const {dispatch, respond, requests} = worker();
+  const origin = 'https://channels.example';
+  const navigate = async (path, overrides = {}) => {
+    let response;
+    await dispatch('fetch', {
+      request: {
+        url: new URL(path, origin).href,
+        method: 'GET',
+        mode: 'navigate',
+        ...overrides
+      },
+      respondWith: pending => {
+        response = pending;
+      }
+    });
+    return response;
+  };
+  for (const path of [
+    '/login',
+    '/api/auth/me',
+    '/auth/callback?code=private',
+    '/media/images/x.jpg',
+    '/?next=private',
+    'https://elsewhere.example/'
+  ])
+    assert.equal(await navigate(path), undefined);
+  assert.equal(await navigate('/', {method: 'POST'}), undefined);
+  assert.equal(await navigate('/', {mode: 'same-origin'}), undefined);
+  assert.deepEqual(requests, []);
+  for (const status of [200, 401, 403, 500]) {
+    const fromServer = new Response('server', {status});
+    respond(fromServer);
+    assert.equal(await navigate('/'), fromServer);
+  }
+  respond(new TypeError('offline'));
+  for (const path of ['/#/chat/private', '/index.html']) {
+    const fallback = await navigate(path);
+    assert.equal(fallback.headers.get('cache-control'), 'no-store');
+    assert.match(
+      fallback.headers.get('content-security-policy'),
+      /default-src 'none'/
+    );
+    const html = await fallback.text();
+    assert.match(html, /New offline note/);
+    assert.doesNotMatch(html, /private|server/);
+  }
+});
 
 test('Mark as read closes only on success, never opens, and does not replace tap or dismiss', async () => {
   const {shown, requests, opened, dispatch, push, respond} = worker({

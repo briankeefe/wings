@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   button,
+  checkBlockedReturn,
   createTopic,
   draft,
   eventually,
@@ -150,7 +151,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   await copy.click();
   await original
     .getByRole('status')
-    .filter({hasText: /^Copied$/})
+    .filter({hasText: /Copied.*1 line omitted/i})
     .waitFor();
   assert.equal(
     await page.evaluate(() => navigator.clipboard.readText()),
@@ -162,6 +163,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
     'Copy does not select a reply'
   );
   assert.equal(await copy.count(), 0, 'Copy closes actions');
+  await screenshot('copy-omitted');
   await actions.focus();
   await page.keyboard.press('Enter');
   await page.keyboard.press('Tab');
@@ -190,7 +192,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   assert.equal(await excerpt.textContent(), definition);
   assert.equal(await button(page, 'Steer').count(), 0);
   assert.equal(await send.isEnabled(), false);
-  await message.press('Enter');
+  await checkBlockedReturn(page);
   assert.equal(submissions.length, 2);
   assert.deepEqual(steering, []);
   assert.equal(
@@ -334,6 +336,27 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
     'Direct Reply selects the same quote'
   );
   await screenshot('always-show');
+  await remove.click();
+  // A fragment that looks harmless alone must not bypass its source line.
+  await original
+    .locator('.reply-copy p')
+    .last()
+    .evaluate(el => {
+      const start = el.firstChild.data.indexOf('scratch');
+      getSelection().setBaseAndExtent(
+        el.firstChild,
+        start,
+        el.firstChild,
+        start + 7
+      );
+    });
+  assert.equal(await page.evaluate(() => getSelection().toString()), 'scratch');
+  await reply.click();
+  assert.equal(await excerpt.isVisible(), false);
+  assert.match(
+    await original.getByRole('status').textContent(),
+    /can’t be quoted/
+  );
   return {
     stockModelReceivedExactQuote: true,
     persistedPage: true,

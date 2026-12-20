@@ -45,6 +45,14 @@ await run('topic-cache', async ({context, page, screenshot}) => {
       indexedDB.open = () => {
         throw new DOMException('Fixture storage blocked', 'SecurityError');
       };
+      const measure = () => {
+        const feed = document.getElementById('feed');
+        if (!feed?.querySelector('article'))
+          return requestAnimationFrame(measure);
+        window.firstGap =
+          feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+      };
+      requestAnimationFrame(measure);
     }
   }, key);
   const session = process.env.CHANNELS_CACHE_SESSION;
@@ -69,6 +77,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   const background = [];
   let hold, holdBinding, matrixTopic, receiptWindow;
   let changedProfile = false;
+  let transcriptDelay = 0;
   let sockets = 0;
   await page.routeWebSocket('**/api/ws?*', socket => {
     sockets++;
@@ -148,6 +157,8 @@ await run('topic-cache', async ({context, page, screenshot}) => {
         frame.bytes += Buffer.byteLength(raw);
         frame.rows = reply.result?.rows?.length;
         frame.reset = reply.result?.reset;
+        if (transcriptDelay && frame.method === 'session.transcript')
+          await delay(transcriptDelay);
         if (
           hold &&
           frame.method === 'session.transcript' &&
@@ -245,7 +256,67 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   );
   assert.equal(firstOpen.rows, 0);
   const bookmark = page.url();
+  const feed = page.locator('#feed');
+  const gap = () =>
+    feed.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  const firstGaps = [];
+  for (const ms of [0, 120, 300]) {
+    transcriptDelay = ms;
+    await page.evaluate(() => sessionStorage.setItem('test.cold-history', '1'));
+    await page.reload();
+    await status(page, 'Ready');
+    await page.waitForFunction(() => window.firstGap !== undefined);
+    const firstGap = await page.evaluate(() => window.firstGap);
+    firstGaps.push(firstGap);
+    assert.equal(await messages.count(), 230);
+    assert.ok(firstGap <= 1, `First paint at ${ms} ms: ${firstGap}px from end`);
+    assert.ok((await gap()) <= 1, 'A cold bookmark stays at latest');
+  }
+  transcriptDelay = 0;
+  // Return to a storage-enabled page for the remaining cache checks.
+  await page.reload();
+  await status(page, 'Ready');
   await createTopic(page, 'Other topic');
+  if (phone) await leave();
+  await open();
+  await status(page, 'Ready');
+  const old = messages.nth(43);
+  await old.evaluate(row => {
+    row.closest('#feed').scrollTop = row.offsetTop + 9;
+  });
+  const previousY = (await old.boundingBox()).y;
+  const latest = button(page, 'Jump to latest');
+  const back = button(page, 'Return to place');
+  await latest.waitFor();
+  await leave();
+  assert.equal(await back.isVisible(), false);
+  await open();
+  await status(page, 'Ready');
+  await back.waitFor();
+  assert.ok((await gap()) <= 1, 'An older place never overrides latest');
+  await screenshot('return-place');
+  const viewport = page.viewportSize();
+  await page.setViewportSize({...viewport, height: viewport.height - 120});
+  await eventually(
+    async () => (await gap()) <= 1,
+    'Resize keeps latest visible'
+  );
+  assert.ok(
+    await back.isVisible(),
+    'Resizing does not discard the older place'
+  );
+  await page.setViewportSize(viewport);
+  await eventually(
+    async () => (await gap()) <= 1,
+    'Restore keeps latest visible'
+  );
+  await back.click();
+  assert.ok(Math.abs((await old.boundingBox()).y - previousY) <= 1);
+  await latest.click();
+  assert.ok((await gap()) <= 1);
+  await leave();
+  if (phone) await button(page, 'Other topic').click();
+  await status(page, 'Ready');
   await draft(page).fill('Keep this unsent draft');
   const focused = await draft(page).evaluate(
     el => el === document.activeElement
@@ -697,6 +768,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   return {
     cold,
     firstOpen,
+    firstGaps,
     firstPaintMs,
     warm,
     append,

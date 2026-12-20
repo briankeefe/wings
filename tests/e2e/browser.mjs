@@ -28,6 +28,18 @@ export const status = (page, text) =>
     `Expected conversation status: ${text}`
   );
 
+export async function checkBlockedReturn(page) {
+  const field = draft(page);
+  const before = await field.inputValue();
+  await field.press('Control+End');
+  await field.press('Enter');
+  if (process.argv[2] === 'phone') {
+    assert.equal(await field.inputValue(), `${before}\n`);
+    await field.press('Backspace');
+  }
+  assert.equal(await field.inputValue(), before);
+}
+
 export function recentHistoryRecords(page) {
   return page.evaluate(async () => {
     const name = 'channels.recent-history.v1';

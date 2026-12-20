@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   button,
+  checkBlockedReturn,
   createTopic,
   draft,
   eventually,
@@ -304,7 +305,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     true
   );
   await pending.waitFor();
-  await draft(page).press('Enter');
+  await checkBlockedReturn(page);
   assert.equal(await button(page, 'Sending message').isEnabled(), false);
   assert.equal(await comet.isVisible(), false);
   assert.equal(attempts.length, 1);
@@ -508,7 +509,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await pending.getByText(queuedText, {exact: true}).waitFor();
   assert.equal(await draft(page).inputValue(), '');
   await draft(page).fill(nextDraft);
-  await draft(page).press('Enter');
+  await checkBlockedReturn(page);
   assert.equal(await sending.isEnabled(), false);
   assert.equal(await comet.isVisible(), false);
   assert.equal(await draft(page).inputValue(), nextDraft);
@@ -544,7 +545,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await status(page, 'Offline. Reconnecting when back online…');
   assert.equal(await page.evaluate(() => navigator.onLine), false);
   assert.equal(await send.isEnabled(), false);
-  await draft(page).press('Enter');
+  await checkBlockedReturn(page);
   assert.equal(await draft(page).inputValue(), nextDraft);
   await context.setOffline(false);
   await status(page, 'Ready');
@@ -552,7 +553,8 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   assert.equal(await attempts.length, beforeRefresh + 1);
 
   const failBinding = await pinWithHeldHistory('Unpin topic');
-  await draft(page).press('Enter');
+  if (process.argv[2] === 'phone') await send.tap();
+  else await draft(page).press('Enter');
   await pending.getByText(nextDraft, {exact: true}).waitFor();
   assert.equal(await draft(page).inputValue(), '');
   failBinding(true);

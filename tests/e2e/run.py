@@ -416,7 +416,12 @@ for path, colors in zip(sys.argv[1:], (
                                 '![Remote image](https://example.invalid/image.jpg)'
                             )
                 elif suite == 'link-reply-actions':
-                    if 'Show the links' in last_user:
+                    if 'Show code samples' in last_user:
+                        reply = (
+                            'Two options:\n\n```sh\necho morning\ncat /private/log\n```\n\n'
+                            'Or an indented block:\n\n    echo evening'
+                        )
+                    elif 'Show the links' in last_user:
                         reply = (
                             '[Download the illustrated field guide for the northern observatory]'
                             '(https://example.invalid/north/field-guide?format=pdf)\n\n'
