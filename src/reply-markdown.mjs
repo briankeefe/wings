@@ -73,6 +73,15 @@ export function actionableReply(text) {
   const tokens = markdown.parse(text, env);
   let row;
   for (const [i, token] of tokens.entries()) {
+    if (token.type === 'fence' || token.type === 'code_block') {
+      // Only the code itself, not the language hint or either fence. The
+      // closing fence may be absent, so count the rendered content lines.
+      const start = token.map[0] + Number(token.type === 'fence');
+      const count =
+        token.content.split('\n').length - Number(token.content.endsWith('\n'));
+      token.attrSet('data-reply-lines', `${start}:${start + count}`);
+      continue;
+    }
     // Markdown-it maps table rows rather than individual cells.
     if (token.type === 'tr_open') row = token;
     if (token.type !== 'inline') continue;

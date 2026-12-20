@@ -29,8 +29,7 @@ import {
   openRecentHistory,
   pruneTopicCache,
   purgeLegacyTopicCache,
-  rememberTopicHistory,
-  savedText
+  rememberTopicHistory
 } from './topic-cache.js';
 
 purgeLegacyTopicCache();
@@ -260,6 +259,7 @@ let deviceGeneration,
   offlineNote,
   changingDevice = false;
 const draftVersions = new Map();
+const pendingDraftWrites = new Map();
 const outboxLimit = 12;
 const outboxLifetime = 24 * 60 * 60 * 1000;
 const submissionPattern = /^[a-f0-9]{32}$/;
@@ -385,12 +385,14 @@ function readDevice() {
 function forgetDevice() {
   deviceGeneration = offlineNote = undefined;
   draftVersions.clear();
+  pendingDraftWrites.clear();
   deviceToggle.setAttribute('aria-checked', 'false');
 }
 
-function eraseDevice() {
-  localStorage.removeItem(deviceKey);
-  forgetDevice();
+async function eraseDevice() {
+  const remove = () => localStorage.removeItem(deviceKey);
+  if (navigator.locks) await navigator.locks.request(deviceKey, remove);
+  else remove();
 }
 
 function deviceUnavailable() {
@@ -451,7 +453,8 @@ function saveDeviceDraft(id, deleting = false) {
     draftOmissions(composition),
     requestId()
   ];
-  return changeDevice(state => {
+  const generation = deviceGeneration;
+  const write = changeDevice(state => {
     const previous = state.rows.find(entry => entry[0] === id);
     if (!deleting && previous?.[4] !== draftVersions.get(id)) return false;
     if (!previous && !row) return 'unchanged';
@@ -459,6 +462,8 @@ function saveDeviceDraft(id, deleting = false) {
     if (row) state.rows.push(row);
     return true;
   }).then(saved => {
+    if (generation !== deviceGeneration) return false;
+    if (pendingDraftWrites.get(id) === write) pendingDraftWrites.delete(id);
     if (saved) {
       if (row) draftVersions.set(id, row[4]);
       else draftVersions.delete(id);
@@ -474,20 +479,39 @@ function saveDeviceDraft(id, deleting = false) {
     }
     return saved;
   });
+  pendingDraftWrites.set(id, write);
+  return write;
 }
 
-function loadDeviceDrafts() {
+function listedDraftVersions() {
+  try {
+    const device = readDevice();
+    if (device?.scope === cacheScope)
+      return new Set(device.rows.map(row => row[4]));
+  } catch {
+    deviceUnavailable();
+  }
+}
+
+async function loadDeviceDrafts(beforeList) {
   try {
     const state = readDevice();
     if (!state) return;
-    if (state.scope !== cacheScope) return eraseDevice();
+    if (state.scope !== cacheScope) {
+      await eraseDevice();
+      return;
+    }
     if (!navigator.locks) throw new Error('No storage lock');
     deviceGeneration = state.generation;
     deviceToggle.setAttribute('aria-checked', 'true');
     offlineNote = state.notes[0];
     for (const [id, fence, value, omitted, version] of state.rows) {
       if (!topics.has(id)) {
-        void saveDeviceDraft(id, true);
+        // An older listing is not evidence that a peer's new topic was deleted.
+        if (beforeList?.has(version)) {
+          draftVersions.set(id, version);
+          void saveDeviceDraft(id);
+        }
         continue;
       }
       if (
@@ -499,10 +523,10 @@ function loadDeviceDrafts() {
         !submissionPattern.test(version)
       )
         continue;
-      if (!drafts.has(id) && marker(id)?.composition.value !== value) {
-        draftVersions.set(id, version);
-        drafts.set(id, {value, fence, omitted, images: []});
-      }
+      // Send consumes the exact revision before submitting. Any remaining
+      // revision is a separate draft, even when the words are identical.
+      draftVersions.set(id, version);
+      drafts.set(id, {value, fence, omitted, images: []});
     }
   } catch {
     deviceUnavailable();
@@ -523,7 +547,8 @@ deviceToggle.onclick = async () => {
         )
       )
         return;
-      eraseDevice();
+      await eraseDevice();
+      forgetDevice();
     } else {
       if (!navigator.locks) throw new Error('No storage lock');
       await navigator.serviceWorker.register('/push-worker.js');
@@ -621,7 +646,7 @@ useOfflineNote.onclick = async () => {
   controls();
 };
 
-function saveTabDrafts() {
+function saveTabDrafts(leaving = false) {
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;
   if (!cacheScope || loadedDraftScope !== cacheScope) return;
@@ -661,13 +686,30 @@ function saveTabDrafts() {
     return `${metadata.slice(0, -5)}${body}]`;
   });
   // ponytail: keep the newest bounded drafts; oversized text stays in memory.
-  for (const [id, composition] of [...drafts].reverse()) {
-    const {value, fence, mayHaveSteered} = composition;
-    if (!fence || value.length > tabDraftTextLimit || mayHaveSteered) continue;
-    // Never leave a second editable copy after a peer consumes a device draft.
-    if (deviceGeneration && value) continue;
-    const omitted = draftOmissions(composition);
-    const entry = JSON.stringify([id, fence, value, omitted]);
+  const active = [...drafts];
+  if (leaving)
+    for (const id of pendingDraftWrites.keys())
+      if (!drafts.has(id)) active.push([id]);
+  for (const [id, composition] of active.reverse()) {
+    const {value = '', fence, mayHaveSteered} = composition ?? {};
+    if (
+      (composition && !fence) ||
+      value.length > tabDraftTextLimit ||
+      mayHaveSteered
+    )
+      continue;
+    // Only journal an interrupted device edit or clear on teardown. Never
+    // leave a second editable copy of a successfully saved device draft.
+    const pending = leaving && pendingDraftWrites.has(id);
+    if (deviceGeneration && value && !pending) continue;
+    const fields = [
+      id,
+      fence,
+      value,
+      composition ? draftOmissions(composition) : 0
+    ];
+    if (pending) fields.push(deviceGeneration, draftVersions.get(id) ?? null);
+    const entry = JSON.stringify(fields);
     const size = entry.length + Number(entries.length > 0);
     if (size > remaining) continue;
     entries.push(entry);
@@ -719,9 +761,21 @@ function loadTabDrafts() {
     }
     for (const entry of state[1]) {
       if (!Array.isArray(entry)) continue;
-      const [id, fence, value, omitted] = entry;
+      const [id, fence, value, omitted, generation, version] = entry;
+      if (!topics.has(id)) continue;
+      if (generation !== undefined) {
+        if (
+          generation !== deviceGeneration ||
+          version !== (draftVersions.get(id) ?? null)
+        )
+          continue;
+        if (fence === null && value === '' && omitted === 0) {
+          drafts.delete(id);
+          void saveDeviceDraft(id);
+          continue;
+        }
+      } else if (drafts.has(id)) continue;
       if (
-        topics.has(id) &&
         typeof fence === 'string' &&
         fence &&
         typeof value === 'string' &&
@@ -729,7 +783,7 @@ function loadTabDrafts() {
         [0, 1, 2, 3].includes(omitted) &&
         (value || omitted)
       )
-        drafts.set(id, {value, fence, omitted, images: []});
+        rememberDraft(id, {value, fence, omitted, images: []});
     }
     for (const entry of state[2] ?? []) {
       if (!Array.isArray(entry)) continue;
@@ -771,7 +825,7 @@ function loadTabDrafts() {
         !drafts.has(id)
       ) {
         outbox.delete(submissionId);
-        if (composition.value || omitted) drafts.set(id, composition);
+        if (composition.value || omitted) rememberDraft(id, composition);
         notices.set(operationKey(id), 'Not sent. Your draft is intact.');
       }
     }
@@ -834,8 +888,8 @@ function clearDraft(id, deleting = false) {
   saveTabDrafts();
 }
 
-function discardTopicDrafts(id) {
-  clearDraft(id, true);
+function discardTopicDrafts(id, confirmed = true) {
+  clearDraft(id, confirmed);
   discardTopicDeliveries(id);
 }
 
@@ -1315,7 +1369,7 @@ function recentMatches(query) {
     for (let i = entry.preview.length - 1; i >= 0; i--) {
       const row = entry.preview[i];
       if (row.role === 'separator') break;
-      if (!savedText(row.text, row.truncated)) continue;
+      if (!row.text || row.truncated) continue;
       const hit = pattern.exec(row.text);
       if (!hit) continue;
       const result = messageResult(
@@ -1732,7 +1786,8 @@ function showRoute(id, focus = false, scheduled) {
 }
 function applyLocation(focus = false) {
   if (!registryKnown) return;
-  for (const id of drafts.keys()) if (!topics.has(id)) discardTopicDrafts(id);
+  for (const id of drafts.keys())
+    if (!topics.has(id)) discardTopicDrafts(id, false);
   pruneDeliveries();
   let id = null;
   let scheduled;
@@ -2674,16 +2729,11 @@ function disconnected(error) {
   retryDelay = Math.min(30000, retryDelay * 2);
 }
 function invalidateAccount(clearDisk = true) {
-  const cleared = clearDisk && clearRecentHistory();
+  const cleared =
+    clearDisk &&
+    Promise.all([clearRecentHistory(), eraseDevice().catch(deviceUnavailable)]);
   clearPreviews();
   discardTabDrafts();
-  if (clearDisk) {
-    try {
-      eraseDevice();
-    } catch {
-      deviceUnavailable();
-    }
-  }
   clearAccount();
   return cleared;
 }
@@ -2837,6 +2887,8 @@ async function connect(manual = false) {
       verified,
       owner.client.profile
     ]);
+    const firstLoad = loadedDraftScope !== cacheScope;
+    const beforeList = firstLoad && listedDraftVersions();
     const listing = await owner.client.listTopics();
     if (connection !== owner) return;
     owner.recent = openRecentHistory(cacheScope, owner.auth.signal, () =>
@@ -2846,10 +2898,12 @@ async function connect(manual = false) {
     syncUnreadBadge(listing);
     for (const [id, topic] of owner.created) topics.set(id, topic);
     owner.created.clear();
+    if (firstLoad) {
+      await loadDeviceDrafts(beforeList);
+      if (connection !== owner) return;
+      loadTabDrafts();
+    }
     registryKnown = true;
-    const firstLoad = loadedDraftScope !== cacheScope;
-    loadTabDrafts();
-    if (firstLoad) loadDeviceDrafts();
     for (const entry of outbox.values()) {
       entry.checks = 0;
       entry.receiptChecked = entry.reviewed = false;
@@ -2935,7 +2989,8 @@ window.addEventListener('pagehide', () => {
   // attempted submissions uncertain, even if teardown later loses the ack.
   for (const entry of outbox.values())
     if (entry.state === 'prepared') entry.state = 'failed';
-  if (draftSaveTimer !== undefined || outbox.size) saveTabDrafts();
+  if (draftSaveTimer !== undefined || outbox.size || pendingDraftWrites.size)
+    saveTabDrafts(true);
   suspended = true;
   clearTimeout(retryTimer);
   retryTimer = undefined;

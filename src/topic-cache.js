@@ -162,7 +162,7 @@ async function transaction(mode, cleanup, run) {
   });
 }
 
-export function savedText(text, truncated) {
+function savedText(text, truncated) {
   return (
     typeof text === 'string' &&
     !truncated &&

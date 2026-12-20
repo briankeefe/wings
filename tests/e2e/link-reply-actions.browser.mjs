@@ -294,6 +294,32 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
     `Replying to an earlier assistant message:\n${targeted.replace(/^/gm, '> ')}\n\n${followup}`
   );
   await status(page, 'Ready');
+  await draft(page).fill('Show code samples');
+  await button(page, 'Send').click();
+  await last.getByText('Two options:', {exact: true}).waitFor();
+  await status(page, 'Ready');
+  for (const expected of ['echo morning', 'echo evening']) {
+    const code = last.locator('pre code').filter({hasText: expected});
+    await code.evaluate(el => getSelection().selectAllChildren(el));
+    await actions.press('Enter');
+    await reply.click();
+    assert.equal(await page.locator('#reply-excerpt').textContent(), expected);
+    await button(page, 'Remove reply quote').click();
+  }
+  await last
+    .locator('pre code')
+    .first()
+    .evaluate(el => {
+      const text = el.firstChild;
+      const from = text.data.indexOf('private');
+      getSelection().setBaseAndExtent(text, from, text, from + 7);
+    });
+  await actions.press('Enter');
+  await reply.click();
+  await last
+    .getByText('This passage can’t be quoted.', {exact: true})
+    .waitFor();
+  assert.equal(await button(page, 'Remove reply quote').isVisible(), false);
   return {
     exactMarkdownCopied: true,
     activatedURL: northURL,

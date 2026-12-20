@@ -203,5 +203,21 @@ await run('topic-instructions', async ({context, page, screenshot}) => {
   await search('quiet photo', '1 match');
   await search('Topic instructions:', '2 matches');
   await screenshot('literal-search-results');
+  await button(page, 'Back to chat').click();
+  if (await button(page, 'Back to Topics').isVisible())
+    await button(page, 'Back to Topics').click();
+  await button(page, 'Search topics').click();
+  const filter = page.getByRole('searchbox', {name: /Search topics/});
+  const recent = page.getByRole('region', {name: 'Recent messages'});
+  for (const guidance of [alpha, beta]) {
+    await filter.fill(guidance);
+    assert.equal(await recent.isVisible(), false);
+  }
+  await filter.fill('Literal syntax example');
+  await eventually(
+    async () => (await recent.getByRole('button').count()) === 2,
+    'Verified literal messages are searchable even when excluded from disk'
+  );
+  await screenshot('recent-literal');
   return {pendingOffset, savedOffset, savedBodies};
 });

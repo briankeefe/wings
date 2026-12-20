@@ -200,9 +200,12 @@ browser into unencrypted `localStorage` for unsent text. Use a trusted browser:
 anyone with access to its site data can read it. The same size and topic-count
 limits apply to the device copy, with room for up to four unassigned offline
 notes within the total. Newer topic drafts take precedence. Pending deliveries
-remain tab-only. Web Locks and revision checks prevent an outdated tab from
-silently overwriting another tab's edits. If a save fails, copy the text before
-leaving. Turning recovery off removes the shared copies, not open tab drafts.
+remain tab-only. Web Locks serialize writes with opt-out and sign-out.
+On reload, an interrupted edit or clear is applied only if the same recovery
+setting and draft revision are still current. A new draft can repeat the
+text of a pending Send. A failed earlier Send stays separately recoverable.
+If a save fails, copy the text before leaving. Turning recovery off removes
+the shared copies, not open tab drafts.
 Sign-out, detected sign-in loss and identity or profile changes revoke recovery.
 
 Opt in online first. The service worker handles failed navigations to `/` and

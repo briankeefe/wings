@@ -379,6 +379,9 @@ function addMessageActions(article, {safe, omitted, lines}) {
     if (!first || !last) return '';
     const from = Number(first.dataset.replyLines.split(':')[0]);
     const to = Number(last.dataset.replyLines.split(':')[1]);
+    return eligibleLines(from, to);
+  }
+  function eligibleLines(from, to) {
     return lines
       .slice(from, to)
       .filter(line => line !== null)
@@ -395,6 +398,22 @@ function addMessageActions(article, {safe, omitted, lines}) {
     // Triple-click includes the next paragraph boundary, even outside the
     // message at the end of the feed. Only quote the mapped source block.
     const block = start.closest('[data-reply-lines]');
+    if (
+      block &&
+      prose.contains(block) &&
+      start.matches('pre > code') &&
+      range.startContainer === range.endContainer &&
+      range.startContainer.nodeType === Node.TEXT_NODE
+    ) {
+      const code = range.startContainer.data;
+      const base = Number(block.dataset.replyLines.split(':')[0]);
+      const line = offset =>
+        base + code.slice(0, offset).split('\n').length - 1;
+      return eligibleLines(
+        line(range.startOffset),
+        line(range.endOffset - 1) + 1
+      );
+    }
     if (
       block &&
       prose.contains(block) &&

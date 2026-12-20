@@ -71,7 +71,7 @@ Use `--suite link-reply-actions` to compare plain reply geometry across warm his
 
 Use `--suite clipboard-paste` for Chromium clipboard and Ctrl+V checks, synthetic mixed and over-limit payloads, and deliberate sending through stock Hermes on both layouts. After checking draft recovery from a rejected upload, it holds the retry to verify the decoded outgoing preview before submission, then checks reuse without a sender download and persisted images on a fresh page.
 
-Use `--suite draft-continuity` to check multiline selection and inner scroll across topic switches, same-tab reload, context and omission review, account and profile isolation, cleanup, storage failure, and no replay after an explicit pending Send. It also tests opt-in device recovery, cross-tab conflicts, a cold offline note, and deliberate transfer into a verified composer.
+Use `--suite draft-continuity` to check multiline selection and inner scroll across topic switches, same-tab reload, context and omission review, account and profile isolation, cleanup, storage failure, and no replay after an explicit pending Send. It also covers opt-in device drafts, interrupted writes, stale listings, repeated text during an uncertain Send, recovery after upload failure, revocation while another tab holds the lock, and deliberate transfer of a cold offline note.
 
 Use `--suite topic-instructions` to check that stock Hermes receives topic guidance while the saved chat, attachment captions, and search show only what the operator typed, even after an instruction edit and reload. It also checks the pending and saved photo position and literal instruction examples.
 

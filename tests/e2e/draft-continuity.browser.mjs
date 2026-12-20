@@ -20,15 +20,17 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   ).join('\n');
   const textB = 'Separate topic draft';
   const submissions = [];
+  let heldList;
   let holdSubmit = false,
     changedProfile = false;
   const phone = process.argv[2] === 'phone';
   await page.routeWebSocket('**/api/ws?*', browser => {
     const stock = browser.connectToServer();
-    let describe;
+    let describe, list;
     browser.onMessage(raw => {
       const frame = JSON.parse(raw);
       if (frame.method === 'runtime.describe') describe = frame.id;
+      if (frame.method === 'topic.list') list = frame.id;
       if (frame.method === 'prompt.submit') {
         submissions.push(frame.params);
         if (holdSubmit) return;
@@ -37,6 +39,10 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     });
     stock.onMessage(raw => {
       const frame = JSON.parse(raw);
+      if (heldList && list !== undefined && frame.id === list) {
+        heldList.resolve(() => browser.send(raw));
+        return;
+      }
       if (changedProfile && frame.id === describe && frame.result?.profile_id) {
         frame.result.profile_id += '-different';
         return browser.send(JSON.stringify(frame));
@@ -337,12 +343,48 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     async () => (await device()).rows[0]?.[2] === newer,
     'The peer saved its edit'
   );
-  await second.close();
   await message.fill('Stale edit');
   await page.getByText(/Couldn’t update this device draft/).waitFor();
   assert.equal((await device()).rows[0][2], newer);
   await reload();
   assert.equal(await message.inputValue(), newer);
+
+  // Another editor owns the device lock as this tab is torn down. Recovery
+  // can finish the interrupted edit or clear, never replay a submission.
+  const withWriter = async (tab, check) => {
+    const acquired = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const hook = `holdWriter${++writerCount}`;
+    await tab.exposeFunction(hook, () => {
+      acquired.resolve();
+      return release.promise;
+    });
+    const writer = tab.evaluate(
+      ([key, hook]) => navigator.locks.request(key, () => window[hook]()),
+      [deviceKey, hook]
+    );
+    await acquired.promise;
+    try {
+      await check();
+    } finally {
+      release.resolve();
+      await writer;
+    }
+  };
+  let writerCount = 0;
+  for (const value of ['Unsaved edit at pagehide', '', newer]) {
+    await withWriter(second, async () => {
+      await message.fill(value);
+      await page.reload();
+    });
+    await status(page, 'Ready');
+    assert.equal(await message.inputValue(), value);
+    await eventually(
+      async () => ((await device()).rows[0]?.[2] ?? '') === value,
+      'The interrupted device write settled'
+    );
+  }
+  await second.close();
 
   // Sessionless C has no history preview. An authorized listing suffices
   // for writing offline, but never for execution.
@@ -408,6 +450,15 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await send.click();
   await eventually(() => submissions.length === 3, 'One deliberate submission');
   assert.ok(!(await device()).rows.some(row => row[2] === note));
+  // Repeating an instruction deliberately is not a replay of the first Send.
+  await message.fill(note);
+  await eventually(
+    async () => (await device()).rows.some(row => row[2] === note),
+    'A separate revision can have identical text'
+  );
+  await reload();
+  assert.equal(await message.inputValue(), note);
+  assert.ok(await send.isDisabled());
   const nextDraft = 'Next draft while delivery is uncertain';
   await message.fill(nextDraft);
   await eventually(
@@ -417,7 +468,94 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await reload();
   assert.equal(await message.inputValue(), nextDraft);
   assert.ok(await send.isDisabled());
-  await toggleRecovery(false);
+
+  const writer = await context.newPage();
+  await writer.goto(cUrl);
+  await status(writer, 'Ready');
+  heldList = Promise.withResolvers();
+  await page.reload();
+  const releaseListing = await heldList.promise;
+  await createTopic(writer, 'New peer topic');
+  await draft(writer).fill('Created after the listing');
+  const peerDraft = async () =>
+    (await device()).rows.some(row => row[2] === 'Created after the listing');
+  await eventually(peerDraft, 'Peer wrote a new topic draft');
+  releaseListing();
+  heldList = undefined;
+  await status(page, 'Ready');
+  await writer.evaluate(
+    key => navigator.locks.request(key, () => {}),
+    deviceKey
+  );
+  assert.ok(await peerDraft(), 'A prior listing cannot delete newer drafts');
+
+  await createTopic(page, 'Failed upload');
+  const upload = Promise.withResolvers();
+  const reject = Promise.withResolvers();
+  await page.route(
+    '**/media/file-uploads/*',
+    async route => {
+      upload.resolve();
+      await reject.promise;
+      await route.abort();
+    },
+    {times: 1}
+  );
+  const file = page.waitForEvent('filechooser');
+  await button(page, 'Attach files').click();
+  await (
+    await file
+  ).setFiles({
+    name: 'proposal.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Synthetic text')
+  });
+  await message.fill('First proposal');
+  await send.click();
+  await upload.promise;
+  await message.fill('Second proposal');
+  await eventually(
+    async () => (await device()).rows.some(row => row[2] === 'Second proposal'),
+    'Newer draft committed before the first upload failed'
+  );
+  reject.resolve();
+  const recover = button(page, 'Recover unsent draft');
+  await recover.waitFor();
+  await reload();
+  assert.equal(await message.inputValue(), 'Second proposal');
+  assert.ok(await recover.isDisabled());
+  await message.fill('');
+  await recover.click();
+  assert.equal(await message.inputValue(), 'First proposal');
+  assert.ok(await send.isDisabled(), 'Missing file must be reviewed');
+  await screenshot('recovered-after-failed-upload');
+
+  const checkRevocation = async () => {
+    await eventually(
+      () =>
+        writer.evaluate(
+          async key =>
+            (await navigator.locks.query()).pending.some(
+              lock => lock.name === key
+            ),
+          deviceKey
+        ),
+      'Revocation waits for the existing writer'
+    );
+    assert.ok(await device(writer), 'Still locked by the prior writer');
+  };
+  if (phone) await page.locator('#topics-back').click();
+  await button(page, 'App settings').click();
+  await withWriter(writer, async () => {
+    page.once('dialog', dialog => dialog.accept());
+    await toggle.click();
+    await checkRevocation();
+  });
+  await eventually(
+    async () => (await toggle.getAttribute('aria-checked')) === 'false',
+    'Opted out'
+  );
+  await page.locator('#app-back').click();
   assert.equal(await device(), null);
   await toggleRecovery(true);
   await createTopic(page, 'Device cleanup');
@@ -468,7 +606,11 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   );
   if (phone) await page.locator('#topics-back').click();
   await button(page, 'App settings').click();
-  await button(page, 'Sign out').click();
+  await withWriter(writer, async () => {
+    await button(page, 'Sign out').click();
+    await checkRevocation();
+  });
+  await writer.close();
   await page.waitForURL(`${origin}/login**`);
   assert.equal(await stored(), null);
   assert.equal(await device(), null);
