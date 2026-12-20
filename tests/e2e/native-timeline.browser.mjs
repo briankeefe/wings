@@ -136,7 +136,8 @@ await run('native-timeline', async ({context, page, screenshot}) => {
   assert.equal(await heading.isVisible(), true);
   const user = page.getByRole('article', {name: 'User', exact: true});
   const assistant = page.getByRole('article', {name: 'Assistant', exact: true});
-  const dots = page.locator('#typing-indicator');
+  const header = page.locator(desktop ? '.chat-head' : '#topic-header');
+  const comet = header.locator('span#reply-comet');
   const send = button(page, 'Send');
   const actions = button(page, 'Topic actions');
   const attach = button(page, 'Attach files');
@@ -178,7 +179,14 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     0,
     'Matrix topic opens with only its native history'
   );
-  assert.equal(await dots.isVisible(), false);
+  assert.equal(await comet.getAttribute('aria-hidden'), 'true');
+  assert.equal(await comet.isVisible(), false);
+  assert.equal(
+    await comet.evaluate(el => el.getAnimations({subtree: true}).length),
+    0,
+    'Idle Chat does not animate the divider'
+  );
+  assert.equal(await page.locator('#typing-indicator').count(), 0);
   const target = await attach.boundingBox();
   assert.deepEqual([target?.width, target?.height], [44, 44]);
   assert.equal(await send.isEnabled(), false);
@@ -288,6 +296,21 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     await cdp.detach();
   }
 
+  const controlBounds = () =>
+    Promise.all(
+      [
+        header,
+        feed,
+        ...(desktop ? [page.locator('#topics-toggle')] : [back]),
+        search,
+        ...(filesInHeader ? [files] : []),
+        actions,
+        message,
+        attach,
+        page.locator('#send')
+      ].map(control => control.boundingBox())
+    );
+  const idleBounds = await controlBounds();
   await page.evaluate(() => {
     window.captureArrival = true;
   });
@@ -315,21 +338,78 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     row.getAnimations().forEach(animation => animation.finish())
   );
   await aligned(pending);
-  await dots.waitFor();
-  assert.equal(await dots.locator('span').count(), 3);
+  await status(page, 'Receiving reply');
+  await comet.waitFor();
+  const bounds = await comet.boundingBox();
+  const [bar] = idleBounds;
+  assert.ok(
+    bounds.x >= bar.x - 1 &&
+      bounds.x + bounds.width <= bar.x + bar.width + 1 &&
+      bounds.width >= bar.width - 2 &&
+      bounds.height > 0 &&
+      bounds.height <= 4 &&
+      Math.abs(bounds.y + bounds.height - bar.y - bar.height) <= 1,
+    'The comet stays on the chat header divider'
+  );
+  assert.deepEqual(
+    await controlBounds(),
+    idleBounds,
+    'The comet does not move header controls, history, or the composer'
+  );
+  const trail = () =>
+    comet.evaluate(el => {
+      const style = getComputedStyle(el, '::after');
+      const track = getComputedStyle(el);
+      return {
+        position:
+          style.transform === 'none'
+            ? 0
+            : new DOMMatrixReadOnly(style.transform).m41,
+        duration: style.animationDuration,
+        timing: style.animationTimingFunction,
+        iterations: style.animationIterationCount,
+        painted: [track, style].some(
+          layer =>
+            parseFloat(layer.height) > 0 &&
+            parseFloat(layer.width) > 0 &&
+            layer.content !== 'none' &&
+            (layer.backgroundImage !== 'none' ||
+              layer.backgroundColor !== 'rgba(0, 0, 0, 0)')
+        )
+      };
+    });
+  const running = await trail();
+  assert.deepEqual(
+    [running.duration, running.timing, running.iterations],
+    ['2.2s', 'linear', 'infinite']
+  );
+  await eventually(async () => {
+    const {position} = await trail();
+    return Math.abs(position - running.position) > 1;
+  }, 'The comet trail moves along the divider');
   assert.equal(
     await page.locator('.tool-live').count(),
     0,
-    'A tool-free reply keeps progress above the composer'
+    'A tool-free reply does not add timeline activity'
   );
   await page.emulateMedia({reducedMotion: 'reduce'});
-  assert.equal(await dots.isVisible(), true);
+  assert.equal(await comet.isVisible(), true);
+  const steady = await trail();
+  assert.ok(steady.painted, 'Reduced motion keeps a painted accent line');
   assert.equal(
-    await dots.evaluate(el => el.getAnimations({subtree: true}).length),
-    0
+    await comet.evaluate(el => el.getAnimations({subtree: true}).length),
+    0,
+    'Reduced motion does not animate the accent line'
   );
   await page.emulateMedia({reducedMotion: 'no-preference'});
   await status(page, 'Receiving reply');
+  assert.equal(
+    await page
+      .getByRole('status')
+      .filter({hasText: /^Receiving reply$/})
+      .count(),
+    1
+  );
   assert.equal(await button(page, 'Steer').isVisible(), true);
   assert.equal(await button(page, 'Steer').isEnabled(), false);
   assert.equal(await page.locator('#notice').textContent(), '');
@@ -380,7 +460,7 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     'User Markdown must remain literal'
   );
   assert.equal(await draft(page).inputValue(), '');
-  assert.equal(await dots.isVisible(), false);
+  assert.equal(await comet.isVisible(), false);
   assert.equal(await page.locator('details.tool-trace').count(), 0);
   assert.equal(await page.locator('#notice').textContent(), '');
   assert.ok(
@@ -603,7 +683,6 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     'Reduced motion skips both arrivals'
   );
   await page.emulateMedia({reducedMotion: 'no-preference'});
-  const header = page.locator(desktop ? '.chat-head' : '#topic-header');
   const initialHeader = await header.boundingBox();
   assert.equal(initialHeader.y, 0);
   await feed.evaluate(el => {

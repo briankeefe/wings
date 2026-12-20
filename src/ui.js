@@ -45,6 +45,7 @@ const search = $('#search'),
 const title = $('#title'),
   topicsBack = $('#topics-back'),
   topicRows = $('#topic-rows');
+const replyComet = $('#reply-comet');
 const topicsPane = $('#topics'),
   feed = $('#feed'),
   workspace = $('#workspace');
@@ -740,15 +741,16 @@ function controls() {
       ? 'Background work running'
       : ''
   );
-  $('#typing-indicator').hidden =
+  // Use history verified on this connection, even while it is being refreshed.
+  replyComet.hidden =
     !ready ||
     topic?.readFailed ||
     !busy ||
+    !topic.liveHistory ||
+    !topic.snapshot.running ||
     op === 'send' ||
     op === 'stop' ||
-    pendingStop ||
-    topic.previewVisible ||
-    topic.snapshot.messages.at(-1)?.live === true;
+    pendingStop;
   $('#feed').setAttribute(
     'aria-busy',
     String(Boolean(topic && ready && !topic.fresh && !topic.readFailed))
@@ -1478,7 +1480,7 @@ function invalidateTopicHistory(view, nextTarget) {
     return;
   delete view.cachedHistory;
   view.snapshot = null;
-  view.fresh = view.liveHistory = view.previewVisible = false;
+  view.fresh = view.liveHistory = false;
   clearView();
   controls();
 }
@@ -1607,6 +1609,7 @@ async function readCurrent(owner) {
       invalidateTopicHistory(target);
     target.fresh = false;
     target.readFailed = !target.dirty;
+    if (target.readFailed && target.snapshot) target.snapshot.running = false;
   } finally {
     if (owner.reading === read) {
       owner.reading = undefined;
@@ -1683,7 +1686,6 @@ function renderTopicMessages(target, live, settlingCache) {
     acknowledgedSteers.delete(id);
   }
   const preview = snapshot.reply?.();
-  target.previewVisible = Boolean(preview);
   if (preview) messages = [...messages, preview];
   renderMessages(messages, live, pendingMessages.get(id), false, settlingCache);
 }
@@ -1877,9 +1879,7 @@ async function connect() {
               !target.snapshot?.reply
             )
               return;
-            const wasVisible = target.previewVisible;
             renderTopicMessages(target, true);
-            if (target.previewVisible !== wasVisible) controls();
           });
         },
         onDisconnect() {
@@ -3124,7 +3124,7 @@ function placeActions() {
   menu.hidePopover();
   topicsToggle.hidden = narrow;
   if (narrow) {
-    $('#topic-header').append(title, search, overflow);
+    $('#topic-header').append(title, search, overflow, replyComet);
     $('.topic-action-list').append(files);
     if (focused === files) overflow.focus({preventScroll: true});
     if (
@@ -3135,7 +3135,7 @@ function placeActions() {
     }
   } else {
     $('.chat-head > div').append(title);
-    $('.chat-head').append(search, files, overflow);
+    $('.chat-head').append(search, files, overflow, replyComet);
     if (focused === topicsBack || focused === files) {
       (files.disabled ? $('#feed') : files).focus({preventScroll: true});
     }

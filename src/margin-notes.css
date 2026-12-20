@@ -708,7 +708,6 @@
     );
     --navigation-start-space: var(--chat-gutter);
     --navigation-end-space: var(--chat-gutter);
-    position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr) repeat(3, 44px);
     gap: 3px;
