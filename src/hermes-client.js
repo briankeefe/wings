@@ -371,6 +371,89 @@ export class HermesClient {
     return this.#profile;
   }
 
+  #mounted(id, fence) {
+    const topic = this.#topics.get(fence);
+    if (
+      topic?.root === id &&
+      topic.mount &&
+      topic.mount.link === this.#link &&
+      !topic.mount.events
+    )
+      return topic;
+  }
+
+  execution(id, fence) {
+    const topic = this.#mounted(id, fence);
+    if (!topic) return;
+    const running =
+      topic.running &&
+      !(topic.reply?.closed && topic.reply.generation === topic.generation);
+    return {
+      busy: topic.busy,
+      running,
+      runningGeneration: running ? topic.generation : null,
+      subscription: topic.mount.subscription
+    };
+  }
+
+  liveTurn(id, fence) {
+    const topic = this.#mounted(id, fence);
+    const reply = topic?.reply;
+    if (
+      !reply ||
+      reply.authority !== topic.authority ||
+      reply.generation !== topic.generation
+    )
+      return;
+    const admission = topic.admissions.get(reply.admission);
+    return {
+      id: reply.id,
+      admission: reply.admission,
+      submissionId: admission?.submissionId,
+      user: admission?.user,
+      final: admission?.reply,
+      closed: reply.closed,
+      parts: reply.muted ? [] : reply.parts.map(previewText),
+      calls: reply.muted ? [] : [...topic.tools.values()]
+    };
+  }
+
+  async deliveryReceipt(id, fence, submissionId, admissionId, signal) {
+    const link = await this.#connected();
+    const {target} = await this.#binding(link, id, signal);
+    if (target !== fence) return;
+    const topic = this.#mounted(id, fence);
+    let key = admissionId;
+    if (!key && topic)
+      for (const [admission, entry] of topic.admissions)
+        if (entry.submissionId === submissionId) {
+          key = admission;
+          break;
+        }
+    if (!key || !ADMISSION_ID.test(key)) return;
+    try {
+      const receipt = await this.#call(
+        link,
+        'prompt.receipt',
+        {
+          session_id: fence,
+          admission_id: key,
+          include_result: true
+        },
+        signal
+      );
+      if (
+        receipt.admission_id === key &&
+        receipt.ref?.session_id === fence &&
+        receipt.ref?.profile_id === this.#profile
+      )
+        return receipt;
+    } catch (error) {
+      if (!['not_found', 'permission_denied'].includes(error.reason))
+        throw error;
+    }
+  }
+
   async connect() {
     if (this.#link) return this.#link.connected;
     const link = {
@@ -526,8 +609,22 @@ export class HermesClient {
       frame.method === 'topic.changed' &&
       listedId(frame.params?.session_id)
     ) {
-      const {session_id: id, read_ack: readAck} = frame.params;
-      if (readAck === true) this.#onChange?.(id, true);
+      const {
+        session_id: id,
+        read_ack: readAck,
+        history_target: target,
+        deleted
+      } = frame.params;
+      if (
+        deleted === true ||
+        LOCAL_SESSION.test(target) ||
+        EMPTY_TARGET.test(target)
+      ) {
+        if (deleted === true)
+          for (const [sid, topic] of this.#topics)
+            if (topic.root === id) this.#topics.delete(sid);
+        this.#onChange?.(id, false, target, deleted === true);
+      } else if (readAck === true) this.#onChange?.(id, true);
       else this.#change(link, id);
       return;
     }
@@ -557,6 +654,7 @@ export class HermesClient {
       error.notSubmitted = [
         'stale_topic',
         'topic_not_listed',
+        'topic_busy',
         'invalid_images'
       ].includes(error.reason);
       call.reject(error);
@@ -778,6 +876,7 @@ export class HermesClient {
       throw new Error('Hermes did not resume the requested binding.');
     }
     const cursor = topic.epoch === snapshot.replay_epoch ? topic.sequence : 0;
+    this.#state(topic, snapshot);
     // Recover frames between the first replay and the resume watermark, as
     // well as an in-flight turn on the very first visit to this session.
     if (snapshot.running && cursor !== snapshot.last_sequence) {
@@ -823,23 +922,51 @@ export class HermesClient {
     mount.events = undefined;
     for (const event of events)
       if (event.session_id === topic.target) this.#observe(topic, event);
-    if (topic.mount !== mount) this.#change(link, id); // An actual subscription gap arrived during resume.
+    if (topic.mount !== mount)
+      this.#change(link, id); // An actual subscription gap arrived during resume.
+    else this.#onReply?.(topic.root);
     return topic;
   }
 
-  #state(topic, {running, pending, execution_generation: generation}) {
+  #state(
+    topic,
+    {
+      running,
+      pending,
+      execution_generation: generation,
+      authority_epoch: authority
+    }
+  ) {
+    if (topic.authority !== authority) {
+      topic.authority = authority;
+      if (topic.reply?.authority !== authority) topic.reply = undefined;
+    }
     topic.running = running === true;
     topic.generation = generation;
     topic.busy =
       topic.running || pending.some(entry => entry.status !== 'terminal');
     for (const entry of pending)
-      remember(topic, entry.admission_id, entry.input_id);
+      if (
+        entry.ref?.session_id === topic.target &&
+        entry.ref?.profile_id === this.#profile
+      )
+        remember(topic, entry.admission_id, entry.input_id);
   }
 
   #discover(topic, event) {
     if (event.type === 'message.complete') {
       const exact = event.payload?.persisted_turn;
-      if (exact?.complete === true) {
+      const submission = topic.admissions.get(event.admission_id)?.submissionId;
+      if (
+        ADMISSION_ID.test(exact?.submission_id ?? '') &&
+        (!submission || submission === exact.submission_id) &&
+        rowId(exact.user_row_id) &&
+        rowId(exact.final_assistant_row_id) &&
+        exact.user_row_id < exact.final_assistant_row_id &&
+        Array.isArray(exact.row_ids) &&
+        exact.row_ids.includes(exact.user_row_id) &&
+        exact.row_ids.includes(exact.final_assistant_row_id)
+      ) {
         remember(
           topic,
           event.admission_id,
@@ -858,7 +985,12 @@ export class HermesClient {
       authority_epoch: authority,
       payload
     } = event;
-    if (!Number.isSafeInteger(generation) || !present(admission)) return false;
+    if (
+      !Number.isSafeInteger(generation) ||
+      !ADMISSION_ID.test(admission ?? '') ||
+      authority !== topic.authority
+    )
+      return false;
     const reply = topic.reply;
     if (event.type === 'message.start') {
       if (
@@ -920,10 +1052,16 @@ export class HermesClient {
   }
 
   #toolEvent(topic, event) {
-    if (event.type === 'message.start') {
-      topic.tools.clear();
+    const reply = topic.reply;
+    if (
+      !reply ||
+      reply.muted ||
+      reply.closed ||
+      reply.admission !== event.admission_id ||
+      reply.authority !== event.authority_epoch ||
+      reply.generation !== event.execution_generation
+    )
       return false;
-    }
     if (event.type !== 'tool.start' && event.type !== 'tool.complete')
       return false;
     const {tool_id: id, name, result} = event.payload ?? {};
@@ -941,19 +1079,47 @@ export class HermesClient {
   }
 
   #observe(topic, event) {
-    this.#discover(topic, event);
     if (event.type === 'session.replay_gap') {
+      if (topic.reply) topic.reply.frozen = true;
       topic.historyRevision = (topic.historyRevision ?? 0) + 1;
       topic.mount = undefined;
       return true;
     }
-    if (event.replay_epoch && Number.isSafeInteger(event.seq)) {
-      if (event.replay_epoch === topic.epoch && event.seq <= topic.sequence)
+    if (!present(event.replay_epoch) || !Number.isSafeInteger(event.seq))
+      return false;
+    if (event.replay_epoch === topic.epoch && event.seq <= topic.sequence)
+      return false;
+    if (
+      topic.epoch &&
+      event.replay_epoch !== topic.epoch &&
+      topic.mount &&
+      !topic.mount.events
+    ) {
+      if (topic.reply) topic.reply.frozen = true;
+      topic.historyRevision = (topic.historyRevision ?? 0) + 1;
+      topic.mount = undefined;
+      return true;
+    }
+    if (topic.epoch && event.replay_epoch !== topic.epoch && topic.reply)
+      topic.reply.frozen = true;
+    topic.epoch = event.replay_epoch;
+    topic.sequence = event.seq;
+    if (event.type === 'message.start' || event.type === 'message.complete') {
+      if (
+        event.authority_epoch !== topic.authority ||
+        !Number.isSafeInteger(event.execution_generation) ||
+        event.execution_generation < topic.generation ||
+        !ADMISSION_ID.test(event.admission_id ?? '')
+      )
         return false;
-      if (topic.epoch && event.replay_epoch !== topic.epoch && topic.reply)
-        topic.reply.frozen = true;
-      topic.epoch = event.replay_epoch;
-      topic.sequence = event.seq;
+      if (
+        event.type === 'message.complete' &&
+        (!topic.reply ||
+          topic.reply.admission !== event.admission_id ||
+          topic.reply.generation !== event.execution_generation)
+      )
+        return false;
+      this.#discover(topic, event);
     }
     const streamed = this.#replyEvent(topic, event);
     if (event.type === 'message.delta' || event.type === 'message.interim')
@@ -961,6 +1127,7 @@ export class HermesClient {
     if (this.#toolEvent(topic, event)) return true;
     switch (event.type) {
       case 'message.start':
+        topic.tools.clear();
         topic.historyRevision = (topic.historyRevision ?? 0) + 1;
         topic.busy = topic.running = true;
         if (Number.isSafeInteger(event.execution_generation))
@@ -1109,6 +1276,7 @@ export class HermesClient {
     if ((saved && !matches) || (cache?.fence && cache.fence !== target))
       cache.invalidate(target);
     else if (matches && saved !== cache.entry) cache.onPreview?.(saved);
+    cache?.onBinding?.(target);
     if (!segments.length)
       return {
         messages: [],
@@ -1148,7 +1316,7 @@ export class HermesClient {
         if (part.rows.length <= remaining) parts[index] = part;
         remaining = Math.max(0, remaining - part.rows.length);
       }
-      const {messages, reply} = await this.#messages(
+      const {messages} = await this.#messages(
         link,
         mounted,
         segment,
@@ -1172,7 +1340,6 @@ export class HermesClient {
           running: active.running,
           fence: target,
           subscription: active.mount?.subscription,
-          reply,
           runningGeneration:
             active.running && Number.isSafeInteger(active.generation)
               ? active.generation
@@ -1410,15 +1577,7 @@ export class HermesClient {
         messages.push(message);
       }
     }
-    const live = current && topic.running && topic.tools.size;
-    if (!live) flushTools();
-    else
-      messages.push({
-        role: 'activity',
-        id: `live:${session_id}`,
-        calls: [...topic.tools.values()],
-        live: true
-      });
+    if (!current || !topic.running) flushTools();
     const receipts = [];
     const applyReceipt = async ([entry, pending]) => {
       const proof = await pending;
@@ -1461,49 +1620,7 @@ export class HermesClient {
       receipts.push([entry, pending]);
     }
     for (const receipt of receipts) await applyReceipt(receipt);
-    const reply = topic.reply;
-    let preview;
-    if (
-      current &&
-      topic.running &&
-      reply &&
-      !reply.closed &&
-      !reply.muted &&
-      reply.generation === topic.generation
-    ) {
-      // Receipts and saved rows remain the only source of files and final text.
-      const admission = topic.admissions.get(reply.admission);
-      const user = messages.findIndex(
-        row =>
-          row.role === 'user' &&
-          (row.id === admission?.user ||
-            row.submissionId === (admission?.submissionId ?? reply.admission))
-      );
-      const saved = new Set(
-        user < 0
-          ? []
-          : messages
-              .slice(user + 1)
-              .filter(row => row.role === 'assistant')
-              .map(row => row.text)
-      );
-      preview = () => {
-        const text = reply.parts
-          .map(previewText)
-          .filter(part => part.trim() && !saved.has(part))
-          .join('\n\n');
-        return text
-          ? {
-              id: reply.id,
-              role: 'assistant',
-              text,
-              files: [],
-              provisional: true
-            }
-          : null;
-      };
-    }
-    return {messages, reply: preview};
+    return {messages};
   }
 
   async #proof(link, session_id, admission_id, entry, signal) {
@@ -1560,7 +1677,14 @@ export class HermesClient {
     return (entry.proof = proof);
   }
 
-  async send(id, text, submissionId, fence, attachments, {guard, onSubmit}) {
+  async send(
+    id,
+    text,
+    submissionId,
+    fence,
+    attachments,
+    {guard, ack, onInitialize, onSubmit}
+  ) {
     let link, topic, uploads;
     try {
       link = await this.#connected();
@@ -1590,23 +1714,13 @@ export class HermesClient {
           expected_target: fence
         });
         fence = initialized.target;
+        if (!LOCAL_SESSION.test(fence))
+          throw new Error('Invalid initialized binding.');
+        onInitialize(fence);
       }
       topic = await this.#mount(link, fence, id);
-      if (guard) {
-        const state = await this.#call(link, 'session.resume', {
-          session_id: fence,
-          omit_messages: true
-        });
-        if (
-          state.session_id !== fence ||
-          state.running !== false ||
-          !Array.isArray(state.pending) ||
-          state.pending.some(row => row.status !== 'terminal')
-        )
-          throw new Error('Topic is no longer idle.');
-        if (topic.busy || !guard.canSubmit(fence))
-          throw new Error('Send no longer current.');
-      }
+      if (topic.busy || !guard.canSubmit(fence))
+        throw new Error('Send no longer current.');
       link.abort.signal.throwIfAborted();
     } catch (error) {
       error.notSubmitted = true;
@@ -1620,14 +1734,20 @@ export class HermesClient {
     );
     let receipt;
     try {
-      receipt = await this.#call(link, 'prompt.submit', {
-        session_id,
-        topic_id: id,
-        expected_target: fence,
-        text,
-        submission_id: submissionId,
-        ...uploads
-      });
+      receipt = await this.#call(
+        link,
+        'prompt.submit',
+        {
+          session_id,
+          topic_id: id,
+          expected_target: fence,
+          require_idle: true,
+          text,
+          submission_id: submissionId,
+          ...uploads
+        },
+        ack
+      );
     } catch (error) {
       if (
         error.reason === 'topic_model_unavailable' ||
@@ -1659,7 +1779,8 @@ export class HermesClient {
       throw new Error('Hermes receipt destination mismatch.');
     }
     remember(topic, receipt.admission_id, submissionId);
-    return true;
+    this.#onReply?.(id);
+    return receipt.admission_id;
   }
 
   async steer(id, fence, generation, text) {
@@ -1685,11 +1806,15 @@ export class HermesClient {
     return true;
   }
 
-  async stop(id, fence) {
+  async stop(id, fence, generation) {
     const link = await this.#connected();
     const topic = await this.#mount(link, fence, id);
-    if (!topic.running) return;
-    const generation = topic.generation;
+    if (
+      !topic.running ||
+      topic.generation !== generation ||
+      (topic.reply?.closed && topic.reply.generation === generation)
+    )
+      throw new Error('This reply is no longer running.');
     await this.#call(link, 'session.interrupt', {
       session_id: topic.target,
       execution_generation: generation,

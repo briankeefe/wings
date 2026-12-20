@@ -45,6 +45,8 @@ SUITES += (
     'topic-cache',
     'persistent-topic-cache',
     'live-reply',
+    'weak-link-delivery',
+    'background-outbox',
     'fast-switch-unread',
     'pwa-manifest',
     'topic-filter',
@@ -425,7 +427,10 @@ for path, colors in zip(sys.argv[1:], (
                         reply = (
                             'Earlier observations.\n\n' + 'An older field note.\n' * 40
                         )
-                live = suite == 'live-reply' and 'field notes' in last_user
+                live = (
+                    suite in ('live-reply', 'weak-link-delivery')
+                    and 'field notes' in last_user
+                )
                 if live:
                     chunks = [
                         '**Field notes**\n\nThe first survey team checked in. 🧭',
@@ -831,7 +836,12 @@ server.run()'''
                                 'INSERT INTO segments VALUES (?,?,?)',
                                 (id, f'local-{i:064x}', time.time()),
                             )
-            if suite in ('keyboard', 'topic-running', 'topic-filter'):
+            if suite in (
+                'keyboard',
+                'topic-running',
+                'topic-filter',
+                'background-outbox',
+            ):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
                     registry.execute(
                         "INSERT INTO scheduled_unread(topic,event,stamp,seen) "
@@ -841,7 +851,7 @@ server.run()'''
                             time.time(),
                         ),
                     )
-                    if suite in ('keyboard', 'topic-filter'):
+                    if suite in ('keyboard', 'topic-filter', 'background-outbox'):
                         registry.executemany(
                             "INSERT INTO topics(id,title,name_source,recent,empty_target) VALUES (?,?,'custom',?,?)",
                             [
