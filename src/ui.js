@@ -637,6 +637,7 @@ useOfflineNote.onclick = async () => {
     return true;
   });
   if (moved) {
+    tabOnlyTopics.delete(id);
     draftVersions.set(id, version);
     drafts.set(id, {value, fence: 'offline', images: []});
     markDraft(id);
@@ -2968,14 +2969,13 @@ $('#account').addEventListener('submit', async event => {
   HTMLFormElement.prototype.submit.call(form);
 });
 accountEvents.onmessage = ({data}) => {
-  // A peer must not reconnect using still-valid cookies while sign-out
-  // is waiting for another writer to release the device lock.
-  if (data === 'signing-out' || data === 'signed-out')
-    suspended = data === 'signing-out';
+  // Never probe the still-valid session while the logout POST is in flight.
+  if (data === 'signing-out' || data === 'signed-out') suspended = true;
   else if (data !== 'identity-changed' || !account) return;
   invalidateAccount(false);
   setUnreadBadge(0);
   disconnected();
+  if (data === 'signed-out') location.replace('/login');
 };
 window.addEventListener('focus', () => {
   if (phase === 'disconnected') void connect();

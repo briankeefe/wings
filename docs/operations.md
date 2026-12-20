@@ -204,12 +204,13 @@ remain tab-only. Web Locks serialize writes with opt-out and sign-out.
 On reload, an interrupted edit or clear is applied only if the same recovery
 setting and draft revision are still current. A new draft can repeat the
 text of a pending Send. A failed earlier Send stays separately recoverable.
-If two tabs wrote independent drafts before sharing the same device record,
-the old tab keeps its own copy separate. Reloading that tab after clearing
-its local edit reveals the shared copy. If a save fails, copy the text before
-leaving. Turning recovery off removes the shared copies, not open tab drafts.
-Sign-out pauses peer reconnects while device copies are erased. Detected
-sign-in loss and identity or profile changes also revoke recovery.
+If another tab enables recovery and saves a draft for a topic you edited
+independently, your tab keeps its own text. Clear the local edit and reload
+to see the device copy. If a save fails, copy the text before leaving.
+Turning recovery off removes shared copies, not open tab drafts. During
+sign-out, peer tabs stop reconnecting and go directly to sign-in after
+erasure. Detected sign-in loss and identity or profile changes also revoke
+recovery.
 
 Opt in online first. The service worker handles failed navigations to `/` and
 `/index.html` without a query string. It generates a blank writing page, not

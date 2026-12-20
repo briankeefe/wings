@@ -321,6 +321,9 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   const c = 'Unassigned note destination';
   await createTopic(page, c);
   const cUrl = page.url();
+  const notePeer = await context.newPage();
+  await notePeer.goto(cUrl);
+  await status(notePeer, 'Ready');
   await toggleRecovery(true);
   await open(a);
   await eventually(
@@ -340,6 +343,25 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await peer.reload();
   await status(peer, 'Ready');
   assert.equal(await draft(peer).inputValue(), textA);
+  // A transferred note owns its device revision even if this tab previously
+  // kept an independent edit of the same topic.
+  await draft(notePeer).fill(independent);
+  await open(c);
+  await message.fill(textB);
+  await eventually(
+    async () => (await device()).rows.some(row => row[2] === textB),
+    'Both tabs have a draft for the destination'
+  );
+  await notePeer.reload();
+  await status(notePeer, 'Ready');
+  assert.equal(await draft(notePeer).inputValue(), independent);
+  await draft(notePeer).fill('');
+  await message.fill('');
+  await eventually(
+    async () => (await device()).rows.length === 1,
+    'Both drafts cleared'
+  );
+  await open(a);
   await peer.close();
   if (phone) await page.locator('#topics-back').click();
   const row = button(page, a);
@@ -431,9 +453,15 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await cold.goto(aUrl);
   const editor = tab => tab.getByRole('textbox', {name: 'New offline note'});
   assert.equal(await editor(cold).inputValue(), '');
-  await editor(cold).fill(note);
+  const firstNote = 'Note moved after the tab conflict';
+  await editor(cold).fill(firstNote);
   await cold.getByText(/Saved on this device/).waitFor();
   await cold.close();
+  const another = await context.newPage();
+  await another.goto(cUrl);
+  await editor(another).fill(note);
+  await another.getByText(/Saved on this device/).waitFor();
+  await another.close();
   await page.goto(cUrl);
   assert.equal(await editor(page).inputValue(), '');
   assert.doesNotMatch(
@@ -444,6 +472,19 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await screenshot('offline-editor');
   await context.unroute(`${origin}/`, disconnectWorker);
   await context.setOffline(false);
+  await status(notePeer, 'Ready');
+  await button(notePeer, 'Review offline note here').click();
+  await button(notePeer, 'Use draft in this context').waitFor();
+  assert.equal(await draft(notePeer).inputValue(), firstNote);
+  await draft(notePeer).fill('');
+  await eventually(
+    async () => !(await device()).rows.some(row => row[2] === firstNote),
+    'Clearing the imported note removed its device revision'
+  );
+  await notePeer.reload();
+  await status(notePeer, 'Ready');
+  assert.equal(await draft(notePeer).inputValue(), '');
+  await notePeer.close();
   await button(page, 'Reconnect').click();
   await status(page, 'Ready');
   assert.equal(await message.inputValue(), '');
@@ -655,6 +696,13 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   writer.on('request', request => {
     if (request.url().endsWith('/api/auth/me')) peerAuthChecks++;
   });
+  let logoutPending = false;
+  const allowLogout = Promise.withResolvers();
+  await context.route('**/auth/logout', async route => {
+    logoutPending = true;
+    await allowLogout.promise;
+    await route.continue();
+  });
   if (phone) await page.locator('#topics-back').click();
   await button(page, 'App settings').click();
   await withWriter(writer, async () => {
@@ -672,9 +720,23 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
       null
     );
   });
+  try {
+    await eventually(() => logoutPending, 'Held the logout POST');
+    await writer.bringToFront();
+    await writer.waitForURL(`${origin}/login**`, {timeout: 5000});
+    assert.equal(peerAuthChecks, 0, 'No reauthentication with the old cookie');
+    assert.equal(
+      (await context.request.get(`${origin}/api/auth/me`)).status(),
+      200
+    );
+  } finally {
+    allowLogout.resolve();
+  }
   await page.waitForURL(`${origin}/login**`);
-  await writer.clock.runFor(5000);
-  await writer.waitForURL(`${origin}/login**`);
+  assert.equal(
+    (await context.request.get(`${origin}/api/auth/me`)).status(),
+    401
+  );
   assert.equal(
     await writer.evaluate(k => sessionStorage.getItem(k), key),
     null
