@@ -565,10 +565,66 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await page.bringToFront();
   await leave();
   await settings();
+  const beforeLogout = await recentHistoryRecords(page);
+  const stamp = beforeLogout.find(record => record.generation)?.generation;
+  assert.ok(stamp && beforeLogout.some(record => record.preview?.length));
+  const holder = await context.newPage();
+  await holder.route(`${origin}/history-lock-fixture`, route =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<title>History lock fixture</title>'
+    })
+  );
+  await holder.goto(`${origin}/history-lock-fixture`);
+  await holder.evaluate(
+    () =>
+      new Promise((resolve, reject) => {
+        const open = indexedDB.open('channels.recent-history.v1');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('history', 'readwrite');
+          const store = tx.objectStore('history');
+          let release = false;
+          window.releaseHistoryLock = () => {
+            release = true;
+            return window.historyLockDone;
+          };
+          window.historyLockDone = new Promise((done, fail) => {
+            tx.oncomplete = () => {
+              db.close();
+              done();
+            };
+            tx.onabort = () => {
+              db.close();
+              fail(tx.error);
+            };
+          });
+          function tick() {
+            resolve();
+            if (!release) store.get('').onsuccess = tick;
+          }
+          store.get('').onsuccess = tick;
+        };
+      })
+  );
+  await page.bringToFront();
+  const logoutStarted = performance.now();
   await button(page, 'Sign out').click();
-  await page.waitForURL('**/login**');
+  await page.waitForURL('**/login**', {timeout: 4000});
+  const logoutNavigationMs = Math.round(performance.now() - logoutStarted);
   await peer.waitForURL('**/login**');
   assert.equal(await peer.locator('#thread article').count(), 0);
+  // The lock was still held through both login navigations, so the logout
+  // tab could not have deleted the contents before leaving the document.
+  const lockReleased = performance.now();
+  await holder.evaluate(() => window.releaseHistoryLock());
+  await eventually(
+    async () => (await recentHistoryRecords(holder)).length === 0,
+    'Queued purge removed raw records after navigation, before another login'
+  );
+  const logoutPurgeMs = Math.round(performance.now() - lockReleased);
+  await holder.close();
   assert.deepEqual(
     await recentHistoryRecords(page),
     [],
@@ -599,6 +655,26 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     diskEntry,
     'Re-authenticated history was saved before deletion'
   );
+  const afterLogout = await recentHistoryRecords(page);
+  assert.notEqual(
+    afterLogout.find(record => record.generation)?.generation,
+    stamp
+  );
+  await page.evaluate(async stamp => {
+    const worker = (
+      await navigator.serviceWorker.getRegistration('/recent-history-worker.js')
+    ).active;
+    const channel = new MessageChannel();
+    await new Promise(resolve => {
+      channel.port1.onmessage = resolve;
+      worker.postMessage(stamp, [channel.port2]);
+    });
+    channel.port1.close();
+  }, stamp);
+  assert.ok(
+    await diskEntry(),
+    'A delayed old purge cannot erase the new generation'
+  );
   await openTopicSettings();
   await button(page, 'Delete topic').click();
   await button(page, 'Confirm').click();
@@ -626,6 +702,8 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     append,
     reload,
     latestPositionShift,
-    receiptLatencyMs
+    receiptLatencyMs,
+    logoutNavigationMs,
+    logoutPurgeMs
   };
 });

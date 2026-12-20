@@ -160,12 +160,16 @@ Only foreground reads and the existing bounded background queue fill it. It
 does not sweep all topics at startup. Quota, private browsing restrictions, and
 blocked storage can leave a topic cold; they do not block normal chat.
 
-Sign-out and detected auth loss immediately fence the origin's saved history
-and clear it when storage is available. An account or profile change discards
-the former scope. Revoked topics, deletion, and history binding changes discard
-their entries. Wings removes the former localStorage transcript without reading
-it on upgrade. IndexedDB stores no media, tool payloads, hidden instructions,
-or unsaved outgoing messages.
+Sign-out and detected auth loss immediately fence the origin's saved history.
+A dedicated service worker removes only the revoked generation, even if it is
+waiting on IndexedDB when the page navigates. Navigation waits at most 500 ms
+for cleanup. Persistence requires an active cleanup worker; if the browser
+denies storage access or terminates pending work, physical deletion is best
+effort and the next authorized scope discards the fenced records. Account or
+profile changes discard the former scope; revoked topics, deletion, and
+history binding changes discard their entries. Wings removes the former
+localStorage transcript without reading it on upgrade. IndexedDB stores no
+media, tool payloads, hidden instructions, or unsaved outgoing messages.
 
 The separate hot memory cache still holds up to eight topics, 300 projected rows
 and 256 KiB per topic, with a 2 MiB total budget. If a complete text-only segment

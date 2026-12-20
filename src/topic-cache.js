@@ -53,6 +53,7 @@ export function pruneTopicCache(scope, keep) {
 }
 
 const database = 'channels.recent-history.v1';
+const cleanupPath = '/recent-history-worker.js';
 const generationKey = 'channels.recent-history.generation';
 const diskTopicBudget = 128 * 1024;
 const diskBudget = 8 * 1024 * 1024;
@@ -60,6 +61,7 @@ const diskTopicLimit = 256;
 const diskWait = 500;
 const encoder = new TextEncoder();
 let opening;
+let cleanupWorker;
 
 function generation() {
   try {
@@ -70,23 +72,12 @@ function generation() {
 }
 
 function openDatabase() {
-  return (opening ??= new Promise((resolve, reject) => {
+  return (opening ??= new Promise(resolve => {
     const request = indexedDB.open(database, 1);
-    let expired = false;
-    const fail = () => {
-      expired = true;
-      reject(new Error('Storage unavailable'));
-    };
-    const timer = setTimeout(fail, diskWait);
-    request.onblocked = request.onerror = () => {
-      clearTimeout(timer);
-      fail();
-    };
+    request.onerror = () => resolve();
     request.onupgradeneeded = () => request.result.createObjectStore('history');
     request.onsuccess = () => {
-      clearTimeout(timer);
       const db = request.result;
-      if (expired) return db.close();
       db.onversionchange = () => {
         db.close();
         opening = undefined;
@@ -96,16 +87,56 @@ function openDatabase() {
   }).catch(() => undefined));
 }
 
+function bounded(pending) {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, diskWait);
+    const finish = value => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    pending.then(finish, () => finish());
+  });
+}
+
+function historyWorker() {
+  return (cleanupWorker ??= (async () => {
+    const workers = navigator.serviceWorker;
+    if (!workers) return;
+    const scope = new URL(cleanupPath, location.origin).href;
+    let registration = await workers.getRegistration(scope);
+    if (registration?.scope !== scope)
+      registration = await workers.register(cleanupPath, {
+        scope,
+        type: 'module'
+      });
+    if (registration.active?.state === 'activated') return registration.active;
+    const worker =
+      registration.installing ?? registration.waiting ?? registration.active;
+    if (!worker) return;
+    return new Promise(resolve => {
+      function ready() {
+        if (worker.state !== 'activated' && worker.state !== 'redundant')
+          return;
+        worker.removeEventListener('statechange', ready);
+        resolve(worker.state === 'activated' ? worker : undefined);
+      }
+      worker.addEventListener('statechange', ready);
+      ready();
+    });
+  })().catch(() => undefined));
+}
+
 // All checks and mutations share one store transaction across tabs. The index
 // accounts for storage without ever reading every topic's transcript.
-async function transaction(mode, run) {
-  const db = await openDatabase();
+async function transaction(mode, cleanup, run) {
+  const pending = openDatabase();
+  const db = await (cleanup ? pending : bounded(pending));
   if (!db) return;
   return new Promise(resolve => {
     let tx, timer, result;
     try {
       tx = db.transaction('history', mode);
-      timer = setTimeout(() => tx.abort(), diskWait);
+      if (!cleanup) timer = setTimeout(() => tx.abort(), diskWait);
       // Quota aborts and blocked storage are cache misses, never app errors.
       tx.onabort = () => {
         clearTimeout(timer);
@@ -215,19 +246,39 @@ function restoreParts(entry) {
   return entry;
 }
 
-export function clearRecentHistory() {
-  // Fence reads immediately, even if a clear transaction cannot run before
-  // navigation or the browser won't open the database in this tab.
+// Called in an extendable worker event so contention cannot outlive cleanup
+// merely because the signing-out document navigated away.
+export function eraseRecentHistory(stamp) {
+  return transaction('readwrite', true, (store, index) => {
+    if (index?.generation === stamp) store.clear();
+  });
+}
+
+export async function clearRecentHistory() {
   const stamp = generation();
   try {
     localStorage.removeItem(generationKey);
   } catch {}
-  return transaction('readwrite', (store, index) => {
-    if (index && (!generation() || index.generation === stamp)) store.clear();
-  });
+  if (!stamp) return;
+  const channel = new MessageChannel();
+  try {
+    await bounded(
+      historyWorker().then(worker => {
+        if (!worker) return eraseRecentHistory(stamp);
+        return new Promise(resolve => {
+          channel.port1.onmessage = resolve;
+          worker.postMessage(stamp, [channel.port2]);
+        });
+      })
+    );
+  } finally {
+    channel.port1.close();
+  }
 }
 
 export async function openRecentHistory(scope, signal, onReplace) {
+  // Do not create persistent records without an active logout cleanup worker.
+  if (!(await bounded(historyWorker())) || signal.aborted) return;
   let stamp = generation();
   if (stamp === undefined) {
     try {
@@ -237,7 +288,7 @@ export async function openRecentHistory(scope, signal, onReplace) {
   }
   if (stamp === undefined) return;
   const active = () => !signal.aborted && generation() === stamp;
-  const opened = await transaction('readwrite', (store, index, done) => {
+  const claim = transaction('readwrite', true, (store, index, done) => {
     if (!active()) return;
     if (index?.scope === scope && index.generation === stamp) {
       done({lease: index.lease});
@@ -251,16 +302,25 @@ export async function openRecentHistory(scope, signal, onReplace) {
     );
     done({lease, replaced: index?.generation === stamp});
   });
+  const opened = await bounded(
+    claim.then(result => {
+      if (result?.replaced && active()) onReplace();
+      return result;
+    })
+  );
   if (!opened || !active()) return;
-  if (opened.replaced) onReplace();
 
-  const use = (mode, run) =>
-    transaction(mode, (store, index, done) => {
-      if (active() && index?.lease === opened.lease) run(store, index, done);
+  const use = (mode, cleanup, run) =>
+    transaction(mode, cleanup, (store, index, done) => {
+      if (
+        (cleanup ? generation() === stamp : active()) &&
+        index?.lease === opened.lease
+      )
+        run(store, index, done);
     });
   return {
     prune(keep, invalidate = false) {
-      return use('readwrite', (store, index) => {
+      return use('readwrite', true, (store, index) => {
         const entries = index.entries.filter(record => {
           if (keep(record.id, record)) return true;
           store.delete(record.id);
@@ -273,7 +333,7 @@ export async function openRecentHistory(scope, signal, onReplace) {
       });
     },
     async read(id, includeEntry) {
-      const held = await use('readonly', (store, index, done) => {
+      const held = await use('readonly', false, (store, index, done) => {
         const {revision} = index;
         const version = index.entries.find(record => record.id === id)?.version;
         if (!includeEntry || version === undefined) {
@@ -291,7 +351,7 @@ export async function openRecentHistory(scope, signal, onReplace) {
         held.entry = undefined;
       }
       const update = (history, invalidate) =>
-        use('readwrite', (store, index, done) => {
+        use('readwrite', invalidate, (store, index, done) => {
           const previous = index.entries.findIndex(record => record.id === id);
           if (
             !invalidate &&
