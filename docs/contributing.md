@@ -84,6 +84,13 @@ position and controls, and delays eight real receipts to check that at most
 four are in flight. The suite also covers legacy storage purge, appends,
 rewrites, reconnect, account and profile changes, deletion, and sign-out.
 
+Use `--suite persistent-topic-cache` to close the signed-in page and open a new
+one with the same origin storage. On phone and desktop it holds stock auth,
+binding, and transcript replies; checks retention after opening eleven topics,
+the 60-message limit, hidden-input omission, and read-only rendering; and
+records first render, transcript and resume traffic, unchanged cursors, appended
+rows, reset, and quota refusal.
+
 Use `--suite accepted-history` to hold real history replies during an idle
 refresh. It checks that explicit Send appears immediately, submits once after
 validation, and restores the draft if validation fails. It also checks offline

@@ -43,6 +43,7 @@ SUITES += (
     'background-work',
     'internal-transcript',
     'topic-cache',
+    'persistent-topic-cache',
     'live-reply',
     'fast-switch-unread',
     'pwa-manifest',
@@ -692,11 +693,17 @@ server.run()'''
                 env={**stock_env, 'PYTHONPATH': str(hermes)},
                 check=True,
             )
-        if suite == 'topic-cache':
+        if suite in ('topic-cache', 'persistent-topic-cache'):
             session_id = 'local-' + '9' * 64
             cache_env = {**stock_env, 'PYTHONPATH': str(hermes)}
             subprocess.run(
-                [python, '-B', str(HERE / 'topic-cache.seed.py'), session_id, 'seed'],
+                [
+                    python,
+                    '-B',
+                    str(HERE / 'topic-cache.seed.py'),
+                    session_id,
+                    'seed' if suite == 'topic-cache' else 'persistent',
+                ],
                 cwd=hermes,
                 env=cache_env,
                 check=True,
@@ -792,7 +799,11 @@ server.run()'''
                 (profile / 'channel_directory.json').write_text(
                     '{"platforms":{"telegram":[]}}'
                 )
-            if suite in ('internal-transcript', 'topic-cache'):
+            if suite in (
+                'internal-transcript',
+                'topic-cache',
+                'persistent-topic-cache',
+            ):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
                     registry.execute(
                         'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
@@ -804,6 +815,22 @@ server.run()'''
                             'SELECT id,?,?,0 FROM topics WHERE thread=8',
                             ('reply:230', time.time()),
                         )
+                    if suite == 'persistent-topic-cache':
+                        for i in range(1, 11):
+                            id = f'topic-{i:032x}'
+                            registry.execute(
+                                "INSERT INTO topics(id,title,name_source,recent,empty_target) VALUES (?,?,'custom',?,?)",
+                                (
+                                    id,
+                                    f'Fixture topic {i}',
+                                    1700001000 - i,
+                                    f'empty-{i:032x}',
+                                ),
+                            )
+                            registry.execute(
+                                'INSERT INTO segments VALUES (?,?,?)',
+                                (id, f'local-{i:064x}', time.time()),
+                            )
             if suite in ('keyboard', 'topic-running', 'topic-filter'):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
                     registry.execute(
@@ -841,7 +868,7 @@ server.run()'''
             }
             if suite in ('topic-delete', 'internal-transcript'):
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
-            if suite == 'topic-cache':
+            if suite in ('topic-cache', 'persistent-topic-cache'):
                 browser_env.update(
                     CHANNELS_CACHE_PROFILE=str(profile),
                     CHANNELS_CACHE_PYTHON=str(python),

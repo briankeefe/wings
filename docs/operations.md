@@ -146,22 +146,39 @@ Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local sessi
 
 ### Recent topic history
 
-Wings keeps up to 60 recent saved entries per topic in the open page's memory.
-A warm open can paint text from a previously verified binding immediately when
-the last signed-in topic list still matches it under the same origin, account,
-and Hermes profile. The preview cannot show media or mark a message read.
-Opening still verifies the binding and transcript with Hermes; a mismatch or
-reset discards the preview. Sign-out, account or profile changes, and topic
-deletion clear the relevant cache. A full reload starts cold. On upgrade, Wings
-removes the former browser storage entry without reading it.
+Wings automatically stores up to 60 recent saved text messages per registered
+topic in this browser's IndexedDB. Closing the app does not clear them. A fresh
+page checks sign-in, origin, account, Hermes profile, the authorized topic list,
+and the topic's exact segment binding before rendering the saved text. This is
+not offline transcript access. While history is being verified, the preview
+cannot load media, run message actions, or mark an unread reply as read.
 
-The cache holds up to eight topics, at most 300 projected rows and 256 KiB of
-serialized history per topic, with a 2 MiB total budget. Stock Hermes's forward
-transcript cursor confirms whether a complete cached segment is unchanged or
-returns only its appended rows. Oversize segments still reread history: a
-newest-first cursor can page backward but cannot validate a saved tail. Opening
-a topic still makes a stock resume request when a subscription must be mounted;
-that response may include its own archive for attachment reconciliation.
+IndexedDB retains up to 128 KiB of serialized UTF-8 data per topic and 8 MiB
+total, capped at 256 topic records. It trims the oldest text in a topic first
+and evicts the least recently validated and saved topics when over budget.
+Only foreground reads and the existing bounded background queue fill it. It
+does not sweep all topics at startup. Quota, private browsing restrictions, and
+blocked storage can leave a topic cold; they do not block normal chat.
+
+Sign-out and detected auth loss immediately fence the origin's saved history.
+A dedicated service worker removes only the revoked generation, even if it is
+waiting on IndexedDB when the page navigates. Navigation waits at most 500 ms
+for cleanup. Persistence requires an active cleanup worker; if the browser
+denies storage access or terminates pending work, physical deletion is best
+effort and the next authorized scope discards the fenced records. Account or
+profile changes discard the former scope; revoked topics, deletion, and
+history binding changes discard their entries. Wings removes the former
+localStorage transcript without reading it on upgrade. IndexedDB stores no
+media, tool payloads, hidden instructions, or unsaved outgoing messages.
+
+The separate hot memory cache still holds up to eight topics, 300 projected rows
+and 256 KiB per topic, with a 2 MiB total budget. If a complete text-only segment
+fits in the saved disk window, stock Hermes's forward transcript cursor
+validates it and returns only appended rows. A cursor reset rereads the segment.
+Oversize segments or those that need tool/media projection still reread their
+history, including older pages; a newest-first cursor cannot validate a saved
+tail as a complete prefix. Mounting a stock subscription still uses resume,
+whose reply may include raw archive rows for exact attachment reconciliation.
 Prefetch does not mark topics read or authorize sending. An explicit Send can
 wait in the open page during a transient connection or history check; it cannot
 submit until Wings verifies the same signed-in account and idle topic binding.

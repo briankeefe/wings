@@ -28,6 +28,30 @@ export const status = (page, text) =>
     `Expected conversation status: ${text}`
   );
 
+export function recentHistoryRecords(page) {
+  return page.evaluate(async () => {
+    const name = 'channels.recent-history.v1';
+    if (!(await indexedDB.databases()).some(db => db.name === name)) return [];
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open(name);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('history');
+        const rows = tx.objectStore('history').getAll();
+        tx.oncomplete = () => {
+          db.close();
+          resolve(rows.result);
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error);
+        };
+      };
+    });
+  });
+}
+
 export async function trackMessageArrivals(page) {
   await page.addInitScript(() => {
     const animate = Element.prototype.animate;

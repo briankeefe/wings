@@ -174,29 +174,33 @@ async function copyText(value, status) {
   }
 }
 
-function replyProse(text) {
+function replyProse(text, cached) {
   const prose = node('div', 'reply-copy');
   prose.innerHTML = renderReplyMarkdown(text);
+  if (cached)
+    for (const link of prose.querySelectorAll('a[href]'))
+      link.removeAttribute('href');
   for (const code of prose.querySelectorAll('pre > code')) {
     const pre = code.parentElement;
     const language = code.className.startsWith('language-')
       ? code.className.slice(9)
       : '';
     const bar = node('div', 'reply-code-bar');
-    const status = node('span', 'reply-code-status');
-    status.setAttribute('role', 'status');
-    const copy = button('reply-code-copy', 'Copy', () =>
-      copyText(code.textContent, status)
-    );
     bar.append(
       node(
         'span',
         'reply-code-language',
         /^(?:sh|bash|shell)$/i.test(language) ? 'Shell' : language || 'Text'
-      ),
-      status,
-      copy
+      )
     );
+    if (!cached) {
+      const status = node('span', 'reply-code-status');
+      status.setAttribute('role', 'status');
+      const copy = button('reply-code-copy', 'Copy', () =>
+        copyText(code.textContent, status)
+      );
+      bar.append(status, copy);
+    }
     const block = node('div', 'reply-code');
     pre.replaceWith(block);
     block.append(bar, pre);
@@ -516,7 +520,7 @@ function insertMessageBody(article, message, before = null) {
   if (message.text)
     article.insertBefore(
       message.role === 'assistant'
-        ? replyProse(message.text)
+        ? replyProse(message.text, message.cached)
         : node('p', '', message.text),
       before
     );

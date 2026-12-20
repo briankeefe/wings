@@ -19,6 +19,8 @@ import {clearPreviews, loadPushSettings} from './push-settings.js';
 import {
   cachedTopicHistory,
   clearMemoryHistory,
+  clearRecentHistory,
+  openRecentHistory,
   pruneTopicCache,
   purgeLegacyTopicCache,
   rememberTopicHistory
@@ -530,6 +532,16 @@ function cachedMessages(view) {
     files: [],
     cached: true
   }));
+}
+
+function showCachedHistory(view, entry) {
+  view.cachedHistory = entry;
+  const pending = pendingMessages.get(view.id);
+  renderMessages(
+    cachedMessages(view),
+    false,
+    pending?.fence === entry.target ? pending : undefined
+  );
 }
 
 function renderWithoutPending(view) {
@@ -1157,15 +1169,8 @@ function showRoute(id, focus = false, scheduled) {
       scheduled === undefined &&
       entry?.preview.length &&
       entry.target === topic.historyTarget
-    ) {
-      current.cachedHistory = entry;
-      const pending = pendingMessages.get(id);
-      renderMessages(
-        cachedMessages(current),
-        false,
-        pending?.fence === entry.target ? pending : undefined
-      );
-    }
+    )
+      showCachedHistory(current, entry);
     showDraft(id);
   } else {
     draft.value = '';
@@ -1319,12 +1324,12 @@ async function refreshTopics() {
       topics = new Map(listing.map(topic => [String(topic.id), topic]));
       syncUnreadBadge(listing);
       topicsNote = '';
+      updateHistoryQueue(owner, previous);
       if (!backPending)
         applyLocation(Boolean(current && !topics.has(current.id)));
       renderTopics();
       if (current?.topic.unread && current.topic.unread !== previousUnread)
         refreshCurrent();
-      updateHistoryQueue(owner, previous);
     }
   } catch (error) {
     if (connection === owner) {
@@ -1363,7 +1368,7 @@ function updateHistoryQueue(owner, previous) {
       changed.push(topic);
   }
   if (bindingsChanged)
-    pruneTopicCache(cacheScope, (id, entry) => {
+    pruneHistory((id, entry) => {
       const topic = topics.get(id);
       return topic && entry.target === topic.historyTarget;
     });
@@ -1379,6 +1384,13 @@ function updateHistoryQueue(owner, previous) {
     .filter(id => id !== current?.id && topics.has(id))
     .slice(0, warmLimit);
 }
+
+function pruneHistory(keep, invalidate = false) {
+  pruneTopicCache(cacheScope, keep);
+  void connection?.recent?.then(cache => cache?.prune(keep, invalidate));
+}
+
+const discardHistory = id => pruneHistory(cachedId => cachedId !== id, true);
 
 function canWarm(owner) {
   return (
@@ -1430,15 +1442,19 @@ async function warmHistory(owner) {
   const canRead = () => canWarm(owner) && unchanged();
   owner.warming = true;
   try {
-    const history = await owner.client.prefetchTopic(
-      id,
-      topic.historyTarget,
-      entry,
-      canRead
-    );
-    if (history && canRead()) rememberTopicHistory(scope, id, history);
-    else if (history === null && canRead())
-      pruneTopicCache(scope, cachedId => cachedId !== id);
+    const disk = await owner.recent?.then(cache => cache?.read(id, !entry));
+    const history = canRead()
+      ? await owner.client.prefetchTopic(
+          id,
+          topic.historyTarget,
+          entry ?? disk?.entry,
+          canRead
+        )
+      : undefined;
+    if (history && canRead()) {
+      void disk?.save(history);
+      rememberTopicHistory(scope, id, history);
+    } else if (history === null && canRead()) discardHistory(id);
     if (!canWarm(owner) && unchanged() && !owner.warmQueue.includes(id)) {
       owner.warmQueue.unshift(id);
       owner.warmQueue.length = Math.min(owner.warmQueue.length, warmLimit);
@@ -1450,7 +1466,7 @@ async function warmHistory(owner) {
         error.reason
       )
     )
-      pruneTopicCache(scope, cachedId => cachedId !== id);
+      discardHistory(id);
   } finally {
     owner.warming = false;
     scheduleHistory(owner);
@@ -1466,9 +1482,10 @@ function refreshCurrent() {
   void readCurrent(connection);
 }
 
-function invalidateTopicHistory(view, nextTarget) {
+function invalidateTopicHistory(view, nextTarget, prune = true) {
   view.finishSendCheck?.();
-  pruneTopicCache(cacheScope, id => id !== view.id);
+  if (prune) discardHistory(view.id);
+  else pruneTopicCache(cacheScope, id => id !== view.id);
   if (!view.cachedHistory && !view.snapshot) return;
   // Initialization changes the empty fence without replacing rendered history.
   if (
@@ -1501,21 +1518,43 @@ async function readCurrent(owner) {
     target.topic.historyTarget === listedTarget ||
     target.topic.historyTarget === snapshot.fence;
   target.dirty = false;
+  const entry = cachedTopicHistory(scope, target.id);
+  let disk = owner.recent?.then(cache => cache?.read(target.id, !entry));
   try {
     const snapshot = await owner.client.openTopic(
       target.id,
       {
-        entry: cachedTopicHistory(scope, target.id),
+        entry,
+        async restore() {
+          const held = await disk;
+          if (ownsRead()) return held?.entry;
+        },
+        onPreview(saved) {
+          if (
+            !ownsRead() ||
+            target.snapshot ||
+            target.scheduled !== undefined ||
+            !saved.preview.length ||
+            target.topic.historyTarget !== saved.target
+          )
+            return;
+          showCachedHistory(target, saved);
+          controls();
+        },
         fence: composerFence(target),
         invalidate(nextTarget, segment) {
           if (!ownsRead()) return;
+          disk = disk?.then(async held => {
+            await held?.invalidate();
+            return held;
+          });
           if (
             target.snapshot?.partial &&
             segment &&
             segment !== target.snapshot.fence
           )
             pruneTopicCache(scope, id => id !== target.id);
-          else invalidateTopicHistory(target, nextTarget);
+          else invalidateTopicHistory(target, nextTarget, false);
         }
       },
       signal,
@@ -1565,7 +1604,13 @@ async function readCurrent(owner) {
     }
     // A notification landing needs a settled snapshot before painting its target.
     if (target.scheduled === undefined || target.fresh) {
-      if (history) rememberTopicHistory(scope, target.id, history);
+      if (history) {
+        if (target.fresh)
+          void disk?.then(held => {
+            if (ownsRead()) return held?.save(history);
+          });
+        rememberTopicHistory(scope, target.id, history);
+      }
       // A new connection or a replay-gap remount catches up history without motion.
       renderTopicMessages(
         target,
@@ -1759,10 +1804,12 @@ function disconnected() {
   }, retryDelay);
   retryDelay = Math.min(30000, retryDelay * 2);
 }
-function invalidateAccount() {
+function invalidateAccount(clearDisk = true) {
+  const cleared = clearDisk && clearRecentHistory();
   clearPreviews();
   discardTabDrafts();
   clearAccount();
+  return cleared;
 }
 function clearAccount() {
   draftAccountEpoch++;
@@ -1820,9 +1867,12 @@ async function signedInAccount(owner, cancel) {
   });
   if (connection !== owner) throw new Error('Connection changed.');
   if (response.status === 401 || response.status === 403) {
-    invalidateAccount();
+    const cleared = invalidateAccount();
+    accountEvents.postMessage('identity-changed');
     setUnreadBadge(0);
     const next = `${location.pathname}${location.search}${location.hash}`;
+    await cleared;
+    if (connection !== owner) throw new Error('Connection changed.');
     location.replace(`/login?${new URLSearchParams({next})}`);
     throw Object.assign(new Error('Sign-in expired.'), {reason: 'sign_in'});
   }
@@ -1850,6 +1900,7 @@ async function connect() {
     if (connection !== owner) return;
     if (account !== null && account !== verified) {
       invalidateAccount();
+      accountEvents.postMessage('identity-changed');
     }
     account = verified;
     $('#account').hidden = false;
@@ -1898,6 +1949,9 @@ async function connect() {
     ]);
     const listing = await owner.client.listTopics();
     if (connection !== owner) return;
+    owner.recent = openRecentHistory(cacheScope, owner.auth.signal, () =>
+      accountEvents.postMessage('identity-changed')
+    );
     topics = new Map(listing.map(topic => [String(topic.id), topic]));
     syncUnreadBadge(listing);
     for (const [id, topic] of owner.created) topics.set(id, topic);
@@ -1908,16 +1962,18 @@ async function connect() {
     phase = 'ready';
     retryDelay = 1000;
     const previous = current;
+    updateHistoryQueue(owner);
     renderTopics();
     applyLocation();
     if (current && current === previous) refreshCurrent();
-    updateHistoryQueue(owner);
     scheduleHistory(owner);
   } catch (error) {
     if (connection !== owner || error.reason === 'sign_in') return;
     current?.finishSendCheck?.();
     if (['profile_changed', 'profile_mismatch'].includes(error.reason))
       invalidateAccount();
+    if (error.reason === 'profile_changed')
+      accountEvents.postMessage('identity-changed');
     disconnected();
   }
 }
@@ -1930,15 +1986,20 @@ $('#topics-resume').onclick = refreshTopics;
 setInterval(() => {
   if (!document.hidden && topics.size && !connection?.listing) refreshTopics();
 }, 5000);
-$('#account').addEventListener('submit', () => {
+$('#account').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
   accountEvents.postMessage('signed-out');
   closeConnection();
-  invalidateAccount();
+  const cleared = invalidateAccount();
   setUnreadBadge(0);
+  await cleared;
+  HTMLFormElement.prototype.submit.call(form);
 });
 accountEvents.onmessage = ({data}) => {
-  if (data !== 'signed-out') return;
-  invalidateAccount();
+  if (data !== 'signed-out' && (data !== 'identity-changed' || !account))
+    return;
+  invalidateAccount(false);
   setUnreadBadge(0);
   disconnected();
 };
@@ -2501,7 +2562,7 @@ deleteButton.onclick = async event => {
   try {
     await connection.client.deleteTopic(id, fence);
     if (account !== actor) return;
-    pruneTopicCache(cacheScope, topicId => topicId !== id);
+    discardHistory(id);
     discardTopicDrafts(id);
     markDelivery(id);
     deliveryMarkers.delete(id);
@@ -2613,8 +2674,12 @@ async function changeTopic(
       await client.setModel(id, family, effort, JSON.parse(previous), fence);
     } else if (kind === 'fresh') await client.freshTopic(id, fence);
     else return false;
-    if (account === actor && kind === 'fresh')
-      pruneTopicCache(cacheScope, cachedId => cachedId !== id);
+    if (account === actor && kind === 'fresh') {
+      if (current?.id === id) {
+        connection?.reading?.abort();
+        invalidateTopicHistory(current);
+      } else discardHistory(id);
+    }
     if (account === actor && kind === 'pin')
       notices.set(key, pinned ? 'Topic unpinned.' : 'Topic pinned.');
     return true;
