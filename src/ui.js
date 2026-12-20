@@ -259,6 +259,8 @@ let deviceGeneration,
   offlineNote,
   changingDevice = false;
 const draftVersions = new Map();
+// An independently written tab draft must not consume a peer's device copy.
+const tabOnlyTopics = new Set();
 const pendingDraftWrites = new Map();
 const outboxLimit = 12;
 const outboxLifetime = 24 * 60 * 60 * 1000;
@@ -385,6 +387,7 @@ function readDevice() {
 function forgetDevice() {
   deviceGeneration = offlineNote = undefined;
   draftVersions.clear();
+  tabOnlyTopics.clear();
   pendingDraftWrites.clear();
   deviceToggle.setAttribute('aria-checked', 'false');
 }
@@ -440,7 +443,7 @@ function changeDevice(update) {
 
 function saveDeviceDraft(id, deleting = false) {
   markDraft(id);
-  if (!deviceGeneration) return;
+  if (!deviceGeneration || (!deleting && tabOnlyTopics.has(id))) return;
   const composition = drafts.get(id);
   const keep =
     composition?.value &&
@@ -594,6 +597,7 @@ window.addEventListener('storage', event => {
     } else {
       offlineNote = state.notes[0];
       for (const [id, composition] of drafts) {
+        if (tabOnlyTopics.has(id)) continue;
         if (
           state.rows.find(row => row[0] === id)?.[4] !== draftVersions.get(id)
         )
@@ -701,7 +705,8 @@ function saveTabDrafts(leaving = false) {
     // Only journal an interrupted device edit or clear on teardown. Never
     // leave a second editable copy of a successfully saved device draft.
     const pending = leaving && pendingDraftWrites.has(id);
-    if (deviceGeneration && value && !pending) continue;
+    if (deviceGeneration && value && !pending && !tabOnlyTopics.has(id))
+      continue;
     const fields = [
       id,
       fence,
@@ -774,7 +779,7 @@ function loadTabDrafts() {
           void saveDeviceDraft(id);
           continue;
         }
-      } else if (drafts.has(id)) continue;
+      }
       if (
         typeof fence === 'string' &&
         fence &&
@@ -782,8 +787,10 @@ function loadTabDrafts() {
         value.length <= tabDraftTextLimit &&
         [0, 1, 2, 3].includes(omitted) &&
         (value || omitted)
-      )
+      ) {
+        if (generation === undefined && drafts.has(id)) tabOnlyTopics.add(id);
         rememberDraft(id, {value, fence, omitted, images: []});
+      }
     }
     for (const entry of state[2] ?? []) {
       if (!Array.isArray(entry)) continue;
@@ -2950,18 +2957,22 @@ setInterval(() => {
 $('#account').addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.currentTarget;
-  accountEvents.postMessage('signed-out');
+  accountEvents.postMessage('signing-out');
   suspended = true;
   clearTimeout(retryTimer);
   closeConnection();
   const cleared = invalidateAccount();
   setUnreadBadge(0);
   await cleared;
+  accountEvents.postMessage('signed-out');
   HTMLFormElement.prototype.submit.call(form);
 });
 accountEvents.onmessage = ({data}) => {
-  if (data !== 'signed-out' && (data !== 'identity-changed' || !account))
-    return;
+  // A peer must not reconnect using still-valid cookies while sign-out
+  // is waiting for another writer to release the device lock.
+  if (data === 'signing-out' || data === 'signed-out')
+    suspended = data === 'signing-out';
+  else if (data !== 'identity-changed' || !account) return;
   invalidateAccount(false);
   setUnreadBadge(0);
   disconnected();
@@ -3852,8 +3863,11 @@ async function chatAction(action) {
         consumed &&
         (!(await consumed) || !sameDraftAccount() || connection !== owner)
       ) {
-        delete composition.mayHaveSteered;
-        markDraft(id);
+        if (sameDraftAccount() && drafts.get(id) === composition) {
+          delete composition.mayHaveSteered;
+          rememberDraft(id, composition);
+          saveTabDrafts();
+        }
         return;
       }
       const text = composition.value.trim();

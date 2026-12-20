@@ -20,6 +20,7 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   ).join('\n');
   const textB = 'Separate topic draft';
   const submissions = [];
+  let steers = 0;
   let heldList;
   let holdSubmit = false,
     changedProfile = false;
@@ -31,6 +32,7 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
       const frame = JSON.parse(raw);
       if (frame.method === 'runtime.describe') describe = frame.id;
       if (frame.method === 'topic.list') list = frame.id;
+      if (frame.method === 'session.steer') steers++;
       if (frame.method === 'prompt.submit') {
         submissions.push(frame.params);
         if (holdSubmit) return;
@@ -297,7 +299,6 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await peer.goto(aUrl);
   await status(peer, 'Ready');
   assert.equal(await draft(peer).inputValue(), '');
-  await peer.close();
 
   const deviceKey = 'channels.webapp.device-drafts.v1';
   const device = (tab = page) =>
@@ -326,6 +327,20 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     async () => (await device()).rows[0]?.[2] === textA,
     'Opt-in saves existing text'
   );
+  // This tab predates the opt-in. Neither draft owns the other one's text.
+  const independent = 'Edited in the tab that was already open';
+  await draft(peer).fill(independent);
+  for (let i = 0; i < 2; i++) {
+    await peer.reload();
+    await status(peer, 'Ready');
+    assert.equal(await draft(peer).inputValue(), independent);
+    assert.equal((await device()).rows[0][2], textA);
+  }
+  await draft(peer).fill('');
+  await peer.reload();
+  await status(peer, 'Ready');
+  assert.equal(await draft(peer).inputValue(), textA);
+  await peer.close();
   if (phone) await page.locator('#topics-back').click();
   const row = button(page, a);
   assert.equal(await row.getAttribute('aria-description'), 'Draft');
@@ -530,6 +545,33 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   assert.ok(await send.isDisabled(), 'Missing file must be reviewed');
   await screenshot('recovered-after-failed-upload');
 
+  holdSubmit = false;
+  await createTopic(page, 'Disconnect before steer');
+  await message.fill('Steering late turn');
+  await send.click();
+  await status(page, 'Receiving reply');
+  const unsent = 'Keep this unsubmitted guidance';
+  await message.fill(unsent);
+  const savedSteer = async () =>
+    (await device()).rows.some(row => row[2] === unsent);
+  await eventually(savedSteer, 'Guidance saved before clicking Steer');
+  await withWriter(writer, async () => {
+    await button(page, 'Steer').click();
+    assert.ok(await message.evaluate(el => el.readOnly));
+    await context.setOffline(true);
+    await status(page, 'Offline. Reconnecting when back online…');
+  });
+  await eventually(
+    () => message.evaluate(el => !el.readOnly),
+    'The disconnected Steer was cancelled'
+  );
+  await eventually(savedSteer, 'Unsubmitted guidance remains recoverable');
+  await context.setOffline(false);
+  await context.request.post(`${process.env.CHANNELS_TEST_MODEL}/release`);
+  await reload();
+  assert.equal(await message.inputValue(), unsent);
+  assert.equal(steers, 0);
+
   const checkRevocation = async () => {
     await eventually(
       () =>
@@ -604,17 +646,43 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     async () => (await device()).rows.length > 0,
     'Device record before sign-out'
   );
+  await writer.goto(aUrl);
+  await writer.reload();
+  await status(writer, 'Ready');
+  assert.equal(await draft(writer).inputValue(), 'Private until sign-out');
+  await writer.clock.install();
+  let peerAuthChecks = 0;
+  writer.on('request', request => {
+    if (request.url().endsWith('/api/auth/me')) peerAuthChecks++;
+  });
   if (phone) await page.locator('#topics-back').click();
   await button(page, 'App settings').click();
   await withWriter(writer, async () => {
     await button(page, 'Sign out').click();
     await checkRevocation();
+    await writer
+      .locator('#topic-rows button')
+      .first()
+      .waitFor({state: 'detached'});
+    await writer.clock.runFor(5000);
+    assert.equal(peerAuthChecks, 0, 'No reconnect while erasure is pending');
+    assert.equal(await writer.locator('#draft').inputValue(), '');
+    assert.equal(
+      await writer.evaluate(k => sessionStorage.getItem(k), key),
+      null
+    );
   });
-  await writer.close();
   await page.waitForURL(`${origin}/login**`);
+  await writer.clock.runFor(5000);
+  await writer.waitForURL(`${origin}/login**`);
+  assert.equal(
+    await writer.evaluate(k => sessionStorage.getItem(k), key),
+    null
+  );
+  await writer.close();
   assert.equal(await stored(), null);
   assert.equal(await device(), null);
-  assert.equal(submissions.length, 3);
+  assert.equal(submissions.length, 4);
   return {
     original,
     storedDrafts: 2,
