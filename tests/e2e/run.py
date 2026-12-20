@@ -45,6 +45,7 @@ SUITES += (
     'topic-cache',
     'persistent-topic-cache',
     'live-reply',
+    'weak-link-delivery',
     'fast-switch-unread',
     'pwa-manifest',
     'topic-filter',
@@ -425,7 +426,10 @@ for path, colors in zip(sys.argv[1:], (
                         reply = (
                             'Earlier observations.\n\n' + 'An older field note.\n' * 40
                         )
-                live = suite == 'live-reply' and 'field notes' in last_user
+                live = (
+                    suite in ('live-reply', 'weak-link-delivery')
+                    and 'field notes' in last_user
+                )
                 if live:
                     chunks = [
                         '**Field notes**\n\nThe first survey team checked in. 🧭',

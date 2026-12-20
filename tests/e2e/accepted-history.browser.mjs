@@ -122,6 +122,13 @@ await run('accepted-history', async ({context, page, screenshot}) => {
         }
         const attempt = {params: frame.params, fault};
         attempts.push(attempt);
+        if (fault?.dropBeforeStock) {
+          void browser.close({
+            code: 1011,
+            reason: 'fixture dropped the request'
+          });
+          return;
+        }
         pending.set(frame.id, attempt);
       }
       stock.send(raw);
@@ -162,6 +169,25 @@ await run('accepted-history', async ({context, page, screenshot}) => {
         }
       }
       if (fault && fault.mode !== 'pass' && frame.method) return;
+      if (
+        fault &&
+        fault.mode !== 'pass' &&
+        Array.isArray(frame.result?.events)
+      ) {
+        frame.result.events = [];
+        browser.send(JSON.stringify(frame));
+        return;
+      }
+      if (
+        fault &&
+        fault.mode !== 'pass' &&
+        !fault.passReceipt &&
+        frame.result?.result?.persisted_turn
+      ) {
+        delete frame.result.result;
+        browser.send(JSON.stringify(frame));
+        return;
+      }
       if (fault && fault.mode !== 'pass' && Array.isArray(frame.result?.rows)) {
         const submission = attempts.find(entry => entry.fault === fault)?.params
           .submission_id;
@@ -197,7 +223,8 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await probe.goto(`${origin}/channels-icon.svg`);
   const send = button(page, 'Send');
   const comet = page.locator('#reply-comet');
-  const resume = button(page, 'Resume sending');
+  const resume = button(page, 'Check delivery');
+  const dismiss = button(page, 'Dismiss unconfirmed message');
   const notice = page.locator('#notice');
   const user = page.getByRole('article', {name: 'User', exact: true});
   const pending = page.getByRole('article', {
@@ -205,11 +232,21 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     exact: true
   });
 
-  async function submit(title, text, {dropAck, holdAck} = {}) {
+  async function submit(title, text, {dropAck, holdAck, nextDraft} = {}) {
     fault = {mode: 'hide', dropAck, holdAck, filtered: 0};
     await createTopic(page, title);
+    const initialization =
+      nextDraft && holdRead('topic.initialize', page.url().split('/').at(-1));
     await draft(page).fill(text);
     await send.click();
+    if (initialization) {
+      await eventually(
+        () => initialization.release,
+        'Stock initialized while its reply is held'
+      );
+      await draft(page).fill(nextDraft);
+      initialization.release();
+    }
     const attempt = await eventually(
       () => attempts.find(entry => entry.fault === fault && entry.admission),
       `Stock must acknowledge ${title}`
@@ -257,17 +294,16 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const delayed = await submit(
     'Accepted delayed history',
     'Accepted turn with delayed history',
-    {holdAck: true}
+    {holdAck: true, nextDraft: 'Do not replay this next draft'}
   );
   const delayedBookmark = page.url();
   assert.ok(releaseAck, 'A real Hermes acknowledgement is held');
-  assert.equal(await draft(page).inputValue(), '');
+  assert.equal(await draft(page).inputValue(), 'Do not replay this next draft');
   assert.equal(
     await draft(page).evaluate(element => element === document.activeElement),
     true
   );
   await pending.waitFor();
-  await draft(page).fill('Do not replay this next draft');
   await draft(page).press('Enter');
   assert.equal(await button(page, 'Sending message').isEnabled(), false);
   assert.equal(await comet.isVisible(), false);
@@ -314,8 +350,10 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await resume.waitFor({state: 'hidden'});
   assert.equal(await pending.count(), 0);
   assert.equal(await user.count(), 1);
-  // The next draft was written before the first binding was known.
-  await button(page, 'Use draft in this context').click();
+  assert.equal(
+    await button(page, 'Use draft in this context').isVisible(),
+    false
+  );
   assert.equal(await notice.textContent(), '');
   assert.equal(await draft(page).inputValue(), 'Do not replay this next draft');
   assert.equal(await send.isEnabled(), true);
@@ -338,27 +376,74 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const uncertainProof = await evidence(uncertain);
   await screenshot('unconfirmed');
   assert.equal(await pending.count(), 1);
-  await resume.click();
-  assert.equal(await resume.isVisible(), false);
-  assert.equal(await pending.count(), 0);
-  // The first send initialized a new binding. The retained draft still
-  // belongs to the prior empty fence and needs a separate context review.
-  assert.match(
-    await notice.textContent(),
-    /This draft was written in an earlier context/
+  await draft(page).fill('A separate newer draft');
+  const uncertainBookmark = page.url();
+  await page.reload();
+  await pending.getByText(uncertain.params.text, {exact: true}).waitFor();
+  assert.equal(await draft(page).inputValue(), 'A separate newer draft');
+  const peer = await context.newPage();
+  await peer.goto(uncertainBookmark);
+  await status(peer, 'Ready');
+  assert.equal(await draft(peer).inputValue(), '');
+  assert.equal(
+    await peer.getByRole('article', {name: 'Unconfirmed user message'}).count(),
+    0
   );
-  assert.equal(await send.isEnabled(), false);
-  await button(page, 'Use draft in this context').click();
-  assert.equal(await notice.textContent(), '');
-  assert.equal(await draft(page).inputValue(), uncertain.params.text);
-  assert.equal(await send.isEnabled(), true);
+  await peer.close();
+  // History catches up without a notification; the explicit check must
+  // settle the exact row, not return an already delivered message as a draft.
+  await resume.waitFor();
+  fault.passReceipt = true;
+  await resume.click();
+  await pending.waitFor({state: 'detached'});
+  assert.equal(
+    await user.getByText(uncertain.params.text, {exact: true}).count(),
+    1
+  );
+  assert.equal(await draft(page).inputValue(), 'A separate newer draft');
+  fault.mode = 'pass';
+  await reconnect();
+  assert.equal(
+    await user.getByText(uncertain.params.text, {exact: true}).count(),
+    1
+  );
+  assert.equal(attempts.length, 2, 'Reload and Check delivery never submit');
+
+  await createTopic(page, 'Disconnected before stock accepts');
+  fault = {mode: 'pass', dropBeforeStock: true};
+  await draft(page).fill('An uncertain file submission');
+  const chooser = page.waitForEvent('filechooser');
+  await button(page, 'Attach files').click();
+  await (
+    await chooser
+  ).setFiles({
+    name: 'synthetic-outbox.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Disposable attachment bytes')
+  });
+  await page
+    .getByRole('button', {name: 'Remove synthetic-outbox.txt'})
+    .waitFor();
+  await send.click();
+  await resume.waitFor();
+  assert.equal(attempts.length, 3);
+  await page.reload();
+  await pending.waitFor();
+  assert.match(await notice.textContent(), /Attached files were not restored/);
+  await resume.waitFor();
+  await resume.click();
+  await dismiss.waitFor();
+  assert.equal(await draft(page).inputValue(), '');
   assert.equal(
     attempts.length,
-    2,
-    'Reconnect and Resume sending must not submit either prompt again'
+    3,
+    'No replay, even when stock never got the request'
   );
+  await dismiss.click();
+  await pending.waitFor({state: 'detached'});
+  assert.equal(await draft(page).inputValue(), '');
 
-  fault.mode = 'pass';
+  fault = {mode: 'pass'};
   await createTopic(page, 'Definite non-submission');
   const rejected = new Promise(resolve => {
     refuse = resolve;

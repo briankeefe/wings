@@ -126,6 +126,7 @@ RPC = {
     'prompt.submit': {
         'topic_id',
         'expected_target',
+        'require_idle',
         'session_id',
         'text',
         'submission_id',
@@ -1241,7 +1242,9 @@ class Topics:
                 await self.changed(root)
             await asyncio.sleep(15)
 
-    async def changed(self, root, *, created=False, deleted=False, read_ack=False):
+    async def changed(
+        self, root, *, created=False, deleted=False, read_ack=False, target=None
+    ):
         frame = {
             'jsonrpc': '2.0',
             'method': 'topic.changed',
@@ -1249,6 +1252,10 @@ class Topics:
         }
         if read_ack:
             frame['params']['read_ack'] = True
+        if deleted:
+            frame['params']['deleted'] = True
+        if target:
+            frame['params']['history_target'] = target
         peers = [
             p
             for p in self.peers
@@ -1580,6 +1587,9 @@ class ChannelSocket:
                     result = await self.add_segment(root, active)
             else:
                 if method == 'prompt.submit':
+                    require_idle = params.pop('require_idle', False)
+                    if type(require_idle) is not bool:
+                        raise Refusal('invalid_params')
                     text = params.get('text')
                     submission = params.get('submission_id')
                     if (
@@ -1714,13 +1724,33 @@ class ChannelSocket:
                                 'INSERT OR IGNORE INTO file_inputs VALUES (?,?,?)',
                                 (sid, params['submission_id'], json.dumps(refs)),
                             )
+                    if require_idle:
+                        # Same Wings lock as binding rotation and other Sends.
+                        # Stock's submit is still a FIFO admission for other writers.
+                        state = await self.call(
+                            'session.resume', {'session_id': sid, 'omit_messages': True}
+                        )
+                        if (
+                            state['session_id'] != sid
+                            or state['running']
+                            or any(p['status'] != 'terminal' for p in state['pending'])
+                        ):
+                            raise Refusal('topic_busy')
                 result = await self.call(method, params)
                 if method == 'prompt.submit':
                     with db:
                         db.execute(
                             'UPDATE topics SET recent=? WHERE id=?', (time.time(), root)
                         )
-        await topics.changed(root, deleted=method == 'topic.delete')
+        await topics.changed(
+            root,
+            deleted=method == 'topic.delete',
+            target=(
+                result.get('target')
+                if method in ('topic.initialize', 'topic.fresh')
+                else None
+            ),
+        )
         return result
 
     async def live_delegation_owners(self):

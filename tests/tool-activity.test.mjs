@@ -6,6 +6,7 @@ test('shows live tools, then the exact settled history without exposing argument
   const root = `topic-${'a'.repeat(32)}`,
     sid = `local-${'b'.repeat(64)}`,
     admission = 'c'.repeat(32);
+  const submission = 'd'.repeat(32);
   const profile = '/fixture';
   const exact = {
     complete: true,
@@ -22,7 +23,7 @@ test('shows live tools, then the exact settled history without exposing argument
   const rows = [
     {
       ...message('user', 1, 'Check the schedule.'),
-      display_metadata: {submission_id: 'test'}
+      display_metadata: {submission_id: submission}
     }
   ];
   const events = [];
@@ -34,6 +35,8 @@ test('shows live tools, then the exact settled history without exposing argument
       payload,
       session_id: sid,
       admission_id: admission,
+      authority_epoch: 1,
+      execution_generation: 1,
       replay_epoch: 'epoch',
       seq: events.length + 1
     };
@@ -66,6 +69,8 @@ test('shows live tools, then the exact settled history without exposing argument
           session_id: sid,
           replay_epoch: 'epoch',
           last_sequence: events.length,
+          authority_epoch: 1,
+          execution_generation: 1,
           running,
           pending: [],
           messages: [
@@ -73,7 +78,7 @@ test('shows live tools, then the exact settled history without exposing argument
               ...rows[0],
               _db_persisted: true,
               message_id: admission,
-              display_metadata: {submission_id: 'test'}
+              display_metadata: {submission_id: submission}
             }
           ]
         },
@@ -139,9 +144,8 @@ test('shows live tools, then the exact settled history without exposing argument
     name: 'web_search',
     args: {query: 'private query'}
   });
-  let snapshot = await client.openTopic(root);
-  assert.equal(snapshot.messages.at(-1).live, true);
-  assert.deepEqual(snapshot.messages.at(-1).calls, [
+  assert.equal(client.execution(root, sid).running, true);
+  assert.deepEqual(client.liveTurn(root, sid).calls, [
     {name: 'web_search', state: 'running'}
   ]);
   running = false;
@@ -154,8 +158,18 @@ test('shows live tools, then the exact settled history without exposing argument
     },
     message('assistant', 3, 'Could not check.')
   );
-  emit('message.complete', {persisted_turn: {...exact, submission_id: 'test'}});
-  emit('session.info', {running: false, pending: []});
+  emit('message.complete', {
+    persisted_turn: {...exact, submission_id: submission}
+  });
+  assert.equal(client.execution(root, sid).running, false);
+  assert.equal(client.execution(root, sid).busy, true);
+  emit('session.info', {
+    running: false,
+    pending: [],
+    authority_epoch: 1,
+    execution_generation: 1
+  });
+  assert.equal(client.execution(root, sid).busy, false);
   const verify = async () => {
     const {messages} = await client.openTopic(root);
     assert.deepEqual(

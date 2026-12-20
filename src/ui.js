@@ -235,12 +235,15 @@ const topicsHash = '#/topics',
 const drafts = new Map(),
   topicButtons = new Map(),
   operations = new Map();
-const submittedDrafts = new Map(),
-  unsentDrafts = new Map();
+const outbox = new Map();
 const tabDraftKey = 'channels.webapp.drafts.v1';
 const tabDraftLimit = 12,
   tabDraftTextLimit = 16 * 1024,
   tabDraftStorageLimit = 128 * 1024;
+const outboxLimit = 12;
+const outboxLifetime = 24 * 60 * 60 * 1000;
+const submissionPattern = /^[a-f0-9]{32}$/;
+const bindingPattern = /^(?:empty-[a-f0-9]{32}|local-[a-f0-9]{64})$/;
 const omittedDraftParts = [
   '',
   'The reply quote was',
@@ -250,10 +253,8 @@ const omittedDraftParts = [
 let loadedDraftScope,
   draftSaveTimer,
   draftAccountEpoch = 0;
-const deliveryMarkers = new Map(),
-  stopRequested = new Set(),
+const stopRequested = new Set(),
   notices = new Map();
-const pendingMessages = new Map();
 const acknowledgedSteers = new Map();
 const historyChecks = [250, 750, 1500];
 let topics = new Map(),
@@ -285,39 +286,49 @@ function text(element, value) {
 function operationKey(id) {
   return JSON.stringify([account, id]);
 }
-// Only the submission ID and whether Hermes acknowledged it survive reload.
-// Neither is ever used to submit again.
 function marker(id) {
-  if (!deliveryMarkers.has(id)) {
-    let delivery;
-    try {
-      const stored = sessionStorage.getItem(`channels.webapp.delivery:${id}`);
-      const match = /^(accepted:)?([a-f0-9]{32})$/.exec(stored ?? '');
-      if (match)
-        delivery = {
-          submissionId: match[2],
-          admitted: Boolean(match[1]),
-          checks: 0
-        };
-    } catch {}
-    deliveryMarkers.set(id, delivery);
-  }
-  return deliveryMarkers.get(id);
+  for (const entry of outbox.values())
+    if (entry.id === id && entry.state !== 'failed' && !entry.savedRow)
+      return entry;
 }
-function markDelivery(id, submissionId, admitted = false) {
-  if (!submissionId) pendingMessages.delete(id);
-  deliveryMarkers.set(
-    id,
-    submissionId ? {submissionId, admitted, checks: 0} : undefined
-  );
-  try {
-    if (submissionId)
-      sessionStorage.setItem(
-        `channels.webapp.delivery:${id}`,
-        admitted ? `accepted:${submissionId}` : submissionId
-      );
-    else sessionStorage.removeItem(`channels.webapp.delivery:${id}`);
-  } catch {} // The in-document guard still applies if tab storage is unavailable.
+
+function unsent(id) {
+  for (const entry of outbox.values())
+    if (entry.id === id && entry.state === 'failed') return entry;
+}
+
+function removeDelivery(entry) {
+  entry.abortAck?.();
+  if (outbox.get(entry.submissionId) !== entry) return;
+  outbox.delete(entry.submissionId);
+  releaseDraft(entry.composition);
+  saveTabDrafts();
+}
+
+function restoreUnsent(entry) {
+  const {id, composition, submissionId} = entry;
+  outbox.delete(submissionId);
+  if (
+    composition.value ||
+    composition.images.length ||
+    composition.reply ||
+    composition.omitted
+  ) {
+    rememberDraft(id, composition);
+    showDraft(id);
+  }
+  saveTabDrafts();
+}
+
+function failDelivery(entry) {
+  if (outbox.get(entry.submissionId) !== entry) return;
+  entry.state = 'failed';
+  if (drafts.has(entry.id)) saveTabDrafts();
+  else restoreUnsent(entry);
+}
+
+function draftOmissions({omitted, reply, images}) {
+  return (omitted ?? 0) | Number(Boolean(reply)) | (images.length ? 2 : 0);
 }
 
 function releaseDraft(composition) {
@@ -331,15 +342,44 @@ function saveTabDrafts() {
   if (!cacheScope || loadedDraftScope !== cacheScope) return;
   const scope = JSON.stringify(cacheScope);
   const entries = [];
-  let remaining = tabDraftStorageLimit - scope.length - 5;
+  let remaining = tabDraftStorageLimit - scope.length - 8;
+  const records = [];
+  const now = Date.now();
+  for (const entry of outbox.values()) {
+    const {id, fence, submissionId, state, admission, composition, time} =
+      entry;
+    if (now - time >= outboxLifetime) {
+      entry.expired = entry.localOnly = true;
+      continue;
+    }
+    const fields = [
+      id,
+      fence,
+      submissionId,
+      state,
+      admission,
+      time,
+      draftOmissions(composition)
+    ];
+    const metadata = JSON.stringify([...fields, null]);
+    records.push({entry, metadata});
+    remaining -= metadata.length + 1;
+  }
+  const deliveries = records.map(({entry, metadata}) => {
+    const value = entry.textUnavailable ? null : entry.composition.value;
+    const body = JSON.stringify(value);
+    entry.localOnly = Boolean(
+      value && (value.length > tabDraftTextLimit || body.length - 4 > remaining)
+    );
+    if (entry.localOnly) return metadata;
+    remaining -= body.length - 4;
+    return `${metadata.slice(0, -5)}${body}]`;
+  });
   // ponytail: keep the newest bounded drafts; oversized text stays in memory.
   for (const [id, composition] of [...drafts].reverse()) {
-    const {value, fence, reply, images, mayHaveSteered} = composition;
+    const {value, fence, mayHaveSteered} = composition;
     if (!fence || value.length > tabDraftTextLimit || mayHaveSteered) continue;
-    const omitted =
-      (composition.omitted ?? 0) |
-      Number(Boolean(reply)) |
-      (images.length ? 2 : 0);
+    const omitted = draftOmissions(composition);
     const entry = JSON.stringify([id, fence, value, omitted]);
     const size = entry.length + Number(entries.length > 0);
     if (size > remaining) continue;
@@ -348,15 +388,16 @@ function saveTabDrafts() {
     if (entries.length === tabDraftLimit) break;
   }
   try {
-    if (entries.length)
+    if (entries.length || deliveries.length)
       sessionStorage.setItem(
         tabDraftKey,
-        `[${scope},[${entries.reverse().join(',')}]]`
+        `[${scope},[${entries.reverse().join(',')}],[${deliveries.join(',')}]]`
       );
     else sessionStorage.removeItem(tabDraftKey);
   } catch {
     // A failed overwrite must not leave an older, possibly submitted draft.
     discardTabDrafts();
+    for (const entry of outbox.values()) entry.localOnly = true;
   }
 }
 
@@ -364,6 +405,12 @@ function discardTabDrafts() {
   try {
     sessionStorage.removeItem(tabDraftKey);
   } catch {} // Memory drafts still work if storage is blocked.
+  try {
+    // Never read the old unscoped markers.
+    for (const key of Object.keys(sessionStorage))
+      if (key.startsWith('channels.webapp.delivery:'))
+        sessionStorage.removeItem(key);
+  } catch {}
 }
 
 function loadTabDrafts() {
@@ -376,7 +423,9 @@ function loadTabDrafts() {
     if (
       state?.[0] !== cacheScope ||
       !Array.isArray(state[1]) ||
-      state[1].length > tabDraftLimit
+      state[1].length > tabDraftLimit ||
+      (state[2] !== undefined &&
+        (!Array.isArray(state[2]) || state[2].length > outboxLimit))
     ) {
       discardTabDrafts();
       return;
@@ -395,7 +444,51 @@ function loadTabDrafts() {
       )
         drafts.set(id, {value, fence, omitted, images: []});
     }
-    if (drafts.size !== state[1].length) saveTabDrafts();
+    for (const entry of state[2] ?? []) {
+      if (!Array.isArray(entry)) continue;
+      const [id, fence, submissionId, status, admission, time, omitted, value] =
+        entry;
+      if (
+        !topics.has(id) ||
+        (topics.get(id).historyTarget !== fence && status !== 'failed') ||
+        !bindingPattern.test(fence) ||
+        !submissionPattern.test(submissionId) ||
+        !['prepared', 'attempted', 'accepted', 'failed'].includes(status) ||
+        (admission !== null && !submissionPattern.test(admission)) ||
+        !Number.isSafeInteger(time) ||
+        time > Date.now() ||
+        Date.now() - time >= outboxLifetime ||
+        ![0, 1, 2, 3].includes(omitted) ||
+        (value !== null &&
+          (typeof value !== 'string' || value.length > tabDraftTextLimit))
+      )
+        continue;
+      const composition = {value: value ?? '', fence, omitted, images: []};
+      const delivery = {
+        id,
+        fence,
+        submissionId,
+        admission,
+        time,
+        composition,
+        // An opener can copy sessionStorage while the original tab is still
+        // sending. Only a completed pagehide or explicit refusal proves unsent.
+        state: status === 'prepared' ? 'attempted' : status,
+        checks: 0,
+        textUnavailable: value === null
+      };
+      outbox.set(submissionId, delivery);
+      if (
+        delivery.state === 'failed' &&
+        !delivery.textUnavailable &&
+        !drafts.has(id)
+      ) {
+        outbox.delete(submissionId);
+        if (composition.value || omitted) drafts.set(id, composition);
+        notices.set(operationKey(id), 'Not sent. Your draft is intact.');
+      }
+    }
+    saveTabDrafts();
   } catch {
     discardTabDrafts();
   }
@@ -403,7 +496,12 @@ function loadTabDrafts() {
 
 function rememberDraft(id, composition) {
   const existed = drafts.delete(id);
-  if (composition.value || composition.images.length || composition.reply) {
+  if (
+    composition.value ||
+    composition.images.length ||
+    composition.reply ||
+    composition.omitted
+  ) {
     drafts.set(id, composition);
     clearTimeout(draftSaveTimer);
     draftSaveTimer = setTimeout(saveTabDrafts, 200);
@@ -449,29 +547,17 @@ function clearDraft(id) {
 
 function discardTopicDrafts(id) {
   if (drafts.has(id)) clearDraft(id);
-  settleSubmittedDraft(id);
-  for (const composition of unsentDrafts.get(id) ?? [])
-    releaseDraft(composition);
-  unsentDrafts.delete(id);
+  discardTopicDeliveries(id);
 }
 
-function restoreDraft(id, composition) {
-  if (drafts.has(id)) {
-    const queued = unsentDrafts.get(id) ?? [];
-    queued.push(composition);
-    unsentDrafts.set(id, queued);
-  } else {
-    rememberDraft(id, composition);
-    showDraft(id);
-  }
-}
-
-function settleSubmittedDraft(id, restore = false) {
-  const composition = submittedDrafts.get(id);
-  if (!composition) return;
-  submittedDrafts.delete(id);
-  if (restore) restoreDraft(id, composition);
-  else releaseDraft(composition);
+function discardTopicDeliveries(id, except, keepPreparing = false) {
+  for (const entry of outbox.values())
+    if (
+      entry.id === id &&
+      entry.fence !== except &&
+      !(keepPreparing && entry.state === 'prepared')
+    )
+      removeDelivery(entry);
 }
 
 function renderDraftImages() {
@@ -523,7 +609,17 @@ function renderDraftImages() {
 }
 
 function composerFence(view) {
-  return view?.snapshot?.fence ?? view?.cachedHistory?.target;
+  return (
+    view?.initialized ?? view?.snapshot?.fence ?? view?.cachedHistory?.target
+  );
+}
+
+function execution(view) {
+  return (
+    phase === 'ready' &&
+    view &&
+    connection.client.execution(view.id, composerFence(view) ?? view.bound)
+  );
 }
 
 function cachedMessages(view) {
@@ -536,18 +632,7 @@ function cachedMessages(view) {
 
 function showCachedHistory(view, entry) {
   view.cachedHistory = entry;
-  const pending = pendingMessages.get(view.id);
-  renderMessages(
-    cachedMessages(view),
-    false,
-    pending?.fence === entry.target ? pending : undefined
-  );
-}
-
-function renderWithoutPending(view) {
-  if (view.snapshot) renderTopicMessages(view, false);
-  else if (view.cachedHistory) renderMessages(cachedMessages(view), false);
-  else clearView();
+  renderTopicMessages(view, false);
 }
 
 function controls() {
@@ -557,17 +642,16 @@ function controls() {
   const op = key && operations.get(key);
   const confirmed =
     ready && topic?.fresh && Boolean(topic.snapshot?.fence) && !op;
-  const busy = topic?.snapshot?.busy;
+  const active = execution(topic);
+  const busy = active?.busy ?? topic?.snapshot?.busy;
+  const running = active?.running;
+  if (active && !busy) stopRequested.delete(key);
   const delivery = topic && marker(topic.id);
-  const awaitingHistory = Boolean(
-    delivery?.admitted && delivery.checks < historyChecks.length
-  );
-  const deliveryPending = Boolean(delivery);
+  const admitted = delivery?.state === 'accepted';
+  const awaitingHistory = admitted && delivery.checks < historyChecks.length;
   const starting = phase === 'connecting';
   const pendingStop = stopRequested.has(key);
-  const unresolved = deliveryPending && op !== 'send';
-  const missingAccepted =
-    unresolved && delivery.admitted && !awaitingHistory && !busy && topic.fresh;
+  const unresolved = delivery && op !== 'send' && !awaitingHistory;
   const composition = topic && drafts.get(topic.id);
   const fence = composerFence(topic);
   const staleDraft = composition && fence && composition.fence !== fence;
@@ -577,6 +661,7 @@ function controls() {
     !op &&
     fence &&
     (confirmed ||
+      (active && !busy && topic.terminalGap && !topic.readFailed) ||
       (!backPending &&
         !topic.readFailed &&
         !topic.topic.running &&
@@ -592,8 +677,7 @@ function controls() {
   text(replyExcerpt, reply ?? '');
   removeReply.disabled = draft.readOnly;
   const images = composition?.images ?? [];
-  const steering =
-    !reply && Number.isSafeInteger(topic?.snapshot?.runningGeneration);
+  const steering = !reply && Number.isSafeInteger(active?.runningGeneration);
   const sending =
     op === 'send' || (ready && awaitingHistory && !busy && !topic.readFailed);
   send.dataset.action = steering ? 'steer' : 'send';
@@ -613,19 +697,22 @@ function controls() {
     staleDraft ||
     Boolean(omitted) ||
     (steering
-      ? !confirmed ||
+      ? !active ||
+        Boolean(op) ||
+        topic.readFailed ||
         pendingStop ||
-        (unresolved && !delivery.admitted) ||
+        (delivery && !admitted) ||
         !draft.value.trim() ||
         images.length > 0
       : !canSend ||
         busy ||
-        deliveryPending ||
+        Boolean(delivery) ||
+        outbox.size >= outboxLimit ||
         images.some(item => item.invalid) ||
         (!draft.value.trim() && (reply || !images.length)));
   review.hidden = !confirmed || !(staleDraft || omitted);
   text(review, omitted ? 'Use draft as shown' : 'Use draft in this context');
-  stop.hidden = !busy;
+  stop.hidden = !running;
   search.disabled = files.disabled =
     !topic?.snapshot || topic.snapshot.partial || topic.scheduled !== undefined;
   newTopic.disabled = !ready || backPending || Boolean(creation);
@@ -642,8 +729,8 @@ function controls() {
     pin.querySelector('span'),
     topic?.topic.pinned ? 'Unpin topic' : 'Pin topic'
   );
-  stop.disabled = !confirmed || !busy || pendingStop;
-  const blockedFresh = busy || deliveryPending;
+  stop.disabled = !running || Boolean(op) || topic.readFailed || pendingStop;
+  const blockedFresh = busy || Boolean(delivery);
   const actionNote =
     !ready || topic?.readFailed
       ? 'Reconnect before changing this topic.'
@@ -736,8 +823,9 @@ function controls() {
               : pendingStop
                 ? 'Stopping…'
                 : busy
-                  ? liveToolLabel(topic.snapshot.messages.at(-1)) ||
-                    'Receiving reply'
+                  ? running
+                    ? topic.toolLabel || 'Receiving reply'
+                    : 'Waiting for Hermes…'
                   : !topic?.fresh
                     ? fence
                       ? 'Checking history…'
@@ -753,26 +841,26 @@ function controls() {
       ? 'Background work running'
       : ''
   );
-  // Use history verified on this connection, even while it is being refreshed.
   replyComet.hidden =
-    !ready ||
-    topic?.readFailed ||
-    !busy ||
-    !topic.liveHistory ||
-    !topic.snapshot.running ||
-    op === 'send' ||
-    op === 'stop' ||
-    pendingStop;
+    !running || topic.readFailed || op === 'stop' || pendingStop;
   $('#feed').setAttribute(
     'aria-busy',
-    String(Boolean(topic && ready && !topic.fresh && !topic.readFailed))
+    String(
+      Boolean(
+        topic &&
+        ready &&
+        !topic.snapshot &&
+        !topic.cachedHistory &&
+        !topic.readFailed
+      )
+    )
   );
-  const deliveryNotice = missingAccepted
-    ? 'Hermes accepted the message, but it isn’t in history. Check the thread before resuming. Nothing will be resent.'
-    : unresolved && !delivery.admitted
-      ? 'Delivery wasn’t confirmed. Check the message history before resuming. Nothing will be resent.'
-      : '';
-  const hasUnsent = Boolean(topic && unsentDrafts.has(topic.id));
+  const deliveryNotice = unresolved
+    ? admitted
+      ? 'Hermes accepted the message, but it isn’t in history yet.'
+      : 'Delivery wasn’t confirmed.'
+    : '';
+  const failed = topic && unsent(topic.id);
   text(
     $('#notice'),
     [
@@ -781,9 +869,24 @@ function controls() {
           ? 'Could not load this conversation. Try again.'
           : key && notices.get(key)),
       deliveryNotice,
-      hasUnsent && composition
+      unresolved &&
+        (delivery.reviewed
+          ? 'Dismissing removes this local copy, including any attachments. Nothing will be resent.'
+          : 'Check delivery before dismissing. Nothing will be resent.'),
+      delivery?.textUnavailable && 'Message text wasn’t saved on this device.',
+      delivery?.localOnly &&
+        'This send can only be recovered in this open tab.',
+      delivery?.composition.omitted &&
+        `${omittedDraftParts[delivery.composition.omitted]} not restored.`,
+      failed?.textUnavailable &&
+        'An earlier message was not sent. Its text wasn’t saved on this device.',
+      failed && !failed.textUnavailable && composition
         ? 'Send or clear the current draft to recover the earlier draft.'
         : '',
+      delivery?.reviewing && 'Checking delivery…',
+      !delivery &&
+        outbox.size >= outboxLimit &&
+        'Check earlier sends before sending more.',
       reply && busy && !op ? 'Send your reply when Hermes is idle.' : '',
       ready && topicsNote,
       omitted
@@ -796,12 +899,24 @@ function controls() {
       .filter(Boolean)
       .join(' ')
   );
-  recoverDraft.hidden = !hasUnsent;
+  recoverDraft.hidden = !failed;
   recoverDraft.disabled = !fence || Boolean(composition) || draft.readOnly;
+  text(
+    recoverDraft,
+    failed?.textUnavailable ? 'Dismiss unsent message' : 'Recover unsent draft'
+  );
   $('#resume-sending').hidden =
-    !confirmed ||
+    !ready ||
+    !unresolved ||
     busy ||
-    !(missingAccepted || (unresolved && !delivery.admitted));
+    delivery.fence !== fence ||
+    Boolean(delivery.reviewing);
+  $('#dismiss-delivery').hidden =
+    !confirmed ||
+    !unresolved ||
+    busy ||
+    delivery.fence !== fence ||
+    !delivery.reviewed;
   if (topic?.restoreDraftView === true && !draft.disabled) {
     // Let the browser settle the new route and composer layout before restoring.
     const frame = requestAnimationFrame(() => {
@@ -1146,6 +1261,7 @@ function showRoute(id, focus = false, scheduled) {
   connection?.reading?.abort();
   current?.finishSendCheck?.();
   clearTimeout(current?.historyCheck);
+  current?.deliveryCheck?.abort();
   current?.cancelSend?.();
   current = topic
     ? {
@@ -1155,7 +1271,8 @@ function showRoute(id, focus = false, scheduled) {
         snapshot: null,
         fresh: false,
         dirty: false,
-        readFailed: false
+        readFailed: false,
+        turns: new Map()
       }
     : null;
   clearView();
@@ -1171,6 +1288,7 @@ function showRoute(id, focus = false, scheduled) {
       entry.target === topic.historyTarget
     )
       showCachedHistory(current, entry);
+    else if (marker(id)) renderTopicMessages(current, false);
     showDraft(id);
   } else {
     draft.value = '';
@@ -1195,9 +1313,8 @@ function showRoute(id, focus = false, scheduled) {
 }
 function applyLocation(focus = false) {
   if (!registryKnown) return;
-  for (const compositions of [drafts, submittedDrafts, unsentDrafts])
-    for (const id of compositions.keys())
-      if (!topics.has(id)) discardTopicDrafts(id);
+  for (const id of drafts.keys()) if (!topics.has(id)) discardTopicDrafts(id);
+  pruneDeliveries();
   let id = null;
   let scheduled;
   if (location.hash.startsWith(chatHash)) {
@@ -1486,15 +1603,19 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
   view.finishSendCheck?.();
   if (prune) discardHistory(view.id);
   else pruneTopicCache(cacheScope, id => id !== view.id);
-  if (!view.cachedHistory && !view.snapshot) return;
   // Initialization changes the empty fence without replacing rendered history.
   if (
     nextTarget &&
     view.snapshot?.fence.startsWith('empty-') &&
     !view.snapshot.messages.length &&
-    pendingMessages.has(view.id)
+    marker(view.id)?.state === 'prepared'
   )
     return;
+  view.deliveryCheck?.abort();
+  delete view.initialized;
+  delete view.bound;
+  delete view.terminalGap;
+  view.turns.clear();
   delete view.cachedHistory;
   view.snapshot = null;
   view.fresh = view.liveHistory = false;
@@ -1555,6 +1676,9 @@ async function readCurrent(owner) {
           )
             pruneTopicCache(scope, id => id !== target.id);
           else invalidateTopicHistory(target, nextTarget, false);
+        },
+        onBinding(fence) {
+          if (ownsRead() && matchesListing({fence})) target.bound = fence;
         }
       },
       signal,
@@ -1565,7 +1689,7 @@ async function readCurrent(owner) {
           target.scheduled !== undefined ||
           target.snapshot ||
           target.cachedHistory ||
-          pendingMessages.has(target.id)
+          marker(target.id)
         )
           return;
         // Keep previews read-only until the complete thread is verified.
@@ -1593,6 +1717,7 @@ async function readCurrent(owner) {
     const history = snapshot.history;
     delete snapshot.history;
     target.snapshot = snapshot;
+    if (target.initialized === snapshot.fence) delete target.initialized;
     // A change during a read requires another check before submitting.
     target.fresh = !target.dirty;
     target.readFailed = false;
@@ -1680,13 +1805,90 @@ async function readCurrent(owner) {
     }
   }
 }
-function renderTopicMessages(target, live, settlingCache) {
-  const {snapshot, id} = target;
-  let messages = snapshot.messages;
+function renderTopicMessages(target, live, settlingCache, sent) {
+  const {snapshot, id, turns} = target;
+  const fence =
+    composerFence(target) ?? target.bound ?? target.topic.historyTarget;
+  let messages = snapshot?.messages ?? cachedMessages(target);
+  const since = messages.findLastIndex(row => row.role === 'separator') + 1;
+  const owner = connection;
+  const turn = phase === 'ready' && owner.client.liveTurn(id, fence);
+  const stopping =
+    stopRequested.has(operationKey(id)) ||
+    operations.get(operationKey(id)) === 'stop';
+  if (target.scheduled === undefined && turn) {
+    const delivery = outbox.get(turn.submissionId);
+    const local =
+      delivery?.id === id &&
+      delivery.fence === fence &&
+      ['attempted', 'accepted'].includes(delivery.state);
+    if (local && turn.closed && turn.user && turn.final && !delivery.savedRow) {
+      delivery.savedRow = turn.user;
+      delivery.state = 'accepted';
+      delivery.admission = turn.admission;
+      delivery.abortAck?.();
+      saveTabDrafts();
+    }
+    if (
+      local ||
+      messages.some(
+        (row, i) =>
+          i >= since &&
+          !row.cached &&
+          row.role === 'user' &&
+          (row.id === turn.user ||
+            (turn.submissionId && row.submissionId === turn.submissionId))
+      )
+    ) {
+      const previous = turns.get(turn.id);
+      if (!stopping) turns.set(turn.id, turn);
+      else if (previous && turn.closed)
+        turns.set(turn.id, {...turn, parts: previous.parts});
+    }
+  }
+  let working = false;
+  const writable = () => {
+    if (!working) messages = [...messages];
+    working = true;
+    return messages;
+  };
+  for (const delivery of outbox.values()) {
+    if (
+      delivery.id !== id ||
+      delivery.fence !== fence ||
+      delivery.state === 'failed' ||
+      messages.some(
+        (row, i) =>
+          i >= since &&
+          row.role === 'user' &&
+          row.submissionId === delivery.submissionId
+      )
+    )
+      continue;
+    const row = {
+      ...delivery.message,
+      id: `pending:${delivery.submissionId}`,
+      submissionId: delivery.submissionId,
+      role: 'user',
+      text: delivery.message?.text ?? delivery.composition.value,
+      files: [],
+      optimistic: true,
+      settled: Boolean(delivery.savedRow)
+    };
+    const next = delivery.savedRow
+      ? messages.findIndex(
+          (item, i) =>
+            i >= since &&
+            typeof item.id === 'number' &&
+            item.id > delivery.savedRow
+        )
+      : -1;
+    writable().splice(next < 0 ? messages.length : next, 0, row);
+  }
   const group = acknowledgedSteers.get(id);
   if (
-    group?.fence === snapshot.fence &&
-    group.generation === snapshot.runningGeneration
+    group?.fence === fence &&
+    (group.generation === execution(target)?.runningGeneration || !target.fresh)
   ) {
     // Stock can join several steers with newlines. Its persisted row has no request ID.
     // Match in order, once per occurrence, against newer rows in this binding only.
@@ -1719,59 +1921,210 @@ function renderTopicMessages(target, live, settlingCache) {
       });
       if (!remaining.length) break;
     }
-    if (remaining.length) {
-      const end = messages.length - Number(messages.at(-1)?.live === true);
-      messages = [
-        ...messages.slice(0, end),
-        ...remaining,
-        ...messages.slice(end)
-      ];
-    }
+    if (remaining.length) writable().push(...remaining);
   } else if (group && target.fresh) {
     acknowledgedSteers.delete(id);
   }
-  const preview = snapshot.reply?.();
-  if (preview) messages = [...messages, preview];
-  renderMessages(messages, live, pendingMessages.get(id), false, settlingCache);
+  target.toolLabel = '';
+  for (const preview of turns.values()) {
+    const user = messages.findIndex(
+      (row, i) =>
+        i >= since &&
+        row.role === 'user' &&
+        (row.id === preview.user ||
+          (preview.submissionId && row.submissionId === preview.submissionId))
+    );
+    if (user < 0) continue;
+    const final = preview.final
+      ? messages.findIndex(
+          row => row.id === preview.final && row.role === 'assistant'
+        )
+      : -1;
+    if (final >= 0) {
+      writable()[final] = {...messages[final], streamId: preview.id};
+      turns.delete(preview.id);
+      continue;
+    }
+    // Only compare saved segments of this turn, in order, not equal text in a later turn.
+    let end = user + 1;
+    let segment = 0;
+    let savedReply;
+    for (; end < messages.length; end++) {
+      const row = messages[end];
+      if (row.role === 'user' && !row.steer && !row.steerPreview) break;
+      if (row.role === 'assistant' && !row.provisional) {
+        savedReply = end;
+        if (row.text === preview.parts[segment]) segment++;
+      }
+    }
+    if (
+      !preview.final &&
+      target.fresh &&
+      (end < messages.length || (!snapshot?.busy && (preview.closed || !turn)))
+    ) {
+      if (savedReply !== undefined)
+        writable()[savedReply] = {
+          ...messages[savedReply],
+          streamId: preview.id
+        };
+      turns.delete(preview.id);
+      continue;
+    }
+    const prose = preview.parts.slice(segment).filter(Boolean).join('\n\n');
+    const rows = [];
+    if (preview.calls.length) {
+      const activity = {
+        role: 'activity',
+        id: `tools:${preview.id}`,
+        live:
+          !preview.closed && !stopping && Boolean(execution(target)?.running),
+        calls: preview.calls
+      };
+      rows.push(activity);
+      target.toolLabel = liveToolLabel(activity);
+    }
+    if (prose)
+      rows.push({
+        id: preview.id,
+        role: 'assistant',
+        text: prose,
+        files: [],
+        provisional: true
+      });
+    if (rows.length) writable().splice(end, 0, ...rows);
+  }
+  target.terminalGap = Boolean(
+    turn?.closed &&
+    !target.fresh &&
+    (turn.final
+      ? !snapshot?.messages.some(row => row.id === turn.final)
+      : snapshot?.running)
+  );
+  renderMessages(messages, live, sent, settlingCache);
+}
+
+function paintLive(id) {
+  const owner = connection;
+  const view = current;
+  if (phase !== 'ready' || view?.id !== id || view.replyFrame !== undefined)
+    return;
+  view.replyFrame = requestAnimationFrame(() => {
+    delete view.replyFrame;
+    if (
+      connection !== owner ||
+      current !== view ||
+      view.scheduled !== undefined
+    )
+      return;
+    renderTopicMessages(view, view.liveHistory || Boolean(view.snapshot));
+    controls();
+  });
+}
+
+function pruneDeliveries() {
+  for (const entry of outbox.values()) {
+    const topic = topics.get(entry.id);
+    if (
+      !topic ||
+      (entry.fence !== topic.historyTarget &&
+        !(entry.id === current?.id && entry.fence === current.initialized) &&
+        operations.get(operationKey(entry.id)) !== 'send' &&
+        entry.state !== 'failed')
+    )
+      removeDelivery(entry);
+  }
 }
 
 function reconcileDelivery(owner, target) {
   const {id, snapshot} = target;
+  const rows = snapshot.messages;
+  const start = rows.findLastIndex(row => row.role === 'separator') + 1;
+  for (const entry of outbox.values())
+    if (
+      entry.id === id &&
+      entry.fence === snapshot.fence &&
+      entry.state !== 'failed' &&
+      rows.some(
+        (row, i) =>
+          i >= start &&
+          row.role === 'user' &&
+          row.submissionId === entry.submissionId
+      )
+    )
+      removeDelivery(entry);
   const delivery = marker(id);
   if (
-    delivery &&
-    snapshot.messages.some(
-      row => row.role === 'user' && row.submissionId === delivery.submissionId
-    )
+    !delivery ||
+    delivery.state === 'prepared' ||
+    snapshot.busy ||
+    delivery.fence !== snapshot.fence
   ) {
-    markDelivery(id, null);
-    settleSubmittedDraft(id);
-  }
-  if (marker(id) !== delivery || snapshot.busy) {
     clearTimeout(target.historyCheck);
     target.historyCheck = undefined;
     return;
   }
-  if (
-    !delivery?.admitted ||
-    delivery.checks >= historyChecks.length ||
-    target.historyCheck !== undefined
-  )
-    return;
-  // Admission can precede both the busy event and the transcript. Probe only
-  // the visible idle topic, without depending on another event arriving.
-  target.historyCheck = setTimeout(() => {
-    target.historyCheck = undefined;
-    if (
-      connection !== owner ||
-      current !== target ||
-      !target.fresh ||
-      marker(id) !== delivery
-    )
-      return;
-    delivery.checks++;
-    refreshCurrent();
-  }, historyChecks[delivery.checks]);
+  if (target.historyCheck !== undefined || target.deliveryCheck) return;
+  const scoped = () =>
+    connection === owner &&
+    current === target &&
+    marker(id) === delivery &&
+    composerFence(target) === delivery.fence;
+  if (delivery.checks < historyChecks.length) {
+    target.historyCheck = setTimeout(() => {
+      target.historyCheck = undefined;
+      if (!scoped() || !target.fresh) return;
+      delivery.checks++;
+      refreshCurrent();
+    }, historyChecks[delivery.checks]);
+  } else if (delivery.reviewing || !delivery.receiptChecked) {
+    const check = (target.deliveryCheck = new AbortController());
+    void owner.client
+      .deliveryReceipt(
+        id,
+        delivery.fence,
+        delivery.submissionId,
+        delivery.admission,
+        check.signal
+      )
+      .then(receipt => {
+        if (!scoped()) return;
+        const reviewed = delivery.reviewing;
+        delivery.receiptChecked = true;
+        delete delivery.reviewing;
+        if (receipt) {
+          delivery.state = 'accepted';
+          delivery.admission = receipt.admission_id;
+          const exact = receipt.result?.persisted_turn;
+          const user = exact?.user_row_id;
+          if (
+            receipt.status === 'terminal' &&
+            Number.isSafeInteger(user) &&
+            receipt.result?.session_id === delivery.fence &&
+            user > 0 &&
+            Array.isArray(exact.row_ids) &&
+            exact.row_ids.includes(user) &&
+            (!exact.submission_id ||
+              exact.submission_id === delivery.submissionId)
+          )
+            delivery.savedRow = user;
+          saveTabDrafts();
+        }
+        delivery.reviewed =
+          reviewed && (!receipt || receipt.status === 'terminal');
+        renderTopicMessages(target, false);
+      })
+      .catch(() => {
+        if (scoped()) {
+          delete delivery.reviewing;
+          notices.set(operationKey(id), 'Delivery check failed. Try again.');
+        }
+      })
+      .finally(() => {
+        delete delivery.reviewing;
+        if (target.deliveryCheck === check) delete target.deliveryCheck;
+        if (current === target) controls();
+      });
+  }
 }
 function closeConnection() {
   const owner = connection;
@@ -1779,6 +2132,7 @@ function closeConnection() {
   owner?.reading?.abort();
   if (current) {
     clearTimeout(current.historyCheck);
+    current.deliveryCheck?.abort();
     current.historyCheck = undefined;
     current.fresh = false;
     current.liveHistory = false;
@@ -1823,8 +2177,9 @@ function clearAccount() {
   appModelView = null;
   client?.close();
   client = null;
-  deliveryMarkers.clear();
-  pendingMessages.clear();
+  for (const entry of outbox.values()) releaseDraft(entry.composition);
+  outbox.clear();
+  operations.clear();
   acknowledgedSteers.clear();
   current?.finishSendCheck?.();
   current?.cancelSend?.();
@@ -1837,10 +2192,6 @@ function clearAccount() {
   topicsNote = '';
   backPending = false;
   for (const id of drafts.keys()) clearDraft(id);
-  for (const id of submittedDrafts.keys()) settleSubmittedDraft(id);
-  for (const queued of unsentDrafts.values())
-    for (const composition of queued) releaseDraft(composition);
-  unsentDrafts.clear();
   renderDraftImages();
   pickerOwner = undefined;
   picker.value = '';
@@ -1906,33 +2257,30 @@ async function connect() {
     $('#account').hidden = false;
     if (!client) {
       const active = new HermesClient({
-        onChange(id, readAck = false) {
+        onChange(id, readAck = false, target, deleted = false) {
           if (connection?.client !== active) return;
-          if (!readAck && current?.id === id) refreshCurrent();
+          if (deleted && operations.get(operationKey(id)) !== 'delete') {
+            topics.delete(id);
+            discardTopicDrafts(id);
+            discardHistory(id);
+            if (current?.id === id) applyLocation(true);
+            renderTopics();
+          } else if (
+            target &&
+            topics.has(id) &&
+            topics.get(id).historyTarget !== target
+          ) {
+            topics.set(id, {...topics.get(id), historyTarget: target});
+            discardTopicDeliveries(id, target, true);
+            if (current?.id === id) showRoute(id);
+          }
+          if (!readAck && current?.id === id) {
+            paintLive(id);
+            refreshCurrent();
+          }
           refreshTopics();
         },
-        onReply(id) {
-          const owner = connection;
-          if (
-            phase !== 'ready' ||
-            owner?.client !== active ||
-            current?.id !== id ||
-            !current.snapshot?.reply ||
-            owner.replyFrame
-          )
-            return;
-          const target = current;
-          owner.replyFrame = requestAnimationFrame(() => {
-            owner.replyFrame = undefined;
-            if (
-              connection !== owner ||
-              current !== target ||
-              !target.snapshot?.reply
-            )
-              return;
-            renderTopicMessages(target, true);
-          });
-        },
+        onReply: paintLive,
         onDisconnect() {
           if (connection?.client === active) disconnected();
         }
@@ -1958,6 +2306,10 @@ async function connect() {
     owner.created.clear();
     registryKnown = true;
     loadTabDrafts();
+    for (const entry of outbox.values()) {
+      entry.checks = 0;
+      entry.receiptChecked = entry.reviewed = false;
+    }
     topicsNote = '';
     phase = 'ready';
     retryDelay = 1000;
@@ -1984,6 +2336,14 @@ $('#topics-resume').onclick = refreshTopics;
 // ponytail: one profile-wide snapshot every 5s in the foreground; use a stock
 // activity subscription instead if Hermes exposes one.
 setInterval(() => {
+  if (
+    [...outbox.values()].some(
+      entry => !entry.expired && Date.now() - entry.time >= outboxLifetime
+    )
+  ) {
+    saveTabDrafts();
+    controls();
+  }
   if (!document.hidden && topics.size && !connection?.listing) refreshTopics();
 }, 5000);
 $('#account').addEventListener('submit', async event => {
@@ -2021,7 +2381,12 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('offline', disconnected);
 window.addEventListener('pagehide', () => {
-  if (draftSaveTimer !== undefined) saveTabDrafts();
+  current?.cancelSend?.();
+  // No queued local operation can reach the socket after this point. Keep
+  // attempted submissions uncertain, even if teardown later loses the ack.
+  for (const entry of outbox.values())
+    if (entry.state === 'prepared') entry.state = 'failed';
+  if (draftSaveTimer !== undefined || outbox.size) saveTabDrafts();
   suspended = true;
   clearTimeout(retryTimer);
   retryTimer = undefined;
@@ -2564,8 +2929,6 @@ deleteButton.onclick = async event => {
     if (account !== actor) return;
     discardHistory(id);
     discardTopicDrafts(id);
-    markDelivery(id);
-    deliveryMarkers.delete(id);
     notices.delete(key);
     stopRequested.delete(key);
     topics.delete(id);
@@ -2675,6 +3038,7 @@ async function changeTopic(
     } else if (kind === 'fresh') await client.freshTopic(id, fence);
     else return false;
     if (account === actor && kind === 'fresh') {
+      discardTopicDeliveries(id);
       if (current?.id === id) {
         connection?.reading?.abort();
         invalidateTopicHistory(current);
@@ -2705,6 +3069,9 @@ async function chatAction(action) {
   if ((action === 'stop' ? stop : send).disabled) return;
   const view = current;
   const {id, snapshot} = view;
+  const fence = composerFence(view);
+  const active = execution(view);
+  const generation = active?.runningGeneration;
   const actor = account,
     key = operationKey(id),
     scope = cacheScope;
@@ -2713,15 +3080,26 @@ async function chatAction(action) {
     account === actor && cacheScope === scope && draftAccountEpoch === epoch;
   let owner = connection;
   const composition = drafts.get(id);
-  const intent = action === 'send' && !view.fresh && new AbortController();
-  const submissionId = action === 'send' ? requestId() : null;
+  const intent = action === 'send' && new AbortController();
+  const deferred =
+    intent && !view.fresh && !(active && !active.busy && view.terminalGap);
+  const delivery = intent && {
+    id,
+    fence,
+    submissionId: requestId(),
+    composition,
+    state: 'prepared',
+    admission: null,
+    time: Date.now(),
+    checks: 0
+  };
   operations.set(key, action);
   notices.delete(key);
   if (action !== 'stop' && document.activeElement === send)
     draft.focus({preventScroll: true});
-  if (submissionId) {
+  if (delivery) {
     rememberDraftView();
-    submittedDrafts.set(id, composition);
+    outbox.set(delivery.submissionId, delivery);
     drafts.delete(id);
     saveTabDrafts();
     showDraft(id);
@@ -2731,7 +3109,8 @@ async function chatAction(action) {
   }
   controls();
   try {
-    if (submissionId) {
+    if (delivery) {
+      const {submissionId} = delivery;
       const body = composition.value.trim();
       const reply = composition.reply;
       const message = {
@@ -2749,28 +3128,35 @@ async function chatAction(action) {
         if (item.url) message.stagedImages.push(item);
         else message.fileNames.push(item.file.name);
       }
-      pendingMessages.set(id, message);
-      renderMessages(
-        snapshot?.messages ?? cachedMessages(view),
-        false,
-        message,
-        true
-      );
-      let guard;
-      if (intent) {
-        const notSent = () =>
-          Object.assign(new Error('Send no longer current.'), {
-            notSubmitted: true
-          });
-        view.cancelSend = () => intent.abort(notSent());
-        const onRoute = () =>
-          current === view &&
-          account === actor &&
-          cacheScope === scope &&
+      delivery.message = message;
+      renderTopicMessages(view, false, false, submissionId);
+      const notSent = () =>
+        Object.assign(new Error('Send no longer current.'), {
+          notSubmitted: true
+        });
+      if (deferred) view.cancelSend = () => intent.abort(notSent());
+      const canSubmit = (target = fence) => {
+        const listed = topics.get(id)?.historyTarget;
+        return (
+          !intent.signal.aborted &&
+          sameDraftAccount() &&
+          outbox.get(submissionId) === delivery &&
+          connection === owner &&
+          phase === 'ready' &&
           navigator.onLine &&
-          !backPending &&
-          !topicsReturn &&
-          location.hash === chatHash + encodeURIComponent(id);
+          (!deferred ||
+            (current === view &&
+              !backPending &&
+              !topicsReturn &&
+              location.hash === chatHash + encodeURIComponent(id) &&
+              !view.readFailed &&
+              composerFence(view) === target)) &&
+          !(owner?.client.execution(id, target)?.busy ?? view.snapshot?.busy) &&
+          target === delivery.fence &&
+          (listed === target || (listed === fence && target !== fence))
+        );
+      };
+      if (deferred) {
         owner = await new Promise(resolve => {
           const deadline = setTimeout(() => view.finishSendCheck?.(), 30_000);
           view.finishSendCheck = verified => {
@@ -2779,15 +3165,6 @@ async function chatAction(action) {
           };
         });
         delete view.finishSendCheck;
-        const canSubmit = (target = composition.fence) =>
-          !intent.signal.aborted &&
-          onRoute() &&
-          connection === owner &&
-          phase === 'ready' &&
-          !view.readFailed &&
-          !view.snapshot?.busy &&
-          (view.snapshot?.fence === composition.fence ||
-            view.snapshot?.fence === target);
         if (!canSubmit()) throw notSent();
         let verified;
         try {
@@ -2803,38 +3180,51 @@ async function chatAction(action) {
           throw notSent();
         }
         if (!view.fresh || !canSubmit()) throw notSent();
-        guard = {canSubmit, signal: intent.signal};
       }
-      const admitted = await owner.client.send(
+      if (!canSubmit()) throw notSent();
+      const ack = new AbortController();
+      const admission = await owner.client.send(
         id,
         message.text,
         submissionId,
         composition.fence,
         composition.images,
         {
-          guard,
+          guard: {canSubmit, signal: intent.signal},
+          ack: ack.signal,
+          onInitialize(target) {
+            if (!sameDraftAccount() || outbox.get(submissionId) !== delivery)
+              return;
+            delivery.fence = composition.fence = message.fence = target;
+            if (
+              current === view &&
+              [fence, target].includes(view.topic.historyTarget)
+            ) {
+              view.initialized = target;
+              const next = drafts.get(id);
+              if (next?.fence === fence) next.fence = target;
+              renderTopicMessages(view, false);
+              controls();
+            }
+            saveTabDrafts();
+          },
           onSubmit(fence, uploadedImages) {
             delete view.cancelSend;
-            message.fence = fence;
             message.uploadedImages = uploadedImages;
-            if (sameDraftAccount()) markDelivery(id, submissionId);
+            delivery.state = 'attempted';
+            delivery.abortAck = () => ack.abort();
+            saveTabDrafts();
           }
         }
       );
-      if (sameDraftAccount()) {
-        if (marker(id)?.submissionId === submissionId)
-          markDelivery(id, admitted ? submissionId : null, admitted);
-        if (admitted) {
-          // Acknowledged sends must not retain Files in a background topic.
-          // A later visit can show their names until saved history arrives.
-          if (message.stagedImages.length) {
-            message.fileNames = composition.images.map(({file}) => file.name);
-            delete message.stagedImages;
-          }
-          settleSubmittedDraft(id);
+      if (sameDraftAccount() && outbox.get(submissionId) === delivery) {
+        if (admission) {
+          delivery.state = 'accepted';
+          delivery.admission = admission;
+          saveTabDrafts();
         } else {
-          settleSubmittedDraft(id, true);
-          if (current?.id === id) renderWithoutPending(current);
+          failDelivery(delivery);
+          if (current?.id === id) renderTopicMessages(current, false);
           notices.set(
             key,
             reply
@@ -2845,12 +3235,7 @@ async function chatAction(action) {
       }
     } else if (action === 'steer') {
       const text = composition.value.trim();
-      const accepted = await owner.client.steer(
-        id,
-        snapshot.fence,
-        snapshot.runningGeneration,
-        text
-      );
+      const accepted = await owner.client.steer(id, fence, generation, text);
       if (sameDraftAccount()) {
         if (!accepted) {
           delete composition.mayHaveSteered;
@@ -2861,18 +3246,15 @@ async function chatAction(action) {
           );
         } else {
           let group = acknowledgedSteers.get(id);
-          if (
-            group?.fence !== snapshot.fence ||
-            group.generation !== snapshot.runningGeneration
-          ) {
+          if (group?.fence !== fence || group.generation !== generation) {
             group = {
-              fence: snapshot.fence,
-              generation: snapshot.runningGeneration,
+              fence,
+              generation,
               entries: []
             };
             acknowledgedSteers.set(id, group);
           }
-          const after = snapshot.messages.reduce(
+          const after = (snapshot?.messages ?? []).reduce(
             (max, row) =>
               Number.isSafeInteger(row.id) ? Math.max(max, row.id) : max,
             0
@@ -2885,20 +3267,27 @@ async function chatAction(action) {
             steerPreview: true,
             after
           });
-          if (current?.id === id && current.snapshot)
-            renderTopicMessages(current, true);
+          if (current?.id === id) renderTopicMessages(current, true);
           if (drafts.get(id) === composition) clearDraft(id);
         }
       }
     } else {
-      await owner.client.stop(id, snapshot.fence);
-      if (account === actor) stopRequested.add(key);
+      await owner.client.stop(id, fence, generation);
+      if (
+        sameDraftAccount() &&
+        execution(view)?.runningGeneration === generation
+      )
+        stopRequested.add(key);
     }
   } catch (error) {
-    if (submissionId && error?.notSubmitted === true && sameDraftAccount()) {
-      markDelivery(id, null);
-      settleSubmittedDraft(id, true);
-      if (current?.id === id) renderWithoutPending(current);
+    if (
+      delivery &&
+      error?.notSubmitted === true &&
+      sameDraftAccount() &&
+      !delivery.savedRow
+    ) {
+      failDelivery(delivery);
+      if (current?.id === id) renderTopicMessages(current, false);
       notices.set(
         key,
         error.modelNotice ??
@@ -2930,7 +3319,8 @@ async function chatAction(action) {
     }
   } finally {
     if (intent) delete view.cancelSend;
-    operations.delete(key);
+    if (delivery) delete delivery.abortAck;
+    if (sameDraftAccount()) operations.delete(key);
     if (account === actor) refreshTopics();
     if (current?.id === id && key === operationKey(id)) refreshCurrent();
     controls();
@@ -2940,12 +3330,27 @@ $('#composer').onsubmit = event => {
   event.preventDefault();
   void chatAction(send.dataset.action);
 };
+let pressedAction;
+send.addEventListener('pointerdown', () => {
+  pressedAction = {view: current, action: send.dataset.action};
+});
+send.addEventListener('click', event => {
+  if (
+    event.detail &&
+    pressedAction &&
+    (pressedAction.view !== current ||
+      pressedAction.action !== send.dataset.action)
+  )
+    event.preventDefault();
+  pressedAction = undefined;
+});
 // Tapping Send while typing must not take focus from the draft.
 send.addEventListener('mousedown', event => {
   if (send.dataset.action === 'send' && document.activeElement === draft)
     event.preventDefault();
 });
 $('#thread').addEventListener('message-reply', event => {
+  if (composerFence(current) !== current?.snapshot?.fence) return;
   if (!current?.snapshot || draft.readOnly) return;
   const composition = drafts.get(current.id) ?? {
     value: draft.value,
@@ -3134,18 +3539,26 @@ review.onclick = () => {
 };
 $('#resume-sending').onclick = () => {
   if (!current || $('#resume-sending').hidden) return;
-  markDelivery(current.id, null);
-  settleSubmittedDraft(current.id, true);
-  renderMessages(current.snapshot.messages, false);
+  const delivery = marker(current.id);
+  if (!delivery) return;
+  delivery.reviewing = true;
+  delivery.reviewed = false;
+  refreshCurrent();
+};
+$('#dismiss-delivery').onclick = () => {
+  if (!current || $('#dismiss-delivery').hidden) return;
+  const delivery = marker(current.id);
+  if (!delivery?.reviewed) return;
+  removeDelivery(delivery);
+  renderTopicMessages(current, false);
   controls();
-  draft.focus();
+  draft.focus({preventScroll: true});
 };
 recoverDraft.onclick = () => {
   if (recoverDraft.hidden || recoverDraft.disabled) return;
-  const {id} = current;
-  const queued = unsentDrafts.get(id);
-  restoreDraft(id, queued.shift());
-  if (!queued.length) unsentDrafts.delete(id);
+  const failed = unsent(current.id);
+  if (failed.textUnavailable) removeDelivery(failed);
+  else restoreUnsent(failed);
   controls();
   draft.focus({preventScroll: true});
 };

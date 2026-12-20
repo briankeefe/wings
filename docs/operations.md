@@ -182,7 +182,7 @@ whose reply may include raw archive rows for exact attachment reconciliation.
 Prefetch does not mark topics read or authorize sending. An explicit Send can
 wait in the open page during a transient connection or history check; it cannot
 submit until Wings verifies the same signed-in account and idle topic binding.
-No pending message is saved to the history cache or submitted on reload.
+The history cache never stores provisional replies or pending sends.
 
 ### Unsent drafts
 
@@ -190,10 +190,35 @@ The signed-in tab keeps up to 12 active topic drafts in `sessionStorage`, with
 limits of 16,384 UTF-16 code units per draft and 131,072 total including metadata.
 Reload restores only operator text, scoped to the verified account, Hermes
 profile, topic, and original context. Quote and attachment presence is recorded
-for review, not their contents or filenames. No pending submissions or transcript
-text are saved as drafts. Draft records are removed on clear, submission, topic
-deletion, sign-out, expired sign-in, or an account or profile change. Drafts
-still work in memory if tab storage is unavailable or the draft exceeds the limits.
+for review, not their contents or filenames. Draft records are removed on
+clear, submission, topic deletion, sign-out, expired sign-in, or a detected
+account or profile change. Drafts still work in memory if tab storage is
+unavailable or the draft exceeds the limits.
+
+### Delivery recovery
+
+The same tab retains up to 12 deliberate Sends for up to 24 hours, in the same
+128 KiB budget as drafts. The outbox keeps submission and admission IDs, the
+exact topic binding, and bounded operator text. It stores neither credentials
+nor attachment bytes, filenames, or quote text. If the caption or attachment
+cannot be recovered after reload, Wings says so. In-memory recovery still
+works if storage is unavailable. Leaving a topic cancels a deferred Send that
+is still waiting for authorization, not one already uploading or submitted.
+
+Reconnect and **Check delivery** only read the authorized binding, transcript,
+and applicable receipt. A lost admission acknowledgement does not mean the
+message wasn't sent. Stock deduplicates only within the same principal,
+execution binding, request ID, and equivalent payload. Wings cannot guarantee
+the identical stock payload after a reload or a settings change, and stock
+does not expose a receipt lookup by submission ID alone. Wings never replays
+an uncertain Send or makes it an editable draft. An unresolved copy can be
+dismissed explicitly after checking, without cancelling or resending it.
+Deletion, Start fresh, and account or profile invalidation purge the affected
+records; browsers that deny storage access can only clear the in-memory copy.
+
+Wings checks the idle state and topic binding under the registry lock
+before each guarded Send. This serializes Wings clients. Stock Hermes can
+still queue a prompt if a non-Wings writer races the check and stock admission.
 
 ### Session rotation and media
 

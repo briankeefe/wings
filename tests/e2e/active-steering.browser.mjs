@@ -417,16 +417,18 @@ await run('active-steering', async ({context, page, screenshot}) => {
   await release('release');
   const followUp = assistant.getByText('Stock Hermes ran a follow-up.');
   await followUp.waitFor();
-  await status(page, 'Receiving reply');
   await eventually(
     () => resumeIdle,
     'The stock transcript arrives before the idle event'
   );
+  await comet.waitFor({state: 'hidden'});
+  await message.fill('A new explicit send');
   assert.equal(
-    await comet.isVisible(),
-    true,
-    'Refreshed history keeps the comet'
+    await send.isEnabled(),
+    false,
+    'A held idle event cannot authorize Send'
   );
+  await message.fill('');
   assert.equal(await notice.textContent(), '');
   assert.deepEqual(await user.allTextContents(), [
     'Steering tool turn',

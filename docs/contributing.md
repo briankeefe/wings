@@ -55,6 +55,12 @@ Use `--suite internal-transcript` to check persisted Hermes automation and recov
 
 Use `--suite live-reply` to gate three real model chunks and completion independently on stock Hermes. It checks Markdown safety, reconnect replay, topic isolation, Stop, sent-message anchoring, and manual scrolling on both layouts. The Chat header comet stays active as text streams, goes quiet during disconnect or Stop, and returns on reconnect only if the topic is still replying.
 
+Use `--suite weak-link-delivery` to delay inbound stock frames by 800 ms on
+both layouts and additionally hold transcript and receipt responses. The
+fixture measures time from the first delta to visible text and from the
+terminal frame to the next enabled Send, submits an explicit follow-up before
+history is released, and verifies that the saved reply reuses its mounted row.
+
 Use `--suite background-work` to check a real detached stock Hermes delegation, foreground priority, topic isolation, Send, Start fresh, reconnect, and completion on both layouts. Detached work alone shows its own status without lighting the Chat header or Topics row.
 
 Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to check JPEG and PNG previews, original download names and bytes, reload, and Files Jump through authenticated stock receipts. A steered turn exercises two attachments on a receipt that identifies the committed reply without proving the whole turn. The suite also checks ordinary links and file downloads, and that Markdown images, scratch paths, and Desktop preview directives don't become attachments.
@@ -94,7 +100,9 @@ rows, reset, and quota refusal.
 Use `--suite accepted-history` to hold real history replies during an idle
 refresh. It checks that explicit Send appears immediately, submits once after
 validation, and restores the draft if validation fails. It also checks offline
-Send and recovery after a missing history row or admission acknowledgement.
+Send, proven self-initialization, and recovery with held or lost
+acknowledgement and stale history. It reloads before and after stock admission,
+checks tab isolation and attachment omission, and counts actual Send frames.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It also checks that prefetch and repeated projection never mark or count an event twice.
 

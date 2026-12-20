@@ -35,7 +35,8 @@ let page,
 let bottomPosition,
   followPaused = false,
   newestRow = 0;
-let pendingRow, settledImageRow;
+let optimisticRows = new Map(),
+  settledImageRow;
 let sendAnchor,
   sendRoom = 0;
 
@@ -345,6 +346,9 @@ function sameMessage(a, b) {
     a.role === b.role &&
     a.cached === b.cached &&
     a.text === b.text &&
+    a.provisional === b.provisional &&
+    a.optimistic === b.optimistic &&
+    a.settled === b.settled &&
     a.files.length === b.files.length &&
     (a.fileNames?.length ?? 0) === (b.fileNames?.length ?? 0) &&
     (!a.fileNames || a.fileNames.every((name, i) => name === b.fileNames[i])) &&
@@ -528,7 +532,7 @@ function insertMessageBody(article, message, before = null) {
     article.insertBefore(node('p', 'file-note', `Attached: ${name}`), before);
 }
 
-function messageRow(message, id, images) {
+function messageRow(message, id, images, existing) {
   if (message.role === 'activity') return activityRow(message);
   if (message.role === 'separator') {
     const boundary = node('div', 'context-separator', message.content);
@@ -541,14 +545,17 @@ function messageRow(message, id, images) {
   const user = message.role === 'user';
   const scheduled = message.role === 'cron';
   const author = user ? 'User' : scheduled ? 'Scheduled result' : 'Assistant';
-  const article = node(
-    'article',
-    user ? 'msg yours' : scheduled ? 'msg cron-note' : 'msg'
-  );
+  const article =
+    existing ??
+    node('article', user ? 'msg yours' : scheduled ? 'msg cron-note' : 'msg');
+  if (existing) article.replaceChildren();
   article.dataset.id = id;
   article.dataset.role = message.role;
   article.toggleAttribute('data-provisional', Boolean(message.provisional));
-  article.setAttribute('aria-label', author);
+  article.setAttribute(
+    'aria-label',
+    message.optimistic && !message.settled ? 'Unconfirmed user message' : author
+  );
   article.tabIndex = -1;
   if (scheduled) article.append(node('span', 'meta', author));
   insertMessageBody(article, message);
@@ -822,6 +829,7 @@ function renderSearch() {
   for (const [id, {message}] of rows) {
     if (
       message.provisional ||
+      message.optimistic ||
       message.role === 'separator' ||
       message.role === 'activity'
     )
@@ -909,10 +917,10 @@ export function clearView() {
   setWorkspace(null);
   loaded = false;
   newestRow = 0;
-  releaseImages(pendingRow?.images);
+  for (const row of optimisticRows.values()) releaseImages(row.images);
+  optimisticRows.clear();
   releaseImages(settledImageRow?.images);
   settledImageRow = undefined;
-  pendingRow = undefined;
   restoreScroll = null; // Anchor the first visible snapshot, not the previous visit.
   query = '';
   keyword.value = '';
@@ -933,13 +941,7 @@ function animateArrival(element, sent = false) {
   ).id = 'message-arrival';
 }
 
-export function renderMessages(
-  messages,
-  live,
-  pending,
-  sent = false,
-  settlingCache = false
-) {
+export function renderMessages(messages, live, sent, settlingCache = false) {
   const motion =
     loaded &&
     !reducedMotion.matches &&
@@ -955,9 +957,9 @@ export function renderMessages(
     if (!followingUpdate && !sent) stopBottom();
     else if (movedUp()) stopBottom(true);
   }
-  if (sent && pending) {
+  if (sent) {
     stopBottom(true);
-    sendAnchor = {id: pending.submissionId, before: feed.scrollTop};
+    sendAnchor = {id: sent, before: feed.scrollTop};
     feed.setAttribute('data-anchor-send', '');
     sendObserver.observe(thread);
     sendObserver.observe(feed);
@@ -976,6 +978,8 @@ export function renderMessages(
     messages.map(message => [String(message.id), message])
   );
   const next = new Map();
+  const nextOptimistic = new Map();
+  const moved = new Set();
   let changed = !loaded || unique.size !== rows.size;
   const former = rows.keys();
   // The cache omits actions and attachments, so its elements may be replaced.
@@ -993,18 +997,13 @@ export function renderMessages(
     nextSend = false;
   for (const [id, message] of unique) {
     if (former.next().value !== id) changed = true;
-    const old = rows.get(id);
-    if (!old && message.steerPreview) steerArrived = true;
-    if (
-      pending &&
-      message.role === 'user' &&
-      message.submissionId === pending.submissionId
-    )
-      pending = undefined;
+    const prior = rows.get(id);
     const echo =
-      pendingRow &&
-      message.role === 'user' &&
-      message.submissionId === pendingRow.message.submissionId;
+      message.submissionId && optimisticRows.get(message.submissionId);
+    const stream = message.streamId && rows.get(message.streamId);
+    const old = prior ?? echo ?? stream;
+    if (!old && message.steerPreview) steerArrived = true;
+    if (old && old !== prior) moved.add(old.element);
     if (typeof message.id === 'number')
       newestRow = Math.max(newestRow, message.id);
     if (
@@ -1015,23 +1014,41 @@ export function renderMessages(
       next.set(id, old);
     } else {
       let element;
-      const localEcho = echo && exactImageEcho(pendingRow, message);
+      const localEcho =
+        echo && !message.optimistic && exactImageEcho(echo, message);
       if (
-        echo &&
-        (localEcho ||
-          (!pendingRow.images?.length &&
-            sameMessage(pendingRow.message, message)))
+        localEcho ||
+        (echo &&
+          !echo.images?.length &&
+          !message.optimistic &&
+          !message.files.length)
       ) {
-        element = pendingRow.element;
+        element = echo.element;
         element.dataset.id = id;
         element.setAttribute('aria-label', 'User');
-        if (localEcho) {
-          while (element.firstElementChild?.matches('p'))
-            element.firstElementChild.remove();
-          insertMessageBody(element, message, element.firstChild);
-        }
+        while (element.firstElementChild?.matches('p'))
+          element.firstElementChild.remove();
+        insertMessageBody(element, message, element.firstChild);
+      } else if (echo && message.optimistic) {
+        element = echo.element;
+        element.setAttribute(
+          'aria-label',
+          message.settled ? 'User' : 'Unconfirmed user message'
+        );
+      } else if (old?.message.provisional && message.role === 'assistant') {
+        element = messageRow(message, id, undefined, old.element);
       } else {
-        element = messageRow(message, id);
+        const images = message.stagedImages?.map(item => {
+          const {file, url} = item;
+          item.url = null;
+          return {
+            name: file.name,
+            type: file.type,
+            url: url ?? URL.createObjectURL(file)
+          };
+        });
+        element = messageRow(message, id, images);
+        next.set(id, {message, element, images});
       }
       if (
         arrivals &&
@@ -1044,27 +1061,38 @@ export function renderMessages(
         match = element;
         match.classList.add('matched');
       }
-      old?.element.replaceWith(element);
-      const row = {message, element};
+      if (old && old.element !== element) old.element.replaceWith(element);
+      if (!next.has(id))
+        next.set(id, {
+          message,
+          element,
+          images:
+            localEcho || (echo && message.optimistic) ? echo.images : undefined
+        });
       if (localEcho) {
-        // Keep only the latest settled send's URLs. Older loaded thumbnails
-        // stay mounted; their viewers can use the canonical attachment.
         releaseImages(settledImageRow?.images, false);
-        settledImageRow = row;
-        row.images = pendingRow.images;
-        pendingRow.images = undefined;
-        for (const [i, local] of row.images.entries())
+        if (settledImageRow) settledImageRow.images = undefined;
+        settledImageRow = next.get(id);
+        for (const [i, local] of echo.images.entries())
           local.savedURL = message.files[i].url;
       }
-      next.set(id, row);
       changed = true;
     }
+    const row = next.get(id);
+    if (message.optimistic) nextOptimistic.set(message.submissionId, row);
     if (sendAnchor && message.role === 'user' && message.submissionId) {
       if (message.submissionId === sendAnchor.id)
         anchoredRow = next.get(id).element;
       else if (anchoredRow) nextSend = true;
     }
   }
+  for (const [submissionId, row] of optimisticRows)
+    if (
+      row.images &&
+      nextOptimistic.get(submissionId)?.images !== row.images &&
+      settledImageRow?.images !== row.images
+    )
+      releaseImages(row.images);
   if (
     settledImageRow &&
     next.get(settledImageRow.element.dataset.id) !== settledImageRow
@@ -1072,38 +1100,14 @@ export function renderMessages(
     releaseImages(settledImageRow.images);
     settledImageRow = undefined;
   }
-  if (pendingRow?.message !== pending) {
-    releaseImages(pendingRow?.images);
-    pendingRow = undefined;
-    changed = true;
-    if (pending) {
-      // The mounted row owns the URL, not the File. If we left and came
-      // back during upload, the in-flight draft can make a new one.
-      const images = pending.stagedImages?.map(item => {
-        const {file, url} = item;
-        item.url = null;
-        return {
-          name: file.name,
-          type: file.type,
-          url: url ?? URL.createObjectURL(file)
-        };
-      });
-      const element = messageRow(
-        pending,
-        `pending:${pending.submissionId}`,
-        images
-      );
-      element.setAttribute('aria-label', 'Unconfirmed user message');
-      pendingRow = {message: pending, element, images};
-    }
-  }
+  optimisticRows = nextOptimistic;
   if (sendAnchor) {
     if (nextSend) {
       stopSendAnchor();
       followPaused = !atTail;
       follow = atTail;
     } else {
-      sendAnchor.row = anchoredRow ?? pendingRow?.element;
+      sendAnchor.row = anchoredRow;
     }
   }
   if (changed) {
@@ -1122,20 +1126,13 @@ export function renderMessages(
         ? first
         : null;
     const before = anchor?.getBoundingClientRect().top;
-    for (const [id, {element}] of rows) if (!next.has(id)) element.remove();
+    for (const [id, {element}] of rows)
+      if (!next.has(id) && !moved.has(element)) element.remove();
     rows = next;
-    const children = [...rows.values()].map(row => row.element);
-    if (pendingRow) {
-      const tail = messages.findIndex(
-        message => message.steerPreview || message.live || message.provisional
-      );
-      children.splice(
-        tail === -1 ? children.length : tail,
-        0,
-        pendingRow.element
-      );
-    }
-    placeChildren(thread, children);
+    placeChildren(
+      thread,
+      [...rows.values()].map(row => row.element)
+    );
     if (anchor) {
       const shift = anchor.getBoundingClientRect().top - before;
       if (shift) feed.scrollTop += shift;
@@ -1165,6 +1162,6 @@ export function renderMessages(
     (steerArrived || thread.lastElementChild !== previousTail)
   )
     followBottom();
-  if (motion && sent && pendingRow) animateArrival(pendingRow.element, true);
+  if (motion && sent && anchoredRow) animateArrival(anchoredRow, true);
   if (arrivals) for (const element of arrivals) animateArrival(element);
 }
