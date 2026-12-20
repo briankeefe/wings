@@ -1275,6 +1275,8 @@ function showRoute(id, focus = false, scheduled) {
         turns: new Map()
       }
     : null;
+  for (const entry of outbox.values())
+    if (entry.id === previous && entry.savedRow) removeDelivery(entry);
   clearView();
   setTopicSwitch(false);
   app.dataset.page = current ? 'chat' : 'topics';
@@ -1569,6 +1571,7 @@ async function warmHistory(owner) {
         )
       : undefined;
     if (history && canRead()) {
+      if (reconcileSavedRows(id, history.target, history.preview)) controls();
       void disk?.save(history);
       rememberTopicHistory(scope, id, history);
     } else if (history === null && canRead()) discardHistory(id);
@@ -1675,7 +1678,26 @@ async function readCurrent(owner) {
             segment !== target.snapshot.fence
           )
             pruneTopicCache(scope, id => id !== target.id);
-          else invalidateTopicHistory(target, nextTarget, false);
+          else if (
+            segment &&
+            segment === target.bound &&
+            segment === composerFence(target) &&
+            (target.turns.size ||
+              [...outbox.values()].some(
+                entry =>
+                  entry.id === target.id &&
+                  entry.fence === segment &&
+                  entry.state !== 'failed'
+              ))
+          ) {
+            // A cursor reset invalidates cached rows, not the authorized
+            // binding or its live/optimistic rows. Keep those DOM nodes mounted.
+            pruneTopicCache(scope, id => id !== target.id);
+            delete target.cachedHistory;
+            target.snapshot = {fence: segment, messages: [], partial: true};
+            renderTopicMessages(target, false);
+            controls();
+          } else invalidateTopicHistory(target, nextTarget, false);
         },
         onBinding(fence) {
           if (ownsRead() && matchesListing({fence})) target.bound = fence;
@@ -1805,6 +1827,16 @@ async function readCurrent(owner) {
     }
   }
 }
+
+function turnDelivery(id, fence, turn) {
+  const delivery = outbox.get(turn.submissionId);
+  if (
+    delivery?.id === id &&
+    delivery.fence === fence &&
+    (delivery.state === 'attempted' || delivery.state === 'accepted')
+  )
+    return delivery;
+}
 function renderTopicMessages(target, live, settlingCache, sent) {
   const {snapshot, id, turns} = target;
   const fence =
@@ -1817,12 +1849,14 @@ function renderTopicMessages(target, live, settlingCache, sent) {
     stopRequested.has(operationKey(id)) ||
     operations.get(operationKey(id)) === 'stop';
   if (target.scheduled === undefined && turn) {
-    const delivery = outbox.get(turn.submissionId);
-    const local =
-      delivery?.id === id &&
-      delivery.fence === fence &&
-      ['attempted', 'accepted'].includes(delivery.state);
-    if (local && turn.closed && turn.user && turn.final && !delivery.savedRow) {
+    const delivery = turnDelivery(id, fence, turn);
+    if (
+      delivery &&
+      turn.closed &&
+      turn.user &&
+      turn.final &&
+      !delivery.savedRow
+    ) {
       delivery.savedRow = turn.user;
       delivery.state = 'accepted';
       delivery.admission = turn.admission;
@@ -1830,7 +1864,7 @@ function renderTopicMessages(target, live, settlingCache, sent) {
       saveTabDrafts();
     }
     if (
-      local ||
+      delivery ||
       messages.some(
         (row, i) =>
           i >= since &&
@@ -2035,14 +2069,13 @@ function pruneDeliveries() {
   }
 }
 
-function reconcileDelivery(owner, target) {
-  const {id, snapshot} = target;
-  const rows = snapshot.messages;
+function reconcileSavedRows(id, fence, rows) {
   const start = rows.findLastIndex(row => row.role === 'separator') + 1;
+  let removed = false;
   for (const entry of outbox.values())
     if (
       entry.id === id &&
-      entry.fence === snapshot.fence &&
+      entry.fence === fence &&
       entry.state !== 'failed' &&
       rows.some(
         (row, i) =>
@@ -2050,8 +2083,16 @@ function reconcileDelivery(owner, target) {
           row.role === 'user' &&
           row.submissionId === entry.submissionId
       )
-    )
+    ) {
       removeDelivery(entry);
+      removed = true;
+    }
+  return removed;
+}
+
+function reconcileDelivery(owner, target) {
+  const {id, snapshot} = target;
+  reconcileSavedRows(id, snapshot.fence, snapshot.messages);
   const delivery = marker(id);
   if (
     !delivery ||
@@ -2277,6 +2318,16 @@ async function connect() {
           if (!readAck && current?.id === id) {
             paintLive(id);
             refreshCurrent();
+          } else if (!readAck && phase === 'ready' && marker(id)) {
+            const fence = topics.get(id)?.historyTarget;
+            const turn = active.liveTurn(id, fence);
+            if (turn?.closed && turn.user && turn.final) {
+              const delivery = turnDelivery(id, fence, turn);
+              if (delivery) {
+                removeDelivery(delivery);
+                controls();
+              }
+            }
           }
           refreshTopics();
         },

@@ -213,6 +213,8 @@ the identical stock payload after a reload or a settings change, and stock
 does not expose a receipt lookup by submission ID alone. Wings never replays
 an uncertain Send or makes it an editable draft. An unresolved copy can be
 dismissed explicitly after checking, without cancelling or resending it.
+A matching committed row from authenticated completion or background
+prefetch frees the outbox slot without marking the topic read.
 Deletion, Start fresh, and account or profile invalidation purge the affected
 records; browsers that deny storage access can only clear the in-memory copy.
 

@@ -394,12 +394,25 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   // settle the exact row, not return an already delivered message as a draft.
   await resume.waitFor();
   fault.passReceipt = true;
+  const bubble = await pending.elementHandle();
+  await bubble.evaluate(element => {
+    let gap = false;
+    const observer = new MutationObserver(() => {
+      if (!element.isConnected) gap = true;
+    });
+    observer.observe(element.parentElement, {childList: true});
+    window.deliveryGap = () => {
+      observer.disconnect();
+      return gap;
+    };
+  });
   await resume.click();
-  await pending.waitFor({state: 'detached'});
-  assert.equal(
-    await user.getByText(uncertain.params.text, {exact: true}).count(),
-    1
-  );
+  const delivered = user.getByText(uncertain.params.text, {exact: true});
+  await delivered.waitFor();
+  assert.equal(await delivered.count(), 1);
+  assert.equal(await pending.count(), 0);
+  assert.equal(await bubble.getAttribute('aria-label'), 'User');
+  assert.equal(await page.evaluate(() => window.deliveryGap()), false);
   assert.equal(await draft(page).inputValue(), 'A separate newer draft');
   fault.mode = 'pass';
   await reconnect();

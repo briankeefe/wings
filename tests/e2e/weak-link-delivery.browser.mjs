@@ -88,10 +88,11 @@ await run('weak-link-delivery', async ({page, screenshot}) => {
   fault = true;
   await draft(page).fill(sent);
   await button(page, 'Send').click();
-  await page
+  const pending = page
     .getByRole('article', {name: 'Unconfirmed user message'})
-    .filter({hasText: sent})
-    .waitFor();
+    .filter({hasText: sent});
+  await pending.waitFor();
+  const outgoing = await pending.elementHandle();
   await eventually(() => firstDelta, 'Stock delivered the first delta');
   await reply.waitFor({timeout: 1250});
   const firstPaint = performance.now();
@@ -136,6 +137,8 @@ await run('weak-link-delivery', async ({page, screenshot}) => {
     'Exact saved reply reuses the mounted stream row'
   );
   assert.equal(await reply.count(), 1);
+  assert.equal(await outgoing.getAttribute('aria-label'), 'User');
+  assert.equal(await outgoing.evaluate(element => element.isConnected), true);
   assert.equal(
     await page
       .getByRole('article', {name: 'User', exact: true})

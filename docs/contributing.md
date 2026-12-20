@@ -106,6 +106,10 @@ checks tab isolation and attachment omission, and counts actual Send frames.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It also checks that prefetch and repeated projection never mark or count an event twice.
 
+Use `--suite background-outbox` to switch away from twelve separate deliberate
+Sends before stock receives them. The exact background completions free the
+outbox slots without opening or acknowledging those topics.
+
 Use `--suite topic-filter` to check local filtering of Topics on phone and desktop. It checks case-insensitive matches, pin order and unread status, zero list or history requests while filtering, offline use, clear and Escape restoration, draft isolation, and fit at 320 CSS px.
 
 For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve the status slots even when neither indicator is visible.
