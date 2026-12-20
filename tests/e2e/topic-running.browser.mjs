@@ -83,6 +83,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
   if (phone) await back();
   await other.click();
   await status(page, 'Ready');
+  assert.equal(await page.locator('#reply-comet').isVisible(), false);
   const otherUrl = page.url();
   if (phone) await back();
   await indicator.waitFor();
@@ -129,25 +130,22 @@ await run('topic-running', async ({context, page, screenshot}) => {
   );
   await eventually(
     () =>
-      page.evaluate(
-        expected => {
-          const groups = [
-            ...document.querySelectorAll(
-              '#topic-rows .running-mark:not([hidden]) .typing-dots, #typing-indicator:not([hidden])'
-            )
-          ];
-          const times = groups.map(group =>
-            [...group.children].map(dot => dot.getAnimations()[0]?.currentTime)
-          );
-          return (
-            times.length === expected &&
-            times[0].every(time => typeof time === 'number' && time > 0) &&
-            times.every(group => group.every((time, i) => time === times[0][i]))
-          );
-        },
-        phone ? 2 : 3
-      ),
-    'The later topic joins the first topic and visible composer on the same beat'
+      page.evaluate(() => {
+        const groups = [
+          ...document.querySelectorAll(
+            '#topic-rows .running-mark:not([hidden]) .typing-dots'
+          )
+        ];
+        const times = groups.map(group =>
+          [...group.children].map(dot => dot.getAnimations()[0]?.currentTime)
+        );
+        return (
+          times.length === 2 &&
+          times[0].every(time => typeof time === 'number' && time > 0) &&
+          times.every(group => group.every((time, i) => time === times[0][i]))
+        );
+      }),
+    'The later topic joins the first topic on the same beat'
   );
   await page.emulateMedia({reducedMotion: null});
   await release('release-tool');

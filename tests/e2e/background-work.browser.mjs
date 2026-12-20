@@ -16,6 +16,7 @@ await run('background-work', async ({page, context}) => {
     assert.equal(result.status(), 204);
   };
   const chatStatus = page.locator('#background-status');
+  const comet = page.locator('#reply-comet');
   const row = name =>
     page.locator('#topic-rows button').filter({hasText: name});
   const back = button(page, 'Back to Topics');
@@ -26,12 +27,14 @@ await run('background-work', async ({page, context}) => {
   await draft(page).fill('Dispatch the survey');
   await button(page, 'Send').click();
   await button(page, 'Steer').waitFor();
+  assert.equal(await comet.isVisible(), true);
   assert.equal(await chatStatus.textContent(), '');
 
   await release('release-reply');
   await status(page, 'Ready');
   await page.locator('#background-status:not(:empty)').waitFor();
   assert.equal(await chatStatus.textContent(), 'Background work running');
+  assert.equal(await comet.isVisible(), false, 'Detached work is not a reply');
   await draft(page).fill('Review the next steps');
   assert.ok(await button(page, 'Send').isEnabled());
   await draft(page).fill('');
@@ -48,6 +51,10 @@ await run('background-work', async ({page, context}) => {
     await row('Survey notes').locator('.pin-mark:not([hidden])').count(),
     1
   );
+  assert.equal(
+    await row('Survey notes').locator('.running-mark').isVisible(),
+    false
+  );
   await row('Unrelated notes').click();
   await status(page, 'Ready');
   assert.equal(await chatStatus.textContent(), '');
@@ -62,6 +69,7 @@ await run('background-work', async ({page, context}) => {
   await page.reload();
   await status(page, 'Ready');
   await page.locator('#background-status:not(:empty)').waitFor();
+  assert.equal(await comet.isVisible(), false);
 
   await release('release');
   await eventually(

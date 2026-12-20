@@ -19,11 +19,19 @@ await run('active-steering', async ({context, page, screenshot}) => {
   let resumeAcknowledgement;
   let holdIdle = false,
     resumeIdle;
+  let historyGate;
   await page.routeWebSocket('**/api/ws?*', browser => {
     const stock = browser.connectToServer();
     const pending = new Map();
+    const heldHistory = new Set();
     browser.onMessage(raw => {
       const frame = JSON.parse(raw);
+      if (
+        historyGate &&
+        frame.method === 'topic.history' &&
+        frame.params.session_id === historyGate.topicId
+      )
+        heldHistory.add(frame.id);
       if (frame.method === 'prompt.submit') submits.push(frame.params.text);
       if (frame.method === 'session.interrupt') interrupts++;
       if (frame.method !== 'session.steer') return stock.send(raw);
@@ -35,6 +43,24 @@ await run('active-steering', async ({context, page, screenshot}) => {
     });
     stock.onMessage(raw => {
       const frame = JSON.parse(raw);
+      if (historyGate && heldHistory.delete(frame.id)) {
+        const fail = () =>
+          browser.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: frame.id,
+              error: {code: -32000, message: 'Fixture history unavailable'}
+            })
+          );
+        if (historyGate.fail) fail();
+        else if (!historyGate.release) {
+          historyGate.release = () => {
+            historyGate.fail = true;
+            fail();
+          };
+        } else browser.send(raw);
+        return;
+      }
       if (frame.params?.type === 'message.start')
         starts.push(frame.params.admission_id);
       if (frame.params?.type === 'tool.complete') completedTools++;
@@ -79,12 +105,12 @@ await run('active-steering', async ({context, page, screenshot}) => {
   assert.deepEqual([target?.width, target?.height], [44, 44]);
   assert.equal(await steer.isVisible(), false);
   const live = page.locator('.tool-live');
-  const dots = page.locator('#typing-indicator');
+  const comet = page.locator('#reply-comet');
   assert.equal(await live.count(), 0);
   await message.fill('Steering tool turn');
   await send.click();
   await status(page, 'Receiving reply');
-  await dots.waitFor();
+  await comet.waitFor();
   assert.equal(
     await live.count(),
     0,
@@ -175,10 +201,18 @@ await run('active-steering', async ({context, page, screenshot}) => {
     'Change the tool turn answer'
   ]);
   assert.equal(await assistant.count(), 0, 'The first reply is still held');
+  assert.equal(
+    await comet.isVisible(),
+    true,
+    'Confirmed Steer keeps the comet'
+  );
   await context.setOffline(true);
   await status(page, 'Offline. Reconnecting when back online…');
+  assert.equal(await comet.isVisible(), false);
   await context.setOffline(false);
   await status(page, 'Receiving reply');
+  // The retained status can precede verification on the replacement socket.
+  await comet.waitFor();
   assert.equal(
     await guidance.count(),
     1,
@@ -187,11 +221,28 @@ await run('active-steering', async ({context, page, screenshot}) => {
   await screenshot('steer-confirmed-while-running');
   await page.reload();
   await status(page, 'Receiving reply');
+  assert.equal(await comet.isVisible(), true);
   assert.equal(
     await guidance.count(),
     0,
     'Reload cannot restore an acknowledgement-only bubble'
   );
+  const topicId = decodeURIComponent(new URL(page.url()).hash.slice(7));
+  await button(page, 'Topic actions').click();
+  const gate = (historyGate = {topicId});
+  await button(page, 'Pin topic').click();
+  const failHistory = await eventually(
+    () => gate.release,
+    'Stock history held during an ordinary pin refresh'
+  );
+  assert.equal(await comet.isVisible(), true, 'A refresh keeps the comet');
+  failHistory();
+  await status(page, 'History unavailable');
+  historyGate = undefined;
+  assert.equal(await comet.isVisible(), false, 'A failed read hides the comet');
+  await button(page, 'Try again').click();
+  await status(page, 'Receiving reply');
+  await comet.waitFor();
   await release('release-tool');
   await eventually(() => completedTools === 5, 'Stock finished all five tools');
   await eventually(
@@ -235,9 +286,9 @@ await run('active-steering', async ({context, page, screenshot}) => {
     'The visible label does not announce separately'
   );
   assert.equal(
-    await dots.isVisible(),
-    false,
-    'Tool activity replaces the typing dots'
+    await comet.isVisible(),
+    true,
+    'The comet stays visible alongside the live tool'
   );
   await page.emulateMedia({reducedMotion: 'reduce'});
   assert.deepEqual(
@@ -245,6 +296,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
     dot,
     'Reduced motion preserves the steady dot'
   );
+  assert.equal(await comet.isVisible(), true);
   await page.emulateMedia({reducedMotion: 'no-preference'});
   const bookmark = page.url();
   const otherTopic = page.getByRole('button', {name: /^Fixture Matrix topic/});
@@ -252,6 +304,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
     await button(page, 'Back to Topics').click();
   await otherTopic.click();
   await status(page, 'Ready');
+  assert.equal(await comet.isVisible(), false);
   assert.equal(
     await live.count(),
     0,
@@ -259,6 +312,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   );
   await page.goto(bookmark);
   await status(page, 'Running a command…');
+  assert.equal(await comet.isVisible(), true);
   assert.equal(
     await live.innerText(),
     'Running a command…',
@@ -268,7 +322,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   await assistant.getByText('Guidance reached the current turn.').waitFor();
   await status(page, 'Ready');
   assert.equal(await live.count(), 0);
-  assert.equal(await dots.isVisible(), false);
+  assert.equal(await comet.isVisible(), false);
   assert.equal(
     await page.getByText('Tool activity', {exact: true}).isVisible(),
     true
@@ -328,7 +382,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
     await send.click();
     await release('wait-late');
     await status(page, 'Receiving reply');
-    assert.equal(await dots.isVisible(), true);
+    assert.equal(await comet.isVisible(), true);
     assert.equal(
       await live.count(),
       0,
@@ -368,6 +422,11 @@ await run('active-steering', async ({context, page, screenshot}) => {
     () => resumeIdle,
     'The stock transcript arrives before the idle event'
   );
+  assert.equal(
+    await comet.isVisible(),
+    true,
+    'Refreshed history keeps the comet'
+  );
   assert.equal(await notice.textContent(), '');
   assert.deepEqual(await user.allTextContents(), [
     'Steering tool turn',
@@ -390,6 +449,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   holdIdle = false;
   resumeIdle();
   await status(page, 'Ready');
+  assert.equal(await comet.isVisible(), false);
   await screenshot('steer-late-confirmed');
 
   await startLate('Late steering guidance');

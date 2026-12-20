@@ -197,6 +197,56 @@ dialog h2 {
 .chat-head,
 #topic-header {
   container: channel-chrome / inline-size;
+  position: relative;
+}
+#reply-comet {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: calc(-1 * var(--bar-divider));
+  block-size: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  color: var(--accent);
+  background: currentColor;
+}
+body:has(dialog[open]) #reply-comet,
+#app[inert] #reply-comet,
+#app:has(.conversation[hidden]) #reply-comet {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  #reply-comet {
+    background: color-mix(in oklch, currentColor 20%, transparent);
+  }
+  #reply-comet::after {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 200%;
+    background: repeating-linear-gradient(
+      90deg,
+      transparent 0% 29%,
+      currentColor 45%,
+      color-mix(in oklch, currentColor 40%, var(--heading)) 48.5%,
+      transparent 50%
+    );
+    animation: reply-comet 2.2s linear -1.25s infinite;
+  }
+}
+@keyframes reply-comet {
+  from {
+    transform: translateX(-50%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+@media (forced-colors: active) {
+  #reply-comet {
+    forced-color-adjust: none;
+    color: Highlight;
+  }
 }
 .channel-action,
 #reset {
@@ -399,11 +449,6 @@ dialog {
   border: 0;
   pointer-events: none;
 }
-#typing-indicator {
-  position: absolute;
-  inset-inline-start: 9px;
-  inset-block-end: calc(100% + 5px);
-}
 .typing-dots {
   display: flex;
   gap: 3px;
@@ -436,9 +481,6 @@ dialog {
   25% {
     transform: translateY(-3px);
   }
-}
-body:has(dialog[open]) #typing-indicator {
-  visibility: hidden;
 }
 @media (forced-colors: active) {
   .typing-dots > span {
