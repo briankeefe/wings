@@ -1,4 +1,4 @@
-import {topicCacheRows} from './topic-cache.js';
+import {recentTopicMessages, topicCacheRows} from './topic-cache.js';
 
 const PROTOCOL = 'hermes-gateway-v1';
 const TIMEOUT = 30_000;
@@ -159,18 +159,21 @@ function cacheRow(row) {
 }
 
 function historyPreview(messages) {
-  return messages
-    .filter(row =>
-      ['user', 'assistant', 'cron', 'separator'].includes(row.role)
-    )
-    .slice(-60)
-    .map(({id, role, text, content, submissionId}) => ({
-      id,
-      role,
-      text,
-      content,
-      submissionId
-    }));
+  const preview = [];
+  let count = 0;
+  for (
+    let i = messages.length - 1;
+    i >= 0 && count < recentTopicMessages;
+    i--
+  ) {
+    const {id, role, text, content, submissionId, truncated} = messages[i];
+    if (role !== 'separator') {
+      if (role !== 'user' && role !== 'assistant' && role !== 'cron') continue;
+      count++;
+    }
+    preview.push({id, role, text, content, submissionId, truncated});
+  }
+  return preview.reverse();
 }
 
 const assistantText = text =>
@@ -1046,7 +1049,7 @@ export class HermesClient {
       const page = await this.#call(link, 'session.transcript', {
         session_id: target,
         order: 'latest',
-        limit: 60
+        limit: recentTopicMessages
       });
       if (!canRead()) return;
       if (page.session_id !== target || !Array.isArray(page.rows)) return null;
@@ -1071,15 +1074,33 @@ export class HermesClient {
       pages
     );
     if (!canRead()) return;
-    const parts = Array(segments.length).fill(null);
+    const parts = segments.map((_, i) =>
+      matches ? (saved.parts?.[i] ?? null) : null
+    );
     parts[index] = history?.part ?? null;
+    if (index) {
+      // Warming checks the active segment only. Keep the previously verified
+      // archive preview for this exact binding, without fetching older segments.
+      const boundary = {
+        role: 'separator',
+        id: `fresh:${target}`,
+        content: 'Fresh context'
+      };
+      const start = matches
+        ? saved.preview.findIndex(row => row.id === boundary.id)
+        : -1;
+      messages.unshift(
+        ...(start >= 0 ? saved.preview.slice(0, start + 1) : [boundary])
+      );
+    }
     return {target, segments, parts, preview: historyPreview(messages)};
   }
 
   async openTopic(id, cache, signal, onLatest) {
     const link = await this.#connected();
     const {segments, target} = await this.#binding(link, id, signal);
-    const saved = cache?.entry;
+    const saved = cache?.entry ?? (await cache?.restore?.());
+    signal?.throwIfAborted();
     const matches =
       saved?.target === target &&
       Array.isArray(saved.segments) &&
@@ -1087,6 +1108,7 @@ export class HermesClient {
       segments.every((segment, i) => segment === saved.segments[i]);
     if ((saved && !matches) || (cache?.fence && cache.fence !== target))
       cache.invalidate(target);
+    else if (matches && saved !== cache.entry) cache.onPreview?.(saved);
     if (!segments.length)
       return {
         messages: [],
@@ -1365,7 +1387,13 @@ export class HermesClient {
             continue;
           answer = messages.length;
         }
-        const message = {id: row.row_id, role, text, files: []};
+        const message = {
+          id: row.row_id,
+          role,
+          text,
+          files: [],
+          truncated: row.truncated
+        };
         if (role === 'cron')
           message.event = row.display_metadata?.completion_admission;
         if (role === 'assistant') message.event = `reply:${row.row_id}`;

@@ -9,6 +9,7 @@ import {
   createTopic,
   eventually,
   origin,
+  recentHistoryRecords,
   run,
   status
 } from './browser.mjs';
@@ -37,6 +38,12 @@ await run('topic-cache', async ({context, page, screenshot}) => {
         )
           void window.recordHistoryStorage(method);
         return original.apply(this, arguments);
+      };
+    }
+    if (sessionStorage.getItem('test.cold-history')) {
+      sessionStorage.removeItem('test.cold-history');
+      indexedDB.open = () => {
+        throw new DOMException('Fixture storage blocked', 'SecurityError');
       };
     }
   }, key);
@@ -154,6 +161,8 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     });
   });
   const legacyEntry = () => page.evaluate(key => localStorage[key], key);
+  const diskEntry = async () =>
+    (await recentHistoryRecords(page)).find(entry => entry.id === matrixTopic);
   const topic = () => page.getByRole('button', {name: /Fixture Matrix topic/});
   const open = async () => {
     frames.length = 0;
@@ -198,6 +207,10 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.equal(await messages.count(), 0);
   matrixTopic = background.find(frame => frame.method === 'topic.history')
     .params.session_id;
+  await eventually(
+    diskEntry,
+    'Unopened topic was saved by bounded background work'
+  );
   assert.equal(await page.getByText('Old transcript').count(), 0);
   assert.equal(await legacyEntry(), undefined, 'Upgrade purges the legacy key');
   assert.ok(storageAccess.includes('removeItem'));
@@ -259,6 +272,10 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await eventually(
     () => frames.some(frame => frame.rows === 0),
     'Delta finished'
+  );
+  await eventually(
+    async () => (await diskEntry())?.preview.at(-1)?.id === Number(appendedRow),
+    'Background append updated IndexedDB before the topic opened'
   );
   assert.equal(await draft(page).inputValue(), 'Keep this unsent draft');
   assert.equal(
@@ -352,20 +369,32 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.ok(warm.bytes < cold.bytes / 10);
   assert.equal(await messages.first().textContent(), 'Garden note 001');
   await leave();
-  change('append');
+  const latestRow = Number(String(change('append')).trim());
   await open();
   await status(page, 'Ready');
   const append = stats();
   assert.equal(append.rows, 1);
   assert.match(await messages.last().textContent(), /New garden reply/);
+  await eventually(
+    async () =>
+      (await recentHistoryRecords(page)).some(entry =>
+        entry.preview?.some(row => row.id === latestRow)
+      ),
+    'Appended row was committed to IndexedDB'
+  );
   hold = Promise.withResolvers();
   frames.length = 0;
   await page.reload();
   await eventually(
     () => frames.some(frame => frame.rows > 0),
-    'Cold reload fetched stock history'
+    'Oversize disk preview still requests the stock transcript'
   );
-  assert.equal(await messages.count(), 0, 'Reload cannot paint from memory');
+  assert.equal(
+    await messages.count(),
+    60,
+    'Reload renders a bounded saved tail'
+  );
+  assert.equal(await page.locator('#search').isDisabled(), true);
   assert.equal(
     frames.find(frame => frame.method === 'session.transcript').held,
     false
@@ -415,6 +444,11 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     );
     assert.equal(await messages.count(), 0, `${boundary} cleared old history`);
     assert.equal(
+      await diskEntry(),
+      undefined,
+      `${boundary} removed old disk text`
+    );
+    assert.equal(
       frames.find(frame => frame.method === 'session.transcript').held,
       false
     );
@@ -450,8 +484,17 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     await status(page, 'Ready');
   };
   await sendNote('Newest context note');
+  await eventually(async () => {
+    const saved = await diskEntry();
+    return (
+      saved?.target !== session &&
+      saved?.preview.some(row => row.role === 'separator') &&
+      saved.preview.some(row => row.text === 'Newest context note')
+    );
+  }, 'Fresh binding keeps its earlier messages as archive, not its active context');
   const archive = (hold = {...Promise.withResolvers(), once: true});
   background.length = 0;
+  await page.evaluate(() => sessionStorage.setItem('test.cold-history', '1'));
   await page.reload();
   await eventually(
     () => archive.frame,
@@ -526,6 +569,11 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   await page.waitForURL('**/login**');
   await peer.waitForURL('**/login**');
   assert.equal(await peer.locator('#thread article').count(), 0);
+  assert.deepEqual(
+    await recentHistoryRecords(page),
+    [],
+    'Sign-out purged IndexedDB'
+  );
   await peer.close();
   assert.equal(
     (await context.request.get(`${origin}/api/auth/me`)).status(),
@@ -547,10 +595,18 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   );
   await page.goto(bookmark);
   await status(page, 'Ready');
+  await eventually(
+    diskEntry,
+    'Re-authenticated history was saved before deletion'
+  );
   await openTopicSettings();
   await button(page, 'Delete topic').click();
   await button(page, 'Confirm').click();
   await topic().waitFor({state: 'detached'});
+  await eventually(
+    async () => !(await diskEntry()),
+    'Deleted topic removed from IndexedDB'
+  );
   await page.goto(bookmark);
   await page.waitForURL('**/#/topics');
   assert.equal(await messages.count(), 0);
