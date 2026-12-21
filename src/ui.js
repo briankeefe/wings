@@ -26,10 +26,13 @@ import {
   cachedTopicHistory,
   clearMemoryHistory,
   clearRecentHistory,
+  offlineReadingConsent,
+  offlineReadingKey,
   openRecentHistory,
   pruneTopicCache,
   purgeLegacyTopicCache,
-  rememberTopicHistory
+  rememberTopicHistory,
+  revokeOfflineReading
 } from './topic-cache.js';
 
 purgeLegacyTopicCache();
@@ -255,6 +258,10 @@ const deviceKey = 'channels.webapp.device-drafts.v1';
 const deviceToggle = $('#device-drafts'),
   deviceStatus = $('#device-drafts-status'),
   useOfflineNote = $('#use-offline-note');
+const offlineToggle = $('#offline-reading');
+const offlineStatus = $('#offline-reading-status');
+let changingOffline = false,
+  offlineLease;
 let deviceGeneration,
   offlineNote,
   changingDevice = false;
@@ -266,6 +273,113 @@ const outboxLimit = 12;
 const outboxLifetime = 24 * 60 * 60 * 1000;
 const submissionPattern = /^[a-f0-9]{32}$/;
 const bindingPattern = /^(?:empty-[a-f0-9]{32}|local-[a-f0-9]{64})$/;
+const resumeKey = 'channels.webapp.resume.v1';
+const resumeTopic = /^(?:topic-[a-f0-9]{32}|local-[a-f0-9]{64})$/;
+const resumeLimit = 8192;
+
+function readResumeKey() {
+  try {
+    return localStorage.getItem(resumeKey);
+  } catch {}
+}
+
+function savedResume(raw) {
+  if (!raw || raw.length > resumeLimit) return;
+  try {
+    const {scope, id, fence, place} = JSON.parse(raw);
+    if (typeof scope !== 'string' || !scope) return;
+    if (id === null && fence === null && place === undefined)
+      return {scope, id, fence};
+    if (
+      typeof id !== 'string' ||
+      !resumeTopic.test(id) ||
+      typeof fence !== 'string' ||
+      !bindingPattern.test(fence)
+    )
+      return;
+    if (place === undefined) return {scope, id, fence};
+    if (
+      Number.isSafeInteger(place?.id) &&
+      place.id > 0 &&
+      Number.isFinite(place.offset) &&
+      Math.abs(place.offset) <= 1e7
+    )
+      return {scope, id, fence, place: {id: place.id, offset: place.offset}};
+  } catch {}
+}
+
+const bareStartup = () =>
+  !location.hash &&
+  !location.search &&
+  (location.pathname === '/' || location.pathname === '/index.html');
+const resumeAtLaunch = bareStartup() ? readResumeKey() : null;
+let resumeExpected, resumeSaveTimer, frozenResume;
+
+// A late scroll, verification or teardown in one tab cannot replace a newer
+// route (or an explicit return to Topics) written by another tab.
+function replaceResume(expected, next = null) {
+  try {
+    if (expected === undefined || localStorage.getItem(resumeKey) !== expected)
+      return;
+    if (next !== expected) {
+      if (next === null) localStorage.removeItem(resumeKey);
+      else localStorage.setItem(resumeKey, next);
+    }
+    if (resumeExpected === expected) resumeExpected = next;
+  } catch {}
+}
+
+function resumeSnapshot(view) {
+  const {id, snapshot} = view ?? {};
+  if (
+    !cacheScope ||
+    !snapshot ||
+    snapshot.partial ||
+    snapshot.fence !== topics.get(id)?.historyTarget
+  )
+    return;
+  const place = readingPlace(true);
+  return {scope: cacheScope, id, fence: snapshot.fence, place};
+}
+
+function saveResume() {
+  clearTimeout(resumeSaveTimer);
+  resumeSaveTimer = undefined;
+  if (
+    suspended ||
+    backPending ||
+    topicsReturn ||
+    current?.scheduled !== undefined
+  )
+    return;
+  const next = resumeSnapshot(current);
+  if (!next) return;
+  const previous = savedResume(resumeExpected);
+  // Don't let a local Send's temporary anchor replace the reader's place.
+  if (
+    next.place === undefined &&
+    previous?.scope === next.scope &&
+    previous.id === next.id &&
+    previous.fence === next.fence
+  )
+    return;
+  if (next.place === null) delete next.place;
+  replaceResume(resumeExpected, JSON.stringify(next));
+}
+
+feed.addEventListener('scroll', () => {
+  if (document.hidden || !current?.snapshot) return;
+  resumeSaveTimer ??= setTimeout(saveResume, 150);
+});
+
+function chooseTopicsForResume() {
+  resumeExpected = readResumeKey();
+  if (cacheScope)
+    replaceResume(
+      resumeExpected,
+      JSON.stringify({scope: cacheScope, id: null, fence: null})
+    );
+}
 const omittedDraftParts = [
   '',
   'The reply quote was',
@@ -351,8 +465,27 @@ function failDelivery(entry) {
   else restoreUnsent(entry);
 }
 
-function draftOmissions({omitted, reply, images}) {
-  return (omitted ?? 0) | Number(Boolean(reply)) | (images.length ? 2 : 0);
+function draftFlags({omitted, reply, images, sendOnly}) {
+  return (
+    (omitted ?? 0) |
+    Number(Boolean(reply)) |
+    (images.length ? 2 : 0) |
+    (sendOnly ? 4 : 0)
+  );
+}
+
+function restoreComposition(value, fence, flags) {
+  return {
+    value,
+    fence,
+    omitted: flags & 3,
+    sendOnly: Boolean(flags & 4),
+    images: []
+  };
+}
+
+function validDraftFlags(flags) {
+  return Number.isInteger(flags) && flags >= 0 && flags <= 7;
 }
 
 function releaseDraft(composition) {
@@ -453,7 +586,7 @@ function saveDeviceDraft(id, deleting = false) {
     id,
     composition.fence,
     composition.value,
-    draftOmissions(composition),
+    draftFlags(composition),
     requestId()
   ];
   const generation = deviceGeneration;
@@ -508,7 +641,7 @@ async function loadDeviceDrafts(beforeList) {
     deviceGeneration = state.generation;
     deviceToggle.setAttribute('aria-checked', 'true');
     offlineNote = state.notes[0];
-    for (const [id, fence, value, omitted, version] of state.rows) {
+    for (const [id, fence, value, flags, version] of state.rows) {
       if (!topics.has(id)) {
         // An older listing is not evidence that a peer's new topic was deleted.
         if (beforeList?.has(version)) {
@@ -522,14 +655,14 @@ async function loadDeviceDrafts(beforeList) {
         typeof value !== 'string' ||
         !value ||
         value.length > tabDraftTextLimit ||
-        ![0, 1, 2, 3].includes(omitted) ||
+        !validDraftFlags(flags) ||
         !submissionPattern.test(version)
       )
         continue;
       // Send consumes the exact revision before submitting. Any remaining
       // revision is a separate draft, even when the words are identical.
       draftVersions.set(id, version);
-      drafts.set(id, {value, fence, omitted, images: []});
+      drafts.set(id, restoreComposition(value, fence, flags));
     }
   } catch {
     deviceUnavailable();
@@ -610,6 +743,79 @@ window.addEventListener('storage', event => {
   }
 });
 
+function offlineEnabled() {
+  const consent = offlineReadingConsent();
+  return Boolean(
+    offlineLease &&
+    consent?.scope === cacheScope &&
+    consent.lease === offlineLease
+  );
+}
+
+offlineToggle.onclick = async () => {
+  if (changingOffline || offlineToggle.disabled) return;
+  const owner = connection;
+  const scope = cacheScope;
+  const verified = () =>
+    connection === owner &&
+    cacheScope === scope &&
+    phase === 'ready' &&
+    navigator.onLine;
+  changingOffline = true;
+  text(offlineStatus, '');
+  controls();
+  try {
+    if (offlineEnabled()) {
+      revokeOfflineReading();
+      return;
+    }
+    const expected = localStorage.getItem(offlineReadingKey);
+    const identity = await signedInAccount(owner);
+    if (identity !== account) {
+      invalidateAccount();
+      accountEvents.postMessage('identity-changed');
+      disconnected();
+      return;
+    }
+    const checked = listingTime();
+    const listing = await owner.client.listTopics();
+    if (!verified()) return;
+    const workers = navigator.serviceWorker;
+    const registration = await workers.register('/push-worker.js');
+    const ready = await Promise.race([
+      workers.ready,
+      new Promise(resolve => setTimeout(resolve, 8000))
+    ]);
+    if (
+      ready?.scope !== registration.scope ||
+      ready?.active?.scriptURL !==
+        new URL('/push-worker.js', location.origin).href ||
+      !(await updateOfflineTopics(owner, listing, checked, {
+        expected,
+        verified
+      }))
+    )
+      throw new Error('Offline reading unavailable');
+  } catch (error) {
+    if (error.reason === 'profile_mismatch') {
+      invalidateAccount();
+      disconnected();
+    } else if (cacheScope === scope) {
+      text(
+        offlineStatus,
+        'Could not change offline reading. Check your connection and browser storage.'
+      );
+    }
+  } finally {
+    changingOffline = false;
+    controls();
+  }
+};
+
+window.addEventListener('storage', event => {
+  if (!event.key || event.key === offlineReadingKey) controls();
+});
+
 useOfflineNote.onclick = async () => {
   if (useOfflineNote.hidden || !offlineNote) return;
   const topic = current;
@@ -674,7 +880,7 @@ function saveTabDrafts(leaving = false) {
       state,
       admission,
       time,
-      draftOmissions(composition)
+      draftFlags(composition)
     ];
     const metadata = JSON.stringify([...fields, null]);
     records.push({entry, metadata});
@@ -712,7 +918,7 @@ function saveTabDrafts(leaving = false) {
       id,
       fence,
       value,
-      composition ? draftOmissions(composition) : 0
+      composition ? draftFlags(composition) : 0
     ];
     if (pending) fields.push(deviceGeneration, draftVersions.get(id) ?? null);
     const entry = JSON.stringify(fields);
@@ -767,7 +973,7 @@ function loadTabDrafts() {
     }
     for (const entry of state[1]) {
       if (!Array.isArray(entry)) continue;
-      const [id, fence, value, omitted, generation, version] = entry;
+      const [id, fence, value, flags, generation, version] = entry;
       if (!topics.has(id)) continue;
       if (generation !== undefined) {
         if (
@@ -775,7 +981,7 @@ function loadTabDrafts() {
           version !== (draftVersions.get(id) ?? null)
         )
           continue;
-        if (fence === null && value === '' && omitted === 0) {
+        if (fence === null && value === '' && flags === 0) {
           drafts.delete(id);
           void saveDeviceDraft(id);
           continue;
@@ -786,16 +992,16 @@ function loadTabDrafts() {
         fence &&
         typeof value === 'string' &&
         value.length <= tabDraftTextLimit &&
-        [0, 1, 2, 3].includes(omitted) &&
-        (value || omitted)
+        validDraftFlags(flags) &&
+        (value || flags & 3)
       ) {
         if (generation === undefined && drafts.has(id)) tabOnlyTopics.add(id);
-        rememberDraft(id, {value, fence, omitted, images: []});
+        rememberDraft(id, restoreComposition(value, fence, flags));
       }
     }
     for (const entry of state[2] ?? []) {
       if (!Array.isArray(entry)) continue;
-      const [id, fence, submissionId, status, admission, time, omitted, value] =
+      const [id, fence, submissionId, status, admission, time, flags, value] =
         entry;
       if (
         !topics.has(id) ||
@@ -807,12 +1013,12 @@ function loadTabDrafts() {
         !Number.isSafeInteger(time) ||
         time > Date.now() ||
         Date.now() - time >= outboxLifetime ||
-        ![0, 1, 2, 3].includes(omitted) ||
+        !validDraftFlags(flags) ||
         (value !== null &&
           (typeof value !== 'string' || value.length > tabDraftTextLimit))
       )
         continue;
-      const composition = {value: value ?? '', fence, omitted, images: []};
+      const composition = restoreComposition(value ?? '', fence, flags);
       const delivery = {
         id,
         fence,
@@ -1035,7 +1241,8 @@ function controls() {
   text(replyExcerpt, reply ?? '');
   removeReply.disabled = draft.readOnly;
   const images = composition?.images ?? [];
-  const steering = !reply && Number.isSafeInteger(active?.runningGeneration);
+  const sendOnly = reply || composition?.sendOnly;
+  const steering = !sendOnly && Number.isSafeInteger(active?.runningGeneration);
   const sending =
     op === 'send' || (ready && awaitingHistory && !busy && !topic.readFailed);
   send.dataset.action = steering ? 'steer' : 'send';
@@ -1045,7 +1252,7 @@ function controls() {
   send.title =
     !sending && steering
       ? 'Steer this reply (text only)'
-      : reply && busy
+      : sendOnly && busy
         ? 'Send when Hermes is idle'
         : sendLabel;
   if (!sending && steering) send.setAttribute('aria-describedby', 'steer-hint');
@@ -1071,6 +1278,10 @@ function controls() {
   review.hidden = !confirmed || !(staleDraft || omitted);
   text(review, omitted ? 'Use draft as shown' : 'Use draft in this context');
   deviceToggle.disabled = !registryKnown || changingDevice;
+  const trustedOffline = offlineEnabled();
+  offlineToggle.setAttribute('aria-checked', String(trustedOffline));
+  offlineToggle.disabled =
+    changingOffline || !(trustedOffline || (ready && navigator.onLine));
   useOfflineNote.hidden =
     !confirmed ||
     !offlineNote ||
@@ -1146,6 +1357,7 @@ function controls() {
   nameField.disabled = !ready || Boolean(creation);
   taskSubmit.disabled = nameField.disabled || !nameField.value.trim();
   $('#topics-empty').hidden = !registryKnown || topics.size > 0;
+  const retry = !ready && !suspended && (!navigator.onLine || !!failureStatus);
   if (registryKnown || suspended) {
     clearTimeout(topicsSkeletonTimer);
     topicsSkeletonTimer = undefined;
@@ -1162,7 +1374,6 @@ function controls() {
   const recovery = !navigator.onLine
     ? 'Offline. Reconnecting when back online…'
     : failureStatus || 'Reconnecting…';
-  const retry = !ready && !suspended && (!navigator.onLine || !!failureStatus);
   topicsRetry.hidden = !retry || !!current;
   chatRetry.hidden = !retry || !current;
   topicsRetry.ariaDisabled = chatRetry.ariaDisabled = String(starting);
@@ -1701,7 +1912,7 @@ function slideToTopics(update) {
   });
 }
 
-function showRoute(id, focus = false, scheduled) {
+function showRoute(id, focus = false, scheduled, saved) {
   const topic = topics.get(id);
   if ((current?.id ?? null) === id) {
     if (current) {
@@ -1747,6 +1958,8 @@ function showRoute(id, focus = false, scheduled) {
         id,
         topic,
         scheduled,
+        resumePlace: saved?.place,
+        resumeFence: saved?.fence,
         snapshot: null,
         fresh: false,
         dirty: false,
@@ -1764,6 +1977,7 @@ function showRoute(id, focus = false, scheduled) {
     const entry = cachedTopicHistory(cacheScope, id);
     if (
       account &&
+      !saved &&
       scheduled === undefined &&
       entry?.preview.length &&
       entry.target === topic.historyTarget
@@ -1792,13 +2006,16 @@ function showRoute(id, focus = false, scheduled) {
   if (current) refreshCurrent();
   controls();
 }
-function applyLocation(focus = false) {
+function applyLocation(focus = false, navigated = false) {
   if (!registryKnown) return;
   for (const id of drafts.keys())
     if (!topics.has(id)) discardTopicDrafts(id, false);
   pruneDeliveries();
   let id = null;
   let scheduled;
+  let saved;
+  const opening = !routeReady;
+  if (opening) resumeExpected = readResumeKey();
   if (location.hash.startsWith(chatHash)) {
     const route = location.hash.slice(chatHash.length);
     const landing = /^([^/]+)\/scheduled(?:\/([a-f0-9]{32}))?$/.exec(route);
@@ -1806,14 +2023,38 @@ function applyLocation(focus = false) {
       id = decodeURIComponent(landing?.[1] ?? route);
     } catch {}
     if (landing && topics.has(id)) scheduled = landing[2] ?? '';
-  } else if (!routeReady && !location.hash && !compact.matches) {
-    id = topics.keys().next().value ?? null;
+  } else if (opening && !location.hash) {
+    const bare = bareStartup();
+    if (bare) saved = savedResume(resumeExpected);
+    if (
+      saved?.scope === cacheScope &&
+      topics.get(saved.id)?.historyTarget === saved.fence
+    )
+      id = saved.id;
+    else if (
+      !compact.matches &&
+      (!bare || (resumeExpected === null && resumeAtLaunch === null))
+    )
+      id = topics.keys().next().value ?? null;
   }
   if (!topics.has(id)) id = null;
+  if (
+    scheduled === undefined &&
+    id !== null &&
+    frozenResume?.scope === cacheScope &&
+    frozenResume.id === id &&
+    frozenResume.fence === topics.get(id).historyTarget
+  ) {
+    saved = frozenResume;
+  }
+  frozenResume = undefined;
+  if (opening && location.hash === topicsHash) chooseTopicsForResume();
+  else if (navigated && id !== null && current?.id !== id)
+    resumeExpected = readResumeKey();
   const hash = id === null ? topicsHash : chatHash + encodeURIComponent(id);
   if (location.hash !== hash) history.replaceState(history.state, '', hash);
   routeReady = true;
-  showRoute(id, focus && scheduled === undefined, scheduled);
+  showRoute(id, focus && scheduled === undefined && !saved, scheduled, saved);
   if (id !== null && history.state?.channelsTopicSettings === id)
     showTopicSettings();
   else closeTopicSettings(focus);
@@ -1827,6 +2068,7 @@ function visit(id) {
       (draft.disabled ? $('#feed') : draft).focus({preventScroll: true});
     return;
   }
+  resumeExpected = readResumeKey();
   const fromTopics = location.hash === topicsHash;
   history[fromTopics ? 'pushState' : 'replaceState'](
     {
@@ -1845,6 +2087,8 @@ function visit(id) {
 window.addEventListener('popstate', () => {
   const interrupted = topicsReturn && (current || location.hash !== topicsHash);
   if (interrupted) cancelTopicsReturn();
+  if (!backPending && current && location.hash === topicsHash)
+    chooseTopicsForResume();
   backPending = false;
   settingsBackPending = false;
   setTopicSwitch(false);
@@ -1863,7 +2107,7 @@ window.addEventListener('popstate', () => {
     return;
   }
   const update = () => {
-    applyLocation(true);
+    applyLocation(true, true);
     if (!current) refreshTopics();
     controls();
   };
@@ -1878,6 +2122,7 @@ window.addEventListener('popstate', () => {
 });
 topicsBack.onclick = () => {
   if (topicsReturn || backPending || !current || dismissWorkspace()) return;
+  chooseTopicsForResume();
   connection?.reading?.abort();
   current.finishSendCheck?.();
   current.cancelSend?.();
@@ -1916,14 +2161,18 @@ async function refreshTopics() {
   try {
     while (connection === owner && owner.listDirty) {
       owner.listDirty = false;
+      const checked = listingTime();
+      const resumeBeforeList = readResumeKey();
       const listing = await owner.client.listTopics();
       if (connection !== owner || owner.listDirty) continue;
       const previousUnread = current?.topic.unread;
       const previous = topics;
       topics = new Map(listing.map(topic => [String(topic.id), topic]));
+      pruneResume(resumeBeforeList);
       syncUnreadBadge(listing);
       topicsNote = '';
       updateHistoryQueue(owner, previous);
+      void updateOfflineTopics(owner, listing, checked);
       if (!backPending)
         applyLocation(Boolean(current && !topics.has(current.id)));
       renderTopics();
@@ -1950,6 +2199,18 @@ async function refreshTopics() {
 }
 
 const warmLimit = 3;
+
+const listingTime = () => performance.timeOrigin + performance.now();
+
+async function updateOfflineTopics(owner, listing, checked, enable) {
+  if (!enable && !offlineEnabled()) return;
+  const cache = await owner.recent;
+  if (connection !== owner || (owner.offlineListing?.checked ?? 0) > checked)
+    return;
+  const listed = new Map(listing.map(topic => [String(topic.id), topic]));
+  owner.offlineListing = {topics: listed, checked};
+  return cache?.offlineTopics(listed, checked, enable);
+}
 
 function updateHistoryQueue(owner, previous) {
   const changed = [];
@@ -1998,7 +2259,32 @@ function pruneHistory(keep, invalidate = false) {
   void connection?.recent?.then(cache => cache?.prune(keep, invalidate));
 }
 
-const discardHistory = id => pruneHistory(cachedId => cachedId !== id, true);
+function pruneResume(raw, checkScope = false) {
+  const saved = savedResume(raw);
+  if (
+    saved &&
+    (saved.scope === cacheScope
+      ? saved.id !== null && topics.get(saved.id)?.historyTarget !== saved.fence
+      : checkScope)
+  )
+    replaceResume(raw);
+}
+
+function discardResume(id, nextTarget) {
+  const raw = readResumeKey();
+  const saved = savedResume(raw);
+  if (
+    saved?.scope === cacheScope &&
+    saved.id === id &&
+    saved.fence !== nextTarget
+  )
+    replaceResume(raw);
+}
+
+function discardHistory(id, nextTarget) {
+  discardResume(id, nextTarget);
+  pruneHistory(cachedId => cachedId !== id, true);
+}
 
 function canWarm(owner) {
   return (
@@ -2068,7 +2354,7 @@ async function warmHistory(owner) {
       : undefined;
     if (history && canRead()) {
       if (reconcileSavedRows(id, history.target, history.preview)) controls();
-      void disk?.save(history);
+      void disk?.save(history, owner.offlineListing);
       rememberHistory(owner, id, history, true);
     } else if (history === null && canRead()) discardHistory(id);
     if (!canWarm(owner) && unchanged() && !owner.warmQueue.includes(id)) {
@@ -2104,8 +2390,11 @@ function refreshCurrent() {
 function invalidateTopicHistory(view, nextTarget, prune = true) {
   view.finishSendCheck?.();
   places.delete(view.id);
-  if (prune) discardHistory(view.id);
-  else pruneTopicCache(cacheScope, id => id !== view.id);
+  if (prune) discardHistory(view.id, nextTarget);
+  else {
+    if (nextTarget) discardResume(view.id, nextTarget);
+    pruneTopicCache(cacheScope, id => id !== view.id);
+  }
   // Initialization changes the empty fence without replacing rendered history.
   if (
     nextTarget &&
@@ -2121,6 +2410,10 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
   view.turns.clear();
   delete view.cachedHistory;
   view.snapshot = null;
+  if (prune || nextTarget) {
+    delete view.resumePlace;
+    delete view.resumeFence;
+  }
   view.fresh = view.liveHistory = false;
   clearView();
   controls();
@@ -2191,7 +2484,7 @@ async function readCurrent(owner) {
           showCachedHistory(target, saved);
           controls();
         },
-        fence: composerFence(target),
+        fence: composerFence(target) ?? target.resumeFence,
         invalidate(nextTarget, segment) {
           if (!ownsRead()) return;
           disk = disk?.then(async held => {
@@ -2260,11 +2553,15 @@ async function readCurrent(owner) {
       return;
     }
     const previous = target.snapshot;
-    const settlingCache = target.cachedHistory || previous?.partial;
+    const settlingCache =
+      target.cachedHistory ||
+      previous?.partial ||
+      (previous && !target.liveHistory);
     delete target.cachedHistory;
     const history = snapshot.history;
     delete snapshot.history;
     target.snapshot = snapshot;
+    delete target.resumeFence;
     if (target.initialized === snapshot.fence) delete target.initialized;
     // A change during a read requires another check before submitting.
     target.fresh = !target.dirty;
@@ -2280,7 +2577,7 @@ async function readCurrent(owner) {
       if (history) {
         if (target.fresh)
           void disk?.then(held => {
-            if (ownsRead()) return held?.save(history);
+            if (ownsRead()) return held?.save(history, owner.offlineListing);
           });
         rememberHistory(owner, target.id, history, target.fresh);
       }
@@ -2309,6 +2606,7 @@ async function readCurrent(owner) {
         delete target.scheduled;
       }
       if (target.fresh && target.recentJump) revealRecentMessage(target);
+      if (target.fresh) saveResume();
     }
     if (target.fresh) watchTopicUnread(owner, target);
   } catch (error) {
@@ -2370,6 +2668,17 @@ function renderTopicMessages(target, live, settlingCache, sent) {
   const fence =
     composerFence(target) ?? target.bound ?? target.topic.historyTarget;
   let messages = snapshot?.messages ?? cachedMessages(target);
+  let place = target.resumePlace;
+  if (place) {
+    if (
+      !sent &&
+      (!snapshot || snapshot.partial) &&
+      !messages.some(row => row.id === place.id)
+    )
+      return;
+    delete target.resumePlace;
+    if (sent) place = undefined;
+  }
   const since = messages.findLastIndex(row => row.role === 'separator') + 1;
   const owner = connection;
   const turn = phase === 'ready' && owner.client.liveTurn(id, fence);
@@ -2562,7 +2871,7 @@ function renderTopicMessages(target, live, settlingCache, sent) {
       ? !snapshot?.messages.some(row => row.id === turn.final)
       : snapshot?.running)
   );
-  renderMessages(messages, live, sent, settlingCache);
+  renderMessages(messages, live, sent, settlingCache, place);
 }
 
 function paintLive(id) {
@@ -2737,6 +3046,10 @@ function disconnected(error) {
   retryDelay = Math.min(30000, retryDelay * 2);
 }
 function invalidateAccount(clearDisk = true) {
+  frozenResume = undefined;
+  resumeExpected = undefined;
+  const raw = readResumeKey();
+  if (clearDisk || savedResume(raw)?.scope === cacheScope) replaceResume(raw);
   const cleared =
     clearDisk &&
     Promise.all([clearRecentHistory(), eraseDevice().catch(deviceUnavailable)]);
@@ -2768,6 +3081,7 @@ function clearAccount() {
   current = null;
   account = null;
   cacheScope = undefined;
+  offlineLease = undefined;
   clearMemoryHistory();
   registryKnown = false;
   topics = new Map();
@@ -2812,7 +3126,17 @@ async function signedInAccount(owner, cancel) {
   if (!response.ok) throw new Error('Auth unavailable');
   const identity = await response.json();
   if (!identity?.user_id) throw new Error('No verified identity');
-  return JSON.stringify([identity.provider, identity.org_id, identity.user_id]);
+  const verified = JSON.stringify([
+    identity.provider,
+    identity.org_id,
+    identity.user_id
+  ]);
+  try {
+    const consent = offlineReadingConsent();
+    if (consent && JSON.parse(consent.scope)[1] !== verified)
+      revokeOfflineReading();
+  } catch {}
+  return verified;
 }
 async function connect(manual = false) {
   if (suspended || phase !== 'disconnected' || (!manual && !navigator.onLine))
@@ -2861,6 +3185,10 @@ async function connect(manual = false) {
             topics.get(id).historyTarget !== target
           ) {
             topics.set(id, {...topics.get(id), historyTarget: target});
+            pruneHistory(
+              (cachedId, entry) => cachedId !== id || entry.target === target,
+              true
+            );
             discardTopicDeliveries(id, target, true);
             if (current?.id === id) showRoute(id);
           }
@@ -2895,8 +3223,14 @@ async function connect(manual = false) {
       verified,
       owner.client.profile
     ]);
+    try {
+      const consent = offlineReadingConsent();
+      if (consent && consent.scope !== cacheScope) revokeOfflineReading();
+    } catch {}
     const firstLoad = loadedDraftScope !== cacheScope;
     const beforeList = firstLoad && listedDraftVersions();
+    const resumeBeforeList = readResumeKey();
+    const checked = listingTime();
     const listing = await owner.client.listTopics();
     if (connection !== owner) return;
     owner.recent = openRecentHistory(cacheScope, owner.auth.signal, () =>
@@ -2905,6 +3239,7 @@ async function connect(manual = false) {
     topics = new Map(listing.map(topic => [String(topic.id), topic]));
     syncUnreadBadge(listing);
     for (const [id, topic] of owner.created) topics.set(id, topic);
+    pruneResume(resumeBeforeList, true);
     owner.created.clear();
     if (firstLoad) {
       await loadDeviceDrafts(beforeList);
@@ -2923,6 +3258,12 @@ async function connect(manual = false) {
     failureStatus = '';
     const previous = current;
     updateHistoryQueue(owner);
+    void owner.recent.then(cache => {
+      if (connection !== owner) return;
+      offlineLease = cache?.lease;
+      controls();
+      void updateOfflineTopics(owner, listing, checked);
+    });
     renderTopics();
     applyLocation();
     if (current && current === previous) refreshCurrent();
@@ -2991,10 +3332,12 @@ document.addEventListener('visibilitychange', () => {
     reconnectIfNeeded();
     refreshTopics();
     refreshCurrent();
-  }
+  } else saveResume();
 });
 window.addEventListener('offline', disconnected);
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', event => {
+  saveResume();
+  frozenResume = event.persisted ? resumeSnapshot(current) : undefined;
   current?.cancelSend?.();
   // No queued local operation can reach the socket after this point. Keep
   // attempted submissions uncertain, even if teardown later loses the ack.
@@ -3697,6 +4040,7 @@ async function chatAction(action) {
     account === actor && cacheScope === scope && draftAccountEpoch === epoch;
   let owner = connection;
   const composition = drafts.get(id);
+  if (action === 'steer' && composition?.sendOnly) return;
   const intent = action === 'send' && new AbortController();
   const deferred =
     intent && !view.fresh && !(active && !active.busy && view.terminalGap);
@@ -3999,6 +4343,56 @@ $('#thread').addEventListener('message-reply', event => {
   rememberDraft(current.id, composition);
   controls();
   draft.focus({preventScroll: true});
+});
+$('#thread').addEventListener('message-edit', event => {
+  const {id, snapshot} = current ?? {};
+  const {id: rowId, text: value, editFence} = event.detail;
+  if (
+    phase !== 'ready' ||
+    !navigator.onLine ||
+    !snapshot ||
+    snapshot.partial ||
+    current.scheduled !== undefined ||
+    editFence !== snapshot.fence ||
+    editFence !== composerFence(current) ||
+    editFence !== topics.get(id)?.historyTarget ||
+    location.hash !== chatHash + encodeURIComponent(id) ||
+    app.inert ||
+    !workspace.hidden ||
+    backPending ||
+    topicsReturn ||
+    draft.disabled ||
+    draft.readOnly ||
+    !snapshot.messages.some(
+      row =>
+        row.id === rowId &&
+        !row.cached &&
+        row.editFence === editFence &&
+        row.text === value
+    )
+  )
+    return;
+  const key = operationKey(id);
+  const notice =
+    drafts.has(id) || draft.value || unsent(id)
+      ? 'Clear or send your draft before editing a sent message.'
+      : execution(current)?.busy !== false ||
+          operations.has(key) ||
+          stopRequested.has(key) ||
+          marker(id)
+        ? 'Wait for Hermes to finish before editing a sent message.'
+        : !current.fresh
+          ? 'Wait for the conversation to be verified before editing a sent message.'
+          : '';
+  if (notice) {
+    notices.set(key, notice);
+  } else {
+    notices.delete(key);
+    rememberDraft(id, {value, fence: editFence, sendOnly: true, images: []});
+    showDraft(id);
+    draft.focus({preventScroll: true});
+  }
+  controls();
 });
 removeReply.onclick = () => {
   const composition = drafts.get(current?.id);

@@ -106,7 +106,9 @@ When a scheduled result arrives, its timestamp updates the topic order even if W
 
 On a phone, Return adds a line. Tap **Send** to start a turn or **Steer** to guide an active reply. On desktop, Enter sends or steers; Shift+Enter adds a line.
 
-Wings keeps [recent messages](docs/operations.md#recent-topic-history) for quick reopening. It checks your sign-in and the topic before showing saved text, including after a restart. Background checks cover a few active or changed topics and don’t mark replies as read.
+To correct a saved text prompt without retyping, hold the message on a phone or open **Message actions** on desktop, then choose **Edit and resend**. It fills an empty composer for review. **Send** starts a new turn and leaves the original in history.
+
+Wings keeps [recent messages](docs/operations.md#recent-topic-history) for quick reopening. Online, it checks your sign-in and the topic before showing saved text. Background checks cover a few active or changed topics and don’t mark replies as read.
 
 Chats open at the latest message. If you leave while reading earlier messages, **Return to place** takes you back during the same visit. **Jump to latest** shows unread replies below you. Loading a reply offscreen doesn’t mark it read.
 
@@ -114,7 +116,9 @@ Chats open at the latest message. If you leave while reading earlier messages, *
 
 If the connection drops, Wings keeps the open chat on screen and reconnects automatically. **Retry** checks the connection without resending messages. A messaging-only Wi-Fi plan that supports Telegram may not provide access to your Wings server or private network.
 
-To write without a connection, turn on **App settings → Draft recovery → Keep drafts on this device** while online. Only use this on a trusted device: the browser stores unsent text unencrypted. Reopening Wings offline gives you a blank note, not access to previous drafts or chats. Once connected, open a topic with an empty composer, choose **Review offline note here**, review the text, then send it yourself. [Storage limits and cleanup](docs/operations.md#unsent-drafts)
+To read recent saved conversations offline, turn on **App settings → Offline reading → Read recent conversations offline** while online. Use a trusted device: anyone with access to that browser can read the saved text, and access can’t be revoked remotely while the device is disconnected. [Offline reading and cleanup](docs/operations.md#offline-reading)
+
+To write without a connection, separately turn on **App settings → Draft recovery → Keep drafts on this device** while online. Wings opens a blank note field offline, never an old draft. Once connected, choose **Review offline note here** in a topic with an empty composer, review the text, then send it yourself. [Draft storage and cleanup](docs/operations.md#unsent-drafts)
 
 **Background work running** means stock Hermes reports live delegated workers for the topic, including earlier **Start fresh** sessions. Sending stays available. Wings rechecks while visible and on reconnect; it does not infer activity from transcripts or track commands, schedules, nested workers separately, or work outside Hermes's live roster.
 

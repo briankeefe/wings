@@ -621,7 +621,13 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.notEqual(receiptWindow.order[0], 0, 'A later receipt arrived first');
   assert.equal(await messages.count(), 17);
   assert.deepEqual(
-    await page.locator('#thread article[data-role="user"]').allTextContents(),
+    await page
+      .locator('#thread article[data-role="user"]')
+      .evaluateAll(rows =>
+        rows.map(
+          row => row.querySelector(':scope > p:not(.file-note)')?.textContent
+        )
+      ),
     [
       'Rewritten garden note',
       'Newest context note',

@@ -455,7 +455,7 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     window.captureArrival = false;
   });
   assert.equal(
-    await user.textContent(),
+    await user.locator(':scope > p:not(.file-note)').textContent(),
     first,
     'User Markdown must remain literal'
   );
@@ -506,7 +506,10 @@ await run('native-timeline', async ({context, page, screenshot}) => {
   await separator.waitFor();
   await status(page, 'Ready');
   assert.equal(page.url(), bookmark);
-  assert.equal(await user.textContent(), first);
+  assert.equal(
+    await user.locator(':scope > p:not(.file-note)').textContent(),
+    first
+  );
   assert.deepEqual(
     await arrivals(),
     ['user', 'assistant'],
@@ -665,7 +668,13 @@ await run('native-timeline', async ({context, page, screenshot}) => {
   const rows = await page
     .getByRole('region', {name: 'Message history'})
     .locator('article, [role="separator"]')
-    .allTextContents();
+    .evaluateAll(rows =>
+      rows.map(row =>
+        row.dataset.role === 'user'
+          ? (row.querySelector(':scope > p:not(.file-note)')?.textContent ?? '')
+          : row.textContent
+      )
+    );
   assert.deepEqual(
     rows.map(row => row.trim().split('\n')[0]),
     [

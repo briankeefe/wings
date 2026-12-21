@@ -103,6 +103,12 @@ await run('active-steering', async ({context, page, screenshot}) => {
   const notice = page.locator('#notice');
   const assistant = page.getByRole('article', {name: 'Assistant', exact: true});
   const user = page.getByRole('article', {name: 'User', exact: true});
+  const userTexts = () =>
+    user.evaluateAll(rows =>
+      rows.map(
+        row => row.querySelector(':scope > p:not(.file-note)')?.textContent
+      )
+    );
   const target = await send.boundingBox();
   assert.deepEqual([target?.width, target?.height], [44, 44]);
   assert.equal(await steer.isVisible(), false);
@@ -345,7 +351,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
     ),
     ['Guidance reached the current turn.']
   );
-  assert.deepEqual(await user.allTextContents(), [
+  assert.deepEqual(await userTexts(), [
     'Steering tool turn',
     'Change the tool turn answer'
   ]);
@@ -442,7 +448,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   );
   await message.fill('');
   assert.equal(await notice.textContent(), '');
-  assert.deepEqual(await user.allTextContents(), [
+  assert.deepEqual(await userTexts(), [
     'Steering tool turn',
     'Change the tool turn answer',
     'Steering late turn',
@@ -508,9 +514,8 @@ await run('active-steering', async ({context, page, screenshot}) => {
     ]
   );
   assert.equal(
-    (await user.allTextContents()).filter(
-      text => text === 'Late steering guidance'
-    ).length,
+    (await userTexts()).filter(text => text === 'Late steering guidance')
+      .length,
     1
   );
   assert.equal(await steer.isVisible(), false);

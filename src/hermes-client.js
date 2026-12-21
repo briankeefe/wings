@@ -42,6 +42,14 @@ const RELEVANT = new Set([
 ]);
 const rowId = id => Number.isSafeInteger(id) && id > 0;
 const present = value => typeof value === 'string' && value.length > 0;
+// Stock can persist expanded inputs. Only reuse ordinary plain text, never a
+// command, wrapper, reference, or attachment placeholder.
+const plainPrompt = value =>
+  present(value) &&
+  value.trim() === value &&
+  !/^(?:\/|\[|>|Topic instructions:|Replying to an earlier assistant message:)|@|\r|\n--- Attached Context ---/i.test(
+    value
+  );
 // Keep tool identity for grouping. The view decides which IDs can be displayed.
 const toolName = value => (present(value) ? value : 'tool');
 function toolFailed(result) {
@@ -351,6 +359,7 @@ function remember(topic, admissionId, submissionId, user, reply) {
   if (present(submissionId)) entry.submissionId ??= submissionId;
   if (rowId(user)) entry.user ??= user;
   if (rowId(reply)) entry.reply ??= reply;
+  return entry;
 }
 
 export class HermesClient {
@@ -924,7 +933,9 @@ export class HermesClient {
         rowId(row.row_id) &&
         present(submission)
       ) {
-        remember(topic, row.message_id, submission, row.row_id);
+        const entry = remember(topic, row.message_id, submission, row.row_id);
+        if (!row.display_kind && plainPrompt(row.content))
+          entry && (entry.editText ??= row.content);
       }
     }
     const events = mount.events;
@@ -1592,7 +1603,8 @@ export class HermesClient {
       const proof = await pending;
       signal?.throwIfAborted();
       if (!proof) return;
-      const user = rows.get(proof.user)?.row;
+      const input = rows.get(proof.user);
+      const user = input?.row;
       const reply = rows.get(proof.reply);
       if (
         user?.role !== 'user' ||
@@ -1601,6 +1613,20 @@ export class HermesClient {
         reply?.row.role !== 'assistant'
       )
         return;
+      const message = input.message;
+      if (
+        current &&
+        proof.complete &&
+        message &&
+        !user.display_kind &&
+        !user.truncated &&
+        ADMISSION_ID.test(message.submissionId ?? '') &&
+        message.submissionId === entry.submissionId &&
+        !message.files.length &&
+        !message.fileNames?.length &&
+        message.text === entry.editText
+      )
+        message.editFence = session_id;
       if (!reply.row.truncated) reply.message.files = proof.files;
       if (proof.calls.length) {
         const trace = traces.get(proof.user);
@@ -1681,7 +1707,8 @@ export class HermesClient {
       if (Array.isArray(result.channel_files))
         files.push(...result.channel_files);
       const calls = complete ? receiptTools(result) : [];
-      if (files.length || calls.length) proof = {user, reply, files, calls};
+      if (complete || files.length || calls.length)
+        proof = {user, reply, files, calls, complete};
     }
     return (entry.proof = proof);
   }
@@ -1787,7 +1814,8 @@ export class HermesClient {
     ) {
       throw new Error('Hermes receipt destination mismatch.');
     }
-    remember(topic, receipt.admission_id, submissionId);
+    const entry = remember(topic, receipt.admission_id, submissionId);
+    if (!attachments.length && plainPrompt(text)) entry.editText = text;
     this.#onReply?.(id);
     return receipt.admission_id;
   }

@@ -147,11 +147,11 @@ Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local sessi
 ### Recent topic history
 
 Wings automatically stores up to 60 recent saved text messages per registered
-topic in this browser's IndexedDB. Closing the app does not clear them. A fresh
-page checks sign-in, origin, account, Hermes profile, the authorized topic list,
-and the topic's exact segment binding before rendering the saved text. This is
-not offline transcript access. While history is being verified, the preview
-cannot load media, run message actions, or mark an unread reply as read.
+topic in this browser's IndexedDB. Closing the app does not clear them. On a
+connected launch, Wings checks sign-in, origin, account, Hermes profile, the
+authorized topic list, and the topic's exact binding before showing saved
+text. While history is being verified, the preview cannot load media, run
+message actions, or mark an unread reply as read.
 
 IndexedDB retains up to 128 KiB of serialized UTF-8 data per topic and 8 MiB
 total, capped at 256 topic records. It trims the oldest text in a topic first
@@ -184,6 +184,46 @@ wait in the open page during a transient connection or history check; it cannot
 submit until Wings verifies the same signed-in account and idle topic binding.
 The history cache never stores provisional replies or pending sends.
 
+### Offline reading
+
+Enable **App settings → Offline reading → Read recent conversations offline**
+while signed in and connected. It is off by default and independent of draft
+recovery. Anyone with access to this browser can read the saved text. A remote
+sign-out or permission change can’t revoke access while it is disconnected.
+
+Only a network failure on a navigation to `/` or `/index.html` without a query
+string can open the offline page. HTTP errors and sign-in pages are not
+replaced. The page reuses the existing text cache, with names and exact
+bindings for cached topics authorized by the last successful verification.
+Open **Saved conversations**, a chat bookmark, or the last saved topic on a
+bare launch. If that topic or its binding is no longer saved, Wings shows
+the available topics instead. The reader cannot send, fetch more history,
+load media, or mark messages as read.
+
+Trust applies only to this browser and the verified account, Hermes profile,
+cache generation, and lease. Opt-out immediately hides the offline reader
+across tabs and removes saved names, while leaving the regular authenticated
+preview cache intact. Sign-out, detected auth loss, and a changed account or
+profile revoke trust. If storage is blocked, Wings doesn’t show offline
+messages. Connected launches always verify the current account and topic.
+
+### App resume
+
+A bare `/` or `/index.html` launch can restore the last verified chat without
+adding a request to normal startup. `channels.webapp.resume.v1` stores only
+scoped topic and binding IDs and an optional numeric row and offset. It
+contains no message or draft text. An explicit return to Topics stores no
+topic ID.
+Sign-out clears the entry. Wings discards entries whose account, profile,
+topic, or binding no longer matches. Another tab's navigation is not replaced
+by an older tab closing.
+
+Online startup still checks sign-in, the topic list, and the history binding
+before displaying the saved text. A cold browser or an older saved row may
+need verified history before the first transcript can be shown. A bookmark
+still opens at the latest message; notification and search jumps keep their
+own destinations. Blocking browser storage does not block opening a chat.
+
 ### Unsent drafts
 
 The signed-in tab keeps up to 12 active topic drafts in `sessionStorage`, with
@@ -212,13 +252,11 @@ sign-out, peer tabs stop reconnecting and go directly to sign-in after
 erasure. Detected sign-in loss and identity or profile changes also revoke
 recovery.
 
-Opt in online first. The service worker handles failed navigations to `/` and
-`/index.html` without a query string. It generates a blank writing page, not
-a cached copy of the app. It never substitutes that page for an HTTP error,
-sign-in page or API response. Previously saved notes, messages and drafts
+Opt in online first. On the failed-navigation page, the note field starts
+blank even when offline reading is enabled. Previously saved notes and drafts
 remain hidden until Wings reconnects and verifies the signed-in scope. Choose
 **Review offline note here** in a topic with an empty composer, review the
-draft and submit explicitly. A connection is required for delivery.
+text and submit explicitly. A connection is required for delivery.
 
 ### Delivery recovery
 

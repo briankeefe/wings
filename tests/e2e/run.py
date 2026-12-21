@@ -44,6 +44,8 @@ SUITES += (
     'internal-transcript',
     'topic-cache',
     'persistent-topic-cache',
+    'instant-resume',
+    'offline-reading',
     'live-reply',
     'weak-link-delivery',
     'background-outbox',
@@ -63,6 +65,11 @@ def ports():
 
 
 def run_check(hermes, python, suite, device, artifacts):
+    browser_suite = suite
+    suite = {
+        'instant-resume': 'topic-cache',
+        'offline-reading': 'persistent-topic-cache',
+    }.get(suite, suite)
     with TemporaryDirectory(prefix='channels-e2e-') as directory, ExitStack() as stack:
         home = Path(directory)
         profile = home / 'profile'
@@ -892,7 +899,7 @@ server.run()'''
                     CHANNELS_TEST_FIXTURE=directory,
                 )
             subprocess.run(
-                ['node', str(HERE / f'{suite}.browser.mjs'), device],
+                ['node', str(HERE / f'{browser_suite}.browser.mjs'), device],
                 cwd=ROOT,
                 env=browser_env,
                 timeout=150,
