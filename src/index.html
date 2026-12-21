@@ -894,6 +894,31 @@
             </section>
             <section class="settings-row">
               <div>
+                <h3>Offline reading</h3>
+                <p id="offline-reading-help">
+                  Use only on a trusted device. Anyone with access to this
+                  browser can read recently saved messages offline. Access can’t
+                  be revoked remotely while this device is disconnected.
+                </p>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  class="appearance-toggle"
+                  id="offline-reading"
+                  role="switch"
+                  aria-checked="false"
+                  aria-describedby="offline-reading-help offline-reading-status"
+                  disabled
+                  >Read recent conversations offline<span
+                    aria-hidden="true"
+                  ></span
+                ></button>
+                <p id="offline-reading-status" role="status"></p>
+              </div>
+            </section>
+            <section class="settings-row">
+              <div>
                 <h3>Draft recovery</h3>
                 <p id="device-drafts-help">
                   On a trusted device, keep unsent text after closing Wings and

@@ -66,6 +66,7 @@ Use `--suite background-work` to check a real detached stock Hermes delegation, 
 Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to check JPEG and PNG previews, original download names and bytes, reload, and Files Jump through authenticated stock receipts. A steered turn exercises two attachments on a receipt that identifies the committed reply without proving the whole turn. The suite also checks ordinary links and file downloads, and that Markdown images, scratch paths, and Desktop preview directives don't become attachments.
 
 Use [`--suite reply-to-message`](../tests/e2e/reply-to-message.browser.mjs) to check the exact quoted prompt at the model after **Start fresh**, warnings for lines omitted on Copy, refusing partial selections of file paths, cancel, failed upload, topic switching, and the no-Steer guard.
+It also checks **Edit and resend** on both layouts: keyboard or touch access, exact draft text, blocked replacement and busy states, a single fresh Send, unchanged saved history after reload, and no editor for warm previews, quoted prompts, or earlier contexts.
 
 Use `--suite link-reply-actions` to compare plain reply geometry across warm history validation, check that unrevealed actions are not pointer targets, and verify a wrapped link-only reply, exact clipboard Markdown, and Reply focus on both layouts. The phone check also holds visible prose while the end of a long reply is offscreen, then taps Copy and Reply without moving the transcript.
 
@@ -97,6 +98,14 @@ binding, and transcript replies; checks retention after opening eleven topics,
 the 60-message limit, hidden-input omission, and read-only rendering; and
 records first render, transcript and resume traffic, unchanged cursors, appended
 rows, reset, and quota refusal.
+
+Use `--suite instant-resume` to close a signed-in tab and launch a bare URL
+with stock transcript verification held. It measures the first populated and
+verified frames and checks scroll position, explicit navigation, reconnect,
+tab isolation, and unavailable or stale browser metadata on both layouts.
+
+Use `--suite offline-reading` to exercise the trusted-device opt-in and
+offline launch against the disposable stock profile on both layouts.
 
 Use `--suite accepted-history` to hold real history replies during an idle
 refresh. It checks that explicit Send appears immediately, submits once after

@@ -77,6 +77,19 @@
   opacity: 0;
   pointer-events: none;
 }
+.yours:has(.message-actions) {
+  position: relative;
+}
+.yours .message-actions {
+  position: absolute;
+  inset-inline-end: 100%;
+  inset-block-start: 50%;
+  --message-trigger-position: absolute;
+}
+.yours .message-actions-trigger {
+  inset-inline-end: 0;
+  inset-block-end: -22px;
+}
 .message-actions-trigger:focus-visible,
 .msg:is(:focus-visible, :has(:focus-visible))
   .message-actions:not([data-touch-open])
@@ -111,7 +124,9 @@
 .message-actions-inline {
   display: none;
 }
-:root[data-always-show-message-actions] .message-actions-trigger {
+:root[data-always-show-message-actions]
+  .msg:not(.yours)
+  .message-actions-trigger {
   display: none;
 }
 :root[data-always-show-message-actions] .message-actions-inline {

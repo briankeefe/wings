@@ -353,6 +353,7 @@ function sameMessage(a, b) {
     a.role === b.role &&
     a.cached === b.cached &&
     a.text === b.text &&
+    a.editFence === b.editFence &&
     a.provisional === b.provisional &&
     a.optimistic === b.optimistic &&
     a.settled === b.settled &&
@@ -367,8 +368,9 @@ function sameMessage(a, b) {
     )
   );
 }
-function addMessageActions(article, {safe, omitted, lines}) {
-  const prose = article.querySelector('.reply-copy');
+function addMessageActions(article, {reply, edit}) {
+  const prose = reply && article.querySelector('.reply-copy');
+  const {safe, omitted, lines} = reply ?? {};
   const skipped = `${omitted} ${omitted === 1 ? 'line' : 'lines'}`;
 
   // Selection identifies the source passage, never the text to submit. Even
@@ -389,6 +391,7 @@ function addMessageActions(article, {safe, omitted, lines}) {
       .trim();
   }
   function selection() {
+    if (!prose) return;
     const selected = getSelection();
     if (!selected || selected.isCollapsed) return;
     const range = selected.getRangeAt(0);
@@ -443,61 +446,73 @@ function addMessageActions(article, {safe, omitted, lines}) {
       popup.removeAttribute('style');
     }
   });
-  const status = node('span', 'message-copy-status');
-  status.setAttribute('role', 'status');
-  function action(label, icon, run) {
-    const control = button('', label, run);
-    control.insertAdjacentHTML(
-      'afterbegin',
-      `<svg class="icon" aria-hidden="true"><use href="#${icon}"/></svg>`
-    );
-    return control;
-  }
-  const doCopy = () => {
-    target = undefined;
-    void copyText(
-      safe,
-      status,
-      omitted ? `Copied with ${skipped} omitted` : 'Copied'
-    );
-  };
-  const doReply = () => {
-    const text = target ?? selection() ?? safe;
-    popup.hidePopover();
-    target = undefined;
-    if (!text) {
-      status.textContent = 'This passage can’t be quoted.';
-      return;
+  if (edit) {
+    const control = button('', 'Edit and resend', () => {
+      popup.hidePopover();
+      article.dispatchEvent(
+        new CustomEvent('message-edit', {bubbles: true, detail: edit})
+      );
+    });
+    control.autofocus = true;
+    popup.append(control);
+    actions.append(trigger, popup);
+  } else {
+    const status = node('span', 'message-copy-status');
+    status.setAttribute('role', 'status');
+    function action(label, icon, run) {
+      const control = button('', label, run);
+      control.insertAdjacentHTML(
+        'afterbegin',
+        `<svg class="icon" aria-hidden="true"><use href="#${icon}"/></svg>`
+      );
+      return control;
     }
-    article.dispatchEvent(
-      new CustomEvent('message-reply', {
-        bubbles: true,
-        detail: replyExcerpt(text)
-      })
+    const doCopy = () => {
+      target = undefined;
+      void copyText(
+        safe,
+        status,
+        omitted ? `Copied with ${skipped} omitted` : 'Copied'
+      );
+    };
+    const doReply = () => {
+      const text = target ?? selection() ?? safe;
+      popup.hidePopover();
+      target = undefined;
+      if (!text) {
+        status.textContent = 'This passage can’t be quoted.';
+        return;
+      }
+      article.dispatchEvent(
+        new CustomEvent('message-reply', {
+          bubbles: true,
+          detail: replyExcerpt(text)
+        })
+      );
+    };
+    const copy = action('Copy', 'i-copy', () => {
+      popup.hidePopover();
+      doCopy();
+    });
+    copy.autofocus = true;
+    popup.append(copy, action('Reply', 'i-reply', doReply));
+    if (omitted) {
+      const hint = `Copy skips ${skipped}`;
+      copy.setAttribute('aria-description', hint);
+      popup.append(node('span', 'message-copy-status', hint));
+    }
+    const inline = node('div', 'message-actions-inline');
+    inline.append(
+      action('Copy', 'i-copy', doCopy),
+      action('Reply', 'i-reply', doReply)
     );
-  };
-  const copy = action('Copy', 'i-copy', () => {
-    popup.hidePopover();
-    doCopy();
-  });
-  copy.autofocus = true;
-  popup.append(copy, action('Reply', 'i-reply', doReply));
-  if (omitted) {
-    const hint = `Copy skips ${skipped}`;
-    copy.setAttribute('aria-description', hint);
-    popup.append(node('span', 'message-copy-status', hint));
+    actions.append(trigger, popup, inline, status);
+    // A pointer activation can collapse a native selection before click.
+    actions.addEventListener('pointerdown', () => {
+      if (!popup.matches(':popover-open')) target = selection();
+    });
   }
-  const inline = node('div', 'message-actions-inline');
-  inline.append(
-    action('Copy', 'i-copy', doCopy),
-    action('Reply', 'i-reply', doReply)
-  );
-  actions.append(trigger, popup, inline, status);
   article.append(actions);
-  // A pointer activation can collapse a native selection before click.
-  actions.addEventListener('pointerdown', () => {
-    if (!popup.matches(':popover-open')) target = selection();
-  });
 
   // Observe without capturing the pointer or canceling native scrolling, links or text selection.
   let press;
@@ -654,7 +669,9 @@ function messageRow(message, id, images, existing) {
   }
   for (const local of images ?? [])
     article.append(thumbnail(local, local.url, local));
-  if (reply?.safe) addMessageActions(article, reply);
+  if (reply?.safe) addMessageActions(article, {reply});
+  else if (message.editFence && !message.cached)
+    addMessageActions(article, {edit: message});
   return article;
 }
 function placeChildren(parent, children) {
@@ -675,13 +692,20 @@ function restorePosition() {
   // An empty resume frame can precede the first transcript by several paints.
   if (restoreScroll === null && !rows.size) return;
   if (restoreScroll === null) followBottom();
-  else feed.scrollTop = restoreScroll;
+  else if (typeof restoreScroll === 'number') feed.scrollTop = restoreScroll;
+  else {
+    const row = rows.get(String(restoreScroll.id))?.element;
+    if (row) {
+      stopBottom(true);
+      feed.scrollTop = row.offsetTop - restoreScroll.offset;
+    } else followBottom();
+  }
   restoreScroll = undefined;
 }
 function layoutWorkspace() {
   const full = page === 'search' || (page === 'files' && !wide.matches);
   if (full && !conversation.hidden) {
-    hiddenPlace = readingPlace();
+    hiddenPlace = readingPlace(true);
     if (bottomPosition !== undefined) stopBottom();
     if (loaded && feed.clientHeight) restoreScroll = feed.scrollTop;
   }
@@ -736,27 +760,30 @@ function clearMatch() {
 function bottomGap() {
   return feed.scrollHeight - feed.clientHeight - feed.scrollTop;
 }
-export function readingPlace() {
-  if (conversation.hidden) return hiddenPlace;
+export function readingPlace(forResume = false) {
+  if (conversation.hidden)
+    return forResume ? hiddenPlace : hiddenPlace || undefined;
   // An automatic Send anchor isn't a place the reader scrolled back to.
   if (sendAnchor && !sendAnchor.manual) return;
-  if (!feed.clientHeight || bottomGap() < 36) return;
+  if (!feed.clientHeight || !loaded) return;
+  if (bottomGap() < 36) return forResume ? null : undefined;
   const top = feed.scrollTop;
-  for (const [id, {message, element}] of rows) {
+  for (const {message, element} of rows.values()) {
     if (!Number.isSafeInteger(message.id) || message.cached) continue;
     const offset = element.offsetTop - top;
     if (offset >= feed.clientHeight) break;
-    if (offset + element.offsetHeight > 0) return {id, offset};
+    if (offset + element.offsetHeight > 0) return {id: message.id, offset};
   }
 }
 export function offerPlace(place) {
-  if (place && (sendAnchor || !rows.has(place.id) || bottomGap() > 1)) return;
+  if (place && (sendAnchor || !rows.has(String(place.id)) || bottomGap() > 1))
+    return;
   offeredPlace = place;
   returnPlace.hidden = !place;
   if (place) followBottom();
 }
 returnPlace.onclick = () => {
-  const row = rows.get(offeredPlace?.id)?.element;
+  const row = offeredPlace && rows.get(String(offeredPlace.id))?.element;
   if (!row) return;
   stopBottom(true);
   clearMatch();
@@ -793,7 +820,8 @@ function updatePosition() {
   // back to the bottom or leave the latest control visible at the bottom.
   if (
     offeredPlace &&
-    (bottomGap() >= 36 + returnPlace.offsetHeight || !rows.has(offeredPlace.id))
+    (bottomGap() >= 36 + returnPlace.offsetHeight ||
+      !rows.has(String(offeredPlace.id)))
   )
     offerPlace();
   const hideLatest = Boolean(offeredPlace) || bottomGap() < 36;
@@ -1119,7 +1147,14 @@ function animateArrival(element, sent = false) {
   ).id = 'message-arrival';
 }
 
-export function renderMessages(messages, live, sent, settlingCache = false) {
+export function renderMessages(
+  messages,
+  live,
+  sent,
+  settlingCache = false,
+  place
+) {
+  if (place) restoreScroll = place;
   const motion =
     loaded &&
     !reducedMotion.matches &&
@@ -1209,6 +1244,7 @@ export function renderMessages(messages, live, sent, settlingCache = false) {
         while (element.firstElementChild?.matches('p'))
           element.firstElementChild.remove();
         insertMessageBody(element, message, element.firstChild);
+        if (message.editFence) addMessageActions(element, {edit: message});
       } else if (echo && message.optimistic) {
         element = echo.element;
         element.setAttribute(

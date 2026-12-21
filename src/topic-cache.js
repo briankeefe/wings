@@ -55,6 +55,9 @@ export function pruneTopicCache(scope, keep) {
 const database = 'channels.recent-history.v1';
 const cleanupPath = '/recent-history-worker.js';
 const generationKey = 'channels.recent-history.generation';
+export const offlineReadingKey = 'channels.webapp.offline-reading.v1';
+const catalogKey = 'channels.recent-history.catalog';
+const offlineCheckedKey = 'channels.recent-history.checked';
 const diskTopicBudget = 128 * 1024;
 const diskBudget = 8 * 1024 * 1024;
 const diskTopicLimit = 256;
@@ -68,6 +71,48 @@ function generation() {
     return localStorage.getItem(generationKey) ?? undefined;
   } catch {
     // If logout cannot fence storage, do not use disk history.
+  }
+}
+
+export function offlineReadingConsent() {
+  try {
+    const consent = JSON.parse(localStorage.getItem(offlineReadingKey));
+    if (
+      typeof consent?.scope === 'string' &&
+      typeof consent.lease === 'string' &&
+      typeof consent.token === 'string' &&
+      typeof consent.generation === 'string' &&
+      consent.generation === generation()
+    )
+      return consent;
+  } catch {}
+}
+
+export function revokeOfflineReading() {
+  // Keep a distinct value so an enable already waiting on storage cannot
+  // mistake opt-out for the original, never-enabled setting.
+  const consent = offlineReadingConsent();
+  localStorage.setItem(offlineReadingKey, `off:${crypto.randomUUID()}`);
+  if (consent)
+    return bounded(
+      transaction('readwrite', true, (store, index) => {
+        if (index?.consent !== consent.token || index.lease !== consent.lease)
+          return;
+        delete index.consent;
+        for (const record of index.entries) delete record.name;
+        changeCatalog(index);
+        store.put(index, '');
+      })
+    );
+}
+
+function changeCatalog(index) {
+  index.catalog = crypto.randomUUID();
+  try {
+    localStorage.setItem(catalogKey, index.catalog);
+  } catch {
+    // A reader must not keep showing an earlier catalog if we cannot notify it.
+    localStorage.removeItem(offlineReadingKey);
   }
 }
 
@@ -258,6 +303,7 @@ export async function clearRecentHistory() {
   const stamp = generation();
   try {
     localStorage.removeItem(generationKey);
+    localStorage.removeItem(offlineReadingKey);
   } catch {}
   if (!stamp) return;
   const channel = new MessageChannel();
@@ -291,15 +337,26 @@ export async function openRecentHistory(scope, signal, onReplace) {
   const claim = transaction('readwrite', true, (store, index, done) => {
     if (!active()) return;
     if (index?.scope === scope && index.generation === stamp) {
+      if (index.consent && offlineReadingConsent()?.token !== index.consent) {
+        delete index.consent;
+        for (const record of index.entries) delete record.name;
+        store.put(index, '');
+      }
       done({lease: index.lease});
       return;
     }
+    if (offlineReadingConsent()) revokeOfflineReading();
     const lease = crypto.randomUUID();
+    const fresh = {
+      scope,
+      generation: stamp,
+      lease,
+      revision: 0,
+      serial: 0,
+      entries: []
+    };
     store.clear();
-    store.put(
-      {scope, generation: stamp, lease, revision: 0, serial: 0, entries: []},
-      ''
-    );
+    store.put(fresh, '');
     done({lease, replaced: index?.generation === stamp});
   });
   const opened = await bounded(
@@ -319,6 +376,61 @@ export async function openRecentHistory(scope, signal, onReplace) {
         run(store, index, done);
     });
   return {
+    lease: opened.lease,
+    async offlineTopics(listed, checked, enable) {
+      if (!enable && !offlineReadingConsent()) return;
+      let issued;
+      const result = await use('readwrite', false, (store, index, done) => {
+        if (enable) {
+          if (
+            localStorage.getItem(offlineReadingKey) !== enable.expected ||
+            !enable.verified()
+          )
+            return;
+        } else {
+          const consent = offlineReadingConsent();
+          if (
+            !consent ||
+            consent.lease !== index.lease ||
+            consent.token !== index.consent ||
+            checked < Number(localStorage.getItem(offlineCheckedKey))
+          )
+            return;
+        }
+        let changed = Boolean(enable);
+        for (const item of index.entries) {
+          const topic = listed.get(item.id);
+          const name =
+            topic?.historyTarget === item.target ? topic.name : undefined;
+          if (name === item.name) continue;
+          if (name) item.name = name;
+          else delete item.name;
+          changed = true;
+        }
+        localStorage.setItem(offlineCheckedKey, String(checked));
+        if (enable) {
+          issued = index.consent = crypto.randomUUID();
+          localStorage.setItem(
+            offlineReadingKey,
+            JSON.stringify({
+              scope,
+              generation: stamp,
+              lease: index.lease,
+              token: issued
+            })
+          );
+        }
+        if (changed) {
+          changeCatalog(index);
+          store.put(index, '');
+        }
+        done(true);
+      });
+      if (!issued) return result;
+      if (offlineReadingConsent()?.token !== issued) return;
+      if (result) return true;
+      revokeOfflineReading();
+    },
     prune(keep, invalidate = false) {
       return use('readwrite', true, (store, index) => {
         const entries = index.entries.filter(record => {
@@ -327,6 +439,8 @@ export async function openRecentHistory(scope, signal, onReplace) {
           return false;
         });
         if (!invalidate && entries.length === index.entries.length) return;
+        if (entries.length !== index.entries.length && index.consent)
+          changeCatalog(index);
         index.entries = entries;
         index.revision++;
         store.put(index, '');
@@ -350,7 +464,7 @@ export async function openRecentHistory(scope, signal, onReplace) {
       } catch {
         held.entry = undefined;
       }
-      const update = (history, invalidate) =>
+      const update = (history, invalidate, listed) =>
         use('readwrite', invalidate, (store, index, done) => {
           const previous = index.entries.findIndex(record => record.id === id);
           if (
@@ -359,12 +473,34 @@ export async function openRecentHistory(scope, signal, onReplace) {
               held.version !== index.entries[previous]?.version)
           )
             return;
-          if (previous !== -1) index.entries.splice(previous, 1);
+          const earlier =
+            previous === -1 ? null : index.entries.splice(previous, 1)[0];
           const saved = history && diskEntry(id, history);
+          let changed = !saved && Boolean(earlier?.name);
           if (saved) {
             const {entry, size} = saved;
             const version = ++index.serial;
-            index.entries.push({id, target: entry.target, size, version});
+            const consent = offlineReadingConsent();
+            const topic = listed?.topics.get(id);
+            let name;
+            if (
+              consent?.lease === index.lease &&
+              consent.token === index.consent
+            )
+              name =
+                listed?.checked ===
+                  Number(localStorage.getItem(offlineCheckedKey)) &&
+                topic?.historyTarget === entry.target
+                  ? topic.name
+                  : earlier?.target === entry.target
+                    ? earlier.name
+                    : undefined;
+            changed =
+              earlier?.name !== name ||
+              (name && earlier?.target !== entry.target);
+            const record = {id, target: entry.target, size, version};
+            if (name) record.name = name;
+            index.entries.push(record);
             store.put(entry, id);
           } else if (previous !== -1) store.delete(id);
           if (invalidate) index.revision++;
@@ -375,8 +511,10 @@ export async function openRecentHistory(scope, signal, onReplace) {
           while (bytes > diskBudget || index.entries.length > diskTopicLimit) {
             const oldest = index.entries.shift();
             bytes -= oldest.size;
+            changed ||= Boolean(oldest.name);
             store.delete(oldest.id);
           }
+          if (changed) changeCatalog(index);
           store.put(index, '');
           done(index.revision);
         });
@@ -384,7 +522,7 @@ export async function openRecentHistory(scope, signal, onReplace) {
         get entry() {
           if (active()) return held.entry;
         },
-        save: history => update(history, false),
+        save: (history, listed) => update(history, false, listed),
         async invalidate() {
           held.revision = await update(undefined, true);
           held.version = undefined;
