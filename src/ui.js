@@ -19,7 +19,7 @@ import {
   revealScheduled,
   searchPattern,
   setWorkspaceTopicName,
-  watchUnread
+  watchRead
 } from './channels-view.js';
 import {clearPreviews, loadPushSettings} from './push-settings.js';
 import {
@@ -393,6 +393,9 @@ const stopRequested = new Set(),
   notices = new Map();
 const acknowledgedSteers = new Map();
 const historyChecks = [250, 750, 1500];
+// Only exact reply identities, for this page's verified account and profile.
+const seenReplies = new Map();
+const seenReplyLimit = 256;
 let topics = new Map(),
   registryKnown = false,
   routeReady = false,
@@ -1522,7 +1525,10 @@ function controls() {
 
 function updateCurrentRow() {
   const topic = current?.topic;
-  text($('#latest-unread'), topic?.unread ? `${topic.unreadCount} unread` : '');
+  text(
+    $('#latest-unread'),
+    visibleUnread(topic) ? `${topic.unreadCount} unread` : ''
+  );
   for (const [id, button] of topicButtons) {
     if (current?.id === id) button.setAttribute('aria-current', 'true');
     else button.removeAttribute('aria-current');
@@ -1711,8 +1717,9 @@ function renderTopics() {
     button.querySelector('.pin-mark').hidden = !topic.pinned;
     const badge = button.querySelector('.unread-mark');
     const count = topic.unreadCount;
-    badge.hidden = !topic.unread;
-    if (topic.unread) {
+    const unread = visibleUnread(topic);
+    badge.hidden = !unread;
+    if (unread) {
       text(
         badge.querySelector('.unread-count'),
         count > 0 && count <= 9 ? String(count) : ''
@@ -2144,9 +2151,18 @@ function setUnreadBadge(count) {
   navigator.setAppBadge?.(count).catch(() => {});
 }
 
-function syncUnreadBadge(listing) {
+function visibleUnread(topic) {
+  if (!topic?.unread) return false;
+  const read = connection?.readEvents.get(topic.id);
+  return !read?.hide || read.event !== topic.unread;
+}
+
+function syncUnreadBadge() {
   if (!document.hidden && 'setAppBadge' in navigator) {
-    setUnreadBadge(listing.reduce((sum, topic) => sum + topic.unreadCount, 0));
+    let count = 0;
+    for (const topic of topics.values())
+      if (visibleUnread(topic)) count += topic.unreadCount;
+    setUnreadBadge(count);
   }
 }
 
@@ -2169,7 +2185,8 @@ async function refreshTopics() {
       const previous = topics;
       topics = new Map(listing.map(topic => [String(topic.id), topic]));
       pruneResume(resumeBeforeList);
-      syncUnreadBadge(listing);
+      reconcileReadEvents(owner);
+      syncUnreadBadge();
       topicsNote = '';
       updateHistoryQueue(owner, previous);
       void updateOfflineTopics(owner, listing, checked);
@@ -2217,7 +2234,6 @@ function updateHistoryQueue(owner, previous) {
   let bindingsChanged = !previous || previous.size !== topics.size;
   for (const [id, topic] of topics) {
     const old = previous?.get(id);
-    if (!topic.unread) owner.readEvents.delete(id);
     if (old?.historyTarget !== topic.historyTarget) bindingsChanged = true;
     if (
       id !== current?.id &&
@@ -2419,29 +2435,66 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
   controls();
 }
 
-function watchTopicUnread(owner, view) {
-  const {id, snapshot, topic} = view;
-  const event = topic.unread;
-  if (!event || owner.readEvents.get(id) === event) return watchUnread();
-  const message = snapshot.messages.find(row => row.event === event);
-  watchUnread(message?.id, () => {
-    if (
-      current !== view ||
-      connection !== owner ||
-      view.snapshot !== snapshot ||
-      !view.fresh ||
-      view.scheduled !== undefined ||
-      view.topic.unread !== event ||
-      backPending ||
-      topicsReturn ||
-      app.inert
-    )
-      return false;
-    owner.readEvents.set(id, event);
-    void owner.client.readTopic(id, event, owner.auth.signal).catch(() => {
-      if (owner.readEvents.get(id) === event) owner.readEvents.delete(id);
-    });
-    return true;
+function requestTopicRead(owner, {id, unread: event}, hide = false) {
+  const previous = owner.readEvents.get(id);
+  if (previous?.event === event && !previous.failed) return;
+  const read = {event, hide: hide && previous?.event !== event};
+  owner.readEvents.set(id, read);
+  void owner.client.readTopic(id, event, owner.auth.signal).catch(() => {
+    if (connection !== owner || owner.readEvents.get(id) !== read) return;
+    read.failed = true;
+    if (!read.hide) return;
+    // Fail open. Retry from a subsequent listing without hiding it again.
+    read.hide = false;
+    syncUnreadBadge();
+    renderTopics();
+  });
+}
+
+function reconcileReadEvents(owner) {
+  for (const [id, {event}] of owner.readEvents)
+    if (topics.get(id)?.unread !== event) owner.readEvents.delete(id);
+  for (const topic of topics.values()) {
+    // The listing identifies only the newest event of a batch. An earlier
+    // unseen reply or scheduled result must not be cleared on this proof alone.
+    if (topic.unreadCount === 1 && seenReplies.get(topic.unread) === topic.id)
+      requestTopicRead(owner, topic, true);
+  }
+}
+
+function watchTopicRead(owner, view) {
+  const {id, snapshot} = view;
+  watchRead({
+    active: () =>
+      current === view &&
+      connection === owner &&
+      phase === 'ready' &&
+      navigator.onLine &&
+      view.snapshot === snapshot &&
+      view.fresh &&
+      !snapshot.partial &&
+      view.scheduled === undefined &&
+      !backPending &&
+      !topicsReturn &&
+      !app.inert,
+    wants(message) {
+      if (!message?.event || message.cached || message.provisional) return false;
+      const {event} = message;
+      const read = owner.readEvents.get(id);
+      if (view.topic.unread === event && (read?.event !== event || read.failed))
+        return true;
+      return message.role === 'assistant' && seenReplies.get(event) !== id;
+    },
+    see({role, event}) {
+      if (role === 'assistant' && seenReplies.get(event) !== id) {
+        // ponytail: FIFO across topics; at capacity forget the oldest sighting.
+        seenReplies.set(event, id);
+        if (seenReplies.size > seenReplyLimit)
+          seenReplies.delete(seenReplies.keys().next().value);
+      }
+      const listed = topics.get(id);
+      if (listed?.unread === event) requestTopicRead(owner, listed);
+    }
   });
 }
 
@@ -2608,7 +2661,7 @@ async function readCurrent(owner) {
       if (target.fresh && target.recentJump) revealRecentMessage(target);
       if (target.fresh) saveResume();
     }
-    if (target.fresh) watchTopicUnread(owner, target);
+    if (target.fresh) watchTopicRead(owner, target);
   } catch (error) {
     if (!ownsRead()) return;
     read.abort();
@@ -3075,6 +3128,7 @@ function clearAccount() {
   outbox.clear();
   operations.clear();
   acknowledgedSteers.clear();
+  seenReplies.clear();
   places.clear();
   current?.finishSendCheck?.();
   current?.cancelSend?.();
@@ -3218,11 +3272,13 @@ async function connect(manual = false) {
     owner.client = client;
     await owner.client.connect();
     if (connection !== owner) return;
-    cacheScope = JSON.stringify([
+    const scope = JSON.stringify([
       location.origin,
       verified,
       owner.client.profile
     ]);
+    if (cacheScope !== scope) seenReplies.clear();
+    cacheScope = scope;
     try {
       const consent = offlineReadingConsent();
       if (consent && consent.scope !== cacheScope) revokeOfflineReading();
@@ -3237,7 +3293,6 @@ async function connect(manual = false) {
       accountEvents.postMessage('identity-changed')
     );
     topics = new Map(listing.map(topic => [String(topic.id), topic]));
-    syncUnreadBadge(listing);
     for (const [id, topic] of owner.created) topics.set(id, topic);
     pruneResume(resumeBeforeList, true);
     owner.created.clear();
@@ -3257,6 +3312,8 @@ async function connect(manual = false) {
     failedAttempts = 0;
     failureStatus = '';
     const previous = current;
+    reconcileReadEvents(owner);
+    syncUnreadBadge();
     updateHistoryQueue(owner);
     void owner.recent.then(cache => {
       if (connection !== owner) return;
@@ -3565,6 +3622,7 @@ function closeTopicSettings(restoreFocus) {
   if (restoreFocus) {
     overflow.focus({preventScroll: true});
     if (current?.topic.unread) refreshCurrent();
+    else if (current?.fresh) watchTopicRead(connection, current);
     if (settingsChanged) showSettingsToast('Changes saved.', true);
   }
 }

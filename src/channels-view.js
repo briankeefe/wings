@@ -45,7 +45,8 @@ let optimisticRows = new Map(),
   settledImageRow;
 let sendAnchor,
   sendRoom = 0;
-let offeredPlace, hiddenPlace, unread, positionFrame;
+let offeredPlace, hiddenPlace, readWatch, positionFrame;
+const arrivalOffset = 20;
 
 function node(tag, className, text) {
   const element = document.createElement(tag);
@@ -354,6 +355,7 @@ function sameMessage(a, b) {
     a.cached === b.cached &&
     a.text === b.text &&
     a.editFence === b.editFence &&
+    a.event === b.event &&
     a.provisional === b.provisional &&
     a.optimistic === b.optimistic &&
     a.settled === b.settled &&
@@ -804,9 +806,9 @@ jumpLatest.onclick = () => {
   feed.focus({preventScroll: true});
 };
 
-export function watchUnread(id, acknowledge) {
-  unread = id && {id: String(id), acknowledge};
-  if (unread) schedulePosition();
+export function watchRead(watch) {
+  readWatch = watch;
+  schedulePosition();
 }
 function schedulePosition() {
   positionFrame ??= requestAnimationFrame(updatePosition);
@@ -826,27 +828,60 @@ function updatePosition() {
     offerPlace();
   const hideLatest = Boolean(offeredPlace) || bottomGap() < 36;
   if (jumpLatest.hidden !== hideLatest) jumpLatest.hidden = hideLatest;
-  const row = unread && rows.get(unread.id)?.element;
-  if (!row || page || document.hidden || !document.hasFocus()) return;
+  if (
+    !readWatch?.active() ||
+    page ||
+    document.hidden ||
+    !document.hasFocus() ||
+    document.querySelector('dialog[open], :popover-open')
+  )
+    return;
+  checkVisibleRows();
+}
+function checkVisibleRows() {
   // Clip to both the feed and the visible screen (including a mobile keyboard).
-  const rect = row.getBoundingClientRect();
   const clip = feed.getBoundingClientRect();
   const viewport = window.visualViewport;
-  const top = Math.max(rect.top, clip.top, viewport?.offsetTop ?? 0);
+  const top = Math.max(clip.top, viewport?.offsetTop ?? 0);
   const bottom = Math.min(
-    rect.bottom,
     clip.bottom,
     viewport ? viewport.offsetTop + viewport.height : innerHeight
   );
-  if (
-    bottom > top &&
-    !document.querySelector('dialog[open], :popover-open') &&
-    row.contains(
-      document.elementFromPoint(rect.x + rect.width / 2, (top + bottom) / 2)
-    ) &&
-    unread.acknowledge()
-  )
-    unread = undefined;
+  if (bottom <= top) return;
+  // Search layout offsets (relative to #feed), then hit-test just the rows
+  // near the viewport. Arrival motion can paint a row below its layout box.
+  const start = feed.scrollTop + top - clip.top - arrivalOffset - 1;
+  const end = feed.scrollTop + bottom - clip.top + 1;
+  const children = thread.children;
+  let first = 0,
+    last = children.length;
+  while (first < last) {
+    const mid = (first + last) >>> 1;
+    const row = children[mid];
+    if (row.offsetTop + row.offsetHeight <= start) first = mid + 1;
+    else last = mid;
+  }
+  for (
+    let row = children[first];
+    row && row.offsetTop < end;
+    row = row.nextElementSibling
+  ) {
+    const message = rows.get(row.dataset.id)?.message;
+    if (!readWatch.wants(message)) continue;
+    const rect = row.getBoundingClientRect();
+    const visibleTop = Math.max(top, rect.top);
+    const visibleBottom = Math.min(bottom, rect.bottom);
+    if (
+      visibleBottom > visibleTop &&
+      row.contains(
+        document.elementFromPoint(
+          rect.x + rect.width / 2,
+          (visibleTop + visibleBottom) / 2
+        )
+      )
+    )
+      readWatch.see(message);
+  }
 }
 const positionObserver = new ResizeObserver(schedulePosition);
 positionObserver.observe(feed);
@@ -1113,7 +1148,7 @@ find.onsubmit = event => {
   renderSearch();
 };
 export function clearView() {
-  offeredPlace = hiddenPlace = unread = undefined;
+  offeredPlace = hiddenPlace = readWatch = undefined;
   returnPlace.hidden = jumpLatest.hidden = true;
   stopBottom();
   stopSendAnchor();
@@ -1135,16 +1170,18 @@ export function clearView() {
 }
 
 function animateArrival(element, sent = false) {
-  element.animate(
+  const animation = element.animate(
     {
       opacity: [sent ? 0.4 : 0.2, 1],
-      translate: [sent ? '0 20px' : '0 14px', 'none']
+      translate: [`0 ${sent ? arrivalOffset : 14}px`, 'none']
     },
     {
       duration: sent ? 260 : 300,
       easing: 'cubic-bezier(0.25, 0.7, 0.45, 1)'
     }
-  ).id = 'message-arrival';
+  );
+  animation.id = 'message-arrival';
+  animation.onfinish = schedulePosition;
 }
 
 export function renderMessages(
