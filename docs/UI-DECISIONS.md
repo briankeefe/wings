@@ -8,7 +8,7 @@ This is the contract for the Wings chat timeline and composer. Change it only wi
 - Topic and App settings use the same horizontal padding on the text Back button.
 - Topic settings centers the Back chevron beside its label and gives the button a visible outline at rest and distinct hover and press feedback.
 - The chat title is a heading, not a second trigger for Topic actions. Use the overflow button at both widths.
-- The desktop chat header gives the topic name the space before its actions. Keep the topic glyph, not a redundant label or breadcrumb.
+- Center the desktop topic glyph and name together over the conversation and composer, whether Topics is shown or hidden. Keep Search, Files, and Topic actions at the padded right edge and Jump to latest beside the Topics toggle. Truncate long names before they reach the controls.
 - Show Comet along the existing Chat header divider on phone and desktop only while Hermes confirms an active reply in the open topic. The 2px accent line has a soft track and a fading tail that loops across the full divider every 2.2 seconds. It continues through tools, streaming, Steer, and routine history checks. Keep the ordinary divider on idle, send intake, pending Stop, disconnect, and history failure. Reduced motion and forced colors show a static line. The decoration takes no space or input, does not announce progress, and has no setting.
 
 ## Topic list

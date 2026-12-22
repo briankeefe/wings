@@ -701,35 +701,30 @@
     font-size: 0.875rem;
   }
   #app .chat-head {
-    --chat-header-padding: 32px;
-    --chat-gutter: max(
-      var(--chat-header-padding),
-      calc((100% - var(--workspace-measure)) / 2)
-    );
-    --navigation-start-space: var(--chat-gutter);
-    --navigation-end-space: var(--chat-gutter);
+    --navigation-gutter: 32px;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) repeat(3, 44px);
+    grid-template-columns: repeat(3, 44px) minmax(0, 1fr) repeat(3, 44px);
     gap: 3px;
     align-items: center;
     width: auto;
     margin: 0;
     padding-inline: var(--navigation-inline-start) var(--navigation-inline-end);
   }
-  #app .chat-head #topics-toggle {
-    position: absolute;
-    inset-inline-start: max(
-      var(--chat-header-padding),
-      env(safe-area-inset-left)
-    );
+  /* Mirror the three actions so Jump to latest never shifts the title. */
+  #app .chat-head #jump-latest {
+    grid-area: 1 / 2 / 2 / 4;
+    justify-self: start;
+    margin-inline-start: 0;
+    padding-inline: 4px;
   }
-  /* Keep the title in its original column and clear of the 44px toggle at narrow desktop widths. */
   #app .chat-head > div {
+    grid-column: 4;
+    justify-self: center;
+    max-width: min(100%, var(--workspace-measure));
     display: flex;
     align-items: center;
     min-width: 0;
     gap: 8px;
-    padding-inline-start: 52px;
   }
   #app .chat-head #heading-emoji {
     flex: none;

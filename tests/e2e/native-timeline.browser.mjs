@@ -959,13 +959,11 @@ await run('native-timeline', async ({context, page, screenshot}) => {
         Math.abs(target.y - action.y) < 0.05,
         'Toggle and actions share a vertical center'
       );
-      const gutter = await header.evaluate(el =>
-        Number.parseFloat(getComputedStyle(el).paddingInlineStart)
-      );
-      assert.equal(
-        glyph.x - box.x,
-        gutter + 52,
-        'The glyph stays in its original title column'
+      const transcript = await stream.boundingBox();
+      const center = (glyph.x + title.x + title.width) / 2;
+      assert.ok(
+        Math.abs(center - (transcript.x + transcript.width / 2)) < 1,
+        'The topic glyph and title are centered over the conversation'
       );
       assert.ok(
         target.x + target.width < glyph.x && title.x + title.width < action.x,

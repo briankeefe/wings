@@ -232,35 +232,35 @@
       </nav>
       <main class="screen">
         <header class="head chat-head">
+          <button
+            id="topics-toggle"
+            type="button"
+            aria-controls="topics"
+            aria-expanded="true"
+            aria-label="Hide Topics"
+            title="Hide Topics"
+            hidden
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="M9 4v16" /></svg
+          ></button>
           <div>
-            <button
-              id="topics-toggle"
-              type="button"
-              aria-controls="topics"
-              aria-expanded="true"
-              aria-label="Hide Topics"
-              title="Hide Topics"
-              hidden
-              ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <path d="M9 4v16" /></svg
-            ></button>
             <span id="heading-emoji" aria-hidden="true">#</span
             ><h1 id="title"></h1>
-            <button
-              type="button"
-              id="jump-latest"
-              class="timeline-jump"
-              title="Jump to latest"
-              hidden
-            >
-              <span class="sr">Jump to latest</span>
-              <span id="latest-unread"></span>
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M12 5v14m-6-6 6 6 6-6" />
-              </svg>
-            </button>
           </div>
+          <button
+            type="button"
+            id="jump-latest"
+            class="timeline-jump"
+            title="Jump to latest"
+            hidden
+          >
+            <span class="sr">Jump to latest</span>
+            <span id="latest-unread"></span>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 5v14m-6-6 6 6 6-6" />
+            </svg>
+          </button>
           <button
             type="button"
             id="search"
