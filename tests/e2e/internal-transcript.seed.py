@@ -70,7 +70,9 @@ with open_persistence(profile_scope()) as db:
     db.messages.append_completion_note(
         session,
         '2' * 32,
-        'Scheduled lighthouse weather: clear skies.',
+        '## Lighthouse weather\n\n**Today:** clear skies.\n\n'
+        '- Wind: 8 mph\n- Visibility: 10 miles\n\n'
+        '[Coastal forecast](https://example.org/forecast)',
         'internal_notification',
         {'completion_note': ['["cron","fixture-weather"]']},
     )

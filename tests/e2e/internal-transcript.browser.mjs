@@ -47,7 +47,7 @@ await run('internal-transcript', async ({page, screenshot}) => {
       'The lighthouse survey has resumed.',
       '[System note: Your previous turn was interrupted mid-run. Human quotation.]',
       'That is the recovery wording.',
-      'Scheduled lighthouse weather: clear skies.'
+      'Lighthouse weather\nToday: clear skies.\n\nWind: 8 mph\nVisibility: 10 miles\n\nCoastal forecast'
     ]
   );
   assert.deepEqual(
@@ -74,6 +74,23 @@ await run('internal-transcript', async ({page, screenshot}) => {
     1,
     'Substantive recovery replies still support Copy and Reply'
   );
+  const scheduled = feed.getByRole('article', {name: 'Scheduled result'});
+  assert.equal(
+    await scheduled.getByRole('heading').innerText(),
+    'Lighthouse weather'
+  );
+  assert.equal(await scheduled.locator('strong').innerText(), 'Today:');
+  assert.deepEqual(await scheduled.getByRole('listitem').allInnerTexts(), [
+    'Wind: 8 mph',
+    'Visibility: 10 miles'
+  ]);
+  assert.equal(
+    await scheduled
+      .getByRole('link', {name: 'Coastal forecast'})
+      .getAttribute('href'),
+    'https://example.org/forecast'
+  );
+  assert.equal(await scheduled.locator('.message-actions').count(), 0);
   await screenshot('transcript');
   await button(page, 'Search').click();
   const query = page.getByRole('searchbox', {
