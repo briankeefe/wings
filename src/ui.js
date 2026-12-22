@@ -35,6 +35,10 @@ import {
   revokeOfflineReading
 } from './topic-cache.js';
 
+import {isQuotableReplyLine, renderReplyMarkdown} from './reply-markdown.mjs';
+import {startVoice} from './voice.js';
+import {voiceWave} from './voice-wave.js';
+
 purgeLegacyTopicCache();
 
 const $ = selector => document.querySelector(selector);
@@ -49,6 +53,20 @@ const picker = $('#image-picker'),
 const replyDraft = $('#reply-draft'),
   replyExcerpt = $('#reply-excerpt'),
   removeReply = $('#remove-reply');
+const voiceStart = $('#voice-start'),
+  voiceChoices = $('#voice-choice'),
+  hermesVoice = $('#hermes-voice'),
+  gptLive = $('#gpt-live'),
+  voiceControls = $('#voice-controls'),
+  voiceMute = $('#voice-mute'),
+  voiceLevel = $('#voice-level'),
+  voiceStatus = $('#voice-status'),
+  voiceScreen = $('#voice-screen'),
+  voiceExpand = $('#voice-expand'),
+  voiceAction = $('#voice-action'),
+  voiceCC = $('#voice-cc'),
+  voiceCaptions = $('#voice-captions'),
+  voiceScreenMute = $('#voice-screen-mute');
 const search = $('#search'),
   files = $('#files'),
   menu = $('#topic-actions'),
@@ -420,6 +438,7 @@ let freshIntent,
 let deleteIntent;
 let appModelView;
 let pickerOwner;
+let voiceSession, choosingVoice;
 
 function text(element, value) {
   if (element.textContent !== value) element.textContent = value;
@@ -462,6 +481,7 @@ function restoreUnsent(entry) {
 }
 
 function failDelivery(entry) {
+  if (entry.voice) return removeDelivery(entry);
   if (outbox.get(entry.submissionId) !== entry) return;
   entry.state = 'failed';
   if (drafts.has(entry.id)) saveTabDrafts();
@@ -872,6 +892,7 @@ function saveTabDrafts(leaving = false) {
   for (const entry of outbox.values()) {
     const {id, fence, submissionId, state, admission, composition, time} =
       entry;
+    if (entry.voice && (state === 'prepared' || state === 'failed')) continue;
     if (now - time >= outboxLifetime) {
       entry.expired = entry.localOnly = true;
       continue;
@@ -1189,6 +1210,286 @@ function execution(view) {
   );
 }
 
+function voiceRoute(view) {
+  return (
+    view &&
+    view === current &&
+    phase === 'ready' &&
+    navigator.onLine &&
+    !document.hidden &&
+    !app.inert &&
+    !settings.open &&
+    !taskDialog.open &&
+    workspace.hidden &&
+    !backPending &&
+    !topicsReturn &&
+    !view.readFailed &&
+    view.scheduled === undefined &&
+    location.hash === chatHash + encodeURIComponent(view.id)
+  );
+}
+
+function ownsVoice(session) {
+  if (
+    voiceSession !== session ||
+    connection !== session.owner ||
+    !voiceRoute(session.view)
+  )
+    return false;
+  const {view, fence, turn, initializedFrom, subscription} = session;
+  if (subscription && execution(view)?.subscription !== subscription)
+    return false;
+  const listed = topics.get(view.id)?.historyTarget;
+  if (listed === fence) delete session.initializedFrom;
+  return (
+    (composerFence(view) === fence &&
+      (listed === fence || (initializedFrom && listed === initializedFrom))) ||
+    // The listing notification can arrive before our initialize response.
+    (turn?.state === 'prepared' &&
+      fence.startsWith('empty-') &&
+      listed?.startsWith('local-'))
+  );
+}
+
+function voiceIdle(view) {
+  return (
+    voiceRoute(view) &&
+    view.snapshot &&
+    !view.snapshot?.partial &&
+    !operations.has(operationKey(view.id)) &&
+    !stopRequested.has(operationKey(view.id)) &&
+    !marker(view.id) &&
+    outbox.size < outboxLimit &&
+    (execution(view)?.busy ?? view.snapshot?.busy) === false
+  );
+}
+
+function expandVoice() {
+  const session = voiceSession;
+  if (!session || voiceScreen.open) return;
+  const clock = $('#voice-time');
+  function tick() {
+    const elapsed = Math.floor((performance.now() - session.started) / 1000);
+    const minutes = String(Math.floor(elapsed / 60)).padStart(2, '0');
+    text(clock, `${minutes}:${String(elapsed % 60).padStart(2, '0')}`);
+  }
+  tick();
+  voiceScreen.showModal();
+  session.timer = setInterval(tick, 1000);
+  session.wave = voiceWave($('#voice-wave'));
+  session.wave.update(voiceStatus.textContent, session.level);
+}
+
+function minimizeVoice(ending = false) {
+  if (!voiceScreen.open) return;
+  clearInterval(voiceSession.timer);
+  voiceSession.wave.stop();
+  voiceSession.wave = null;
+  voiceScreen.close();
+  if (!ending) voiceExpand.focus({preventScroll: true});
+}
+
+function setVoiceMuted(muted) {
+  voiceMute.setAttribute('aria-pressed', String(muted));
+  voiceScreenMute.setAttribute('aria-pressed', String(muted));
+  voiceScreen.toggleAttribute('data-muted', muted);
+}
+
+function stopVoice() {
+  const view = voiceSession?.view ?? (choosingVoice && current);
+  if (view && view === current && drafts.has(view.id))
+    view.restoreDraftView = true;
+  choosingVoice = false;
+  const session = voiceSession;
+  if (!session) return;
+  minimizeVoice(true);
+  text($('#voice-title'), '');
+  text($('#voice-current'), '');
+  text($('#voice-next'), '');
+  voiceSession = undefined;
+  session.cancel?.();
+  session.call?.end();
+}
+
+function finishVoice(message) {
+  const focused =
+    voiceScreen.open ||
+    voiceControls.contains(document.activeElement) ||
+    voiceChoices.contains(document.activeElement);
+  if (message && voiceSession?.view === current)
+    notices.set(operationKey(current.id), message);
+  stopVoice();
+  controls();
+  if (focused && voiceRoute(current))
+    (voiceStart.disabled ? feed : voiceStart).focus({preventScroll: true});
+}
+
+function startVoiceCall(engine) {
+  if (
+    voiceStart.disabled ||
+    voiceSession ||
+    (engine === 'gpt-live' && connection?.gptLive !== true)
+  )
+    return;
+  rememberDraftView();
+  choosingVoice = false;
+  const session = (voiceSession = {
+    view: current,
+    owner: connection,
+    fence: composerFence(current),
+    started: performance.now(),
+    level: 0,
+    plain: document.createElement('template'),
+    subscription: execution(current)?.subscription
+  });
+  notices.delete(operationKey(current.id));
+  setVoiceMuted(false);
+  const label = engine === 'hermes' ? 'Hermes Voice' : 'GPT-Live';
+  text($('#voice-engine'), label);
+  text($('#voice-dock-engine'), label);
+  text($('#voice-title'), title.textContent);
+  voiceLevel.style.removeProperty('--voice-level');
+  text(voiceStatus, 'Starting voice…');
+  try {
+    session.call = startVoice({
+      engine,
+      onTurn(transcript, params) {
+        if (voiceSession !== session) return;
+        const value = typeof transcript === 'string' ? transcript.trim() : '';
+        const valid =
+          engine === 'hermes'
+            ? params?.voice_turn === true
+            : params?.surface === 'voice-live' &&
+              typeof params.voice_context === 'string' &&
+              params.voice_context.length > 0;
+        if (
+          !valid ||
+          !value ||
+          session.turn ||
+          !ownsVoice(session) ||
+          !voiceIdle(session.view)
+        ) {
+          finishVoice('Voice message not sent. Start voice again to continue.');
+          return;
+        }
+        void chatAction('send', {session, value, params});
+      },
+      onStatus(status) {
+        if (voiceSession !== session) return;
+        text(voiceStatus, status);
+        text($('#voice-state'), status);
+        voiceAction.toggleAttribute('data-interrupt', status === 'Speaking');
+        session.wave?.update(status, session.level);
+      },
+      onCaption(current, upcoming = '') {
+        if (voiceSession !== session) return;
+        text($('#voice-current'), current);
+        text($('#voice-next'), upcoming ? ` ${upcoming}` : '');
+        voiceCaptions.scrollTop = 0;
+      },
+      onLevel(level) {
+        if (voiceSession !== session || !Number.isFinite(level)) return;
+        session.level = Math.max(0, Math.min(1, level));
+        if (session.wave)
+          session.wave.update(voiceStatus.textContent, session.level);
+        else
+          voiceLevel.style.setProperty(
+            '--voice-level',
+            0.45 + 0.55 * session.level
+          );
+      },
+      onEnd(message) {
+        if (voiceSession !== session) return;
+        session.call = undefined;
+        finishVoice(message);
+      }
+    });
+  } catch {
+    finishVoice('Could not start voice. Try again.');
+    return;
+  }
+  controls();
+  expandVoice();
+}
+
+function speakVoiceReply(view, fence, turn, messages, since) {
+  const session = voiceSession;
+  const delivery = session?.turn;
+  if (
+    !delivery ||
+    view !== session.view ||
+    fence !== delivery.fence ||
+    !ownsVoice(session)
+  )
+    return;
+  const exact = turn?.submissionId === delivery.submissionId;
+  if (exact && turn.failed) {
+    finishVoice('Hermes didn’t finish the voice reply.');
+    return;
+  }
+  const idle =
+    !operations.has(operationKey(view.id)) &&
+    (execution(view)?.busy ?? view.snapshot?.busy) === false;
+  const final =
+    idle && !view.snapshot?.partial && view.snapshot?.fence === fence
+      ? messages.find(
+          (row, i) =>
+            i >= since &&
+            row.role === 'assistant' &&
+            !row.truncated &&
+            (row.replyFor === delivery.submissionId ||
+              (exact && row.id === turn.final))
+        )
+      : undefined;
+  const complete = Boolean(final || (exact && turn.closed));
+  const held = idle && marker(view.id);
+  const settled = idle && complete && !held;
+  if (idle && view.fresh && (!complete || (held && delivery.receiptChecked))) {
+    finishVoice(
+      'Could not verify the voice reply. Start voice again to continue.'
+    );
+    return;
+  }
+  const parts = exact ? turn.parts : [];
+  const preview = parts.filter(Boolean).join('\n\n');
+  let raw;
+  if (settled) {
+    const tail = final?.text ?? turn?.completedText;
+    if (tail === undefined) raw = preview;
+    else if (tail.startsWith(preview)) raw = tail;
+    else {
+      const last = parts.at(-1);
+      // Stock's final is the last segment, not the already-spoken commentary.
+      const keepLast =
+        turn.sealedParts === parts.length &&
+        !(tail && (tail.startsWith(last) || last.startsWith(tail)));
+      raw = [...parts.slice(0, keepLast ? parts.length : -1), tail]
+        .filter(Boolean)
+        .join('\n\n');
+    }
+  } else if (exact && !turn.closed) raw = preview;
+  if (raw === undefined || (!settled && raw === session.spokenRaw)) return;
+  session.plain.innerHTML = renderReplyMarkdown(
+    raw.split('\n').filter(isQuotableReplyLine).join('\n')
+  );
+  const spoken = session.plain.content.textContent.trim();
+  if (settled) {
+    if (session.replyQueued) return;
+    session.replyQueued = true;
+    // GPT-Live can dispatch its next queued utterance synchronously on done.
+    queueMicrotask(() => {
+      if (!ownsVoice(session) || session.turn !== delivery) return;
+      delete session.turn;
+      delete session.spokenRaw;
+      delete session.replyQueued;
+      session.call.reply(spoken, true);
+    });
+  } else {
+    session.spokenRaw = raw;
+    session.call.reply(spoken, false);
+  }
+}
+
 function cachedMessages(view) {
   return (view.cachedHistory?.preview ?? []).map(row => ({
     ...row,
@@ -1234,16 +1535,29 @@ function controls() {
         !topic.topic.running &&
         !pendingStop &&
         topics.get(topic.id)?.historyTarget === fence));
+  if (voiceSession && !ownsVoice(voiceSession)) stopVoice();
+  if (choosingVoice && !voiceRoute(topic)) stopVoice();
+  const inVoice = Boolean(voiceSession || choosingVoice);
+  voiceStart.disabled =
+    !fence ||
+    topics.get(topic?.id)?.historyTarget !== fence ||
+    !voiceIdle(topic);
+  hermesVoice.disabled = gptLive.disabled = voiceStart.disabled;
+  gptLive.hidden = connection?.gptLive !== true;
+  $('#typed-entry').hidden = inVoice;
+  voiceChoices.hidden = !choosingVoice;
+  voiceControls.hidden = !voiceSession;
   draft.disabled = !editingFence(topic);
-  draft.readOnly = op === 'steer';
+  draft.readOnly = op === 'steer' || inVoice;
   addImage.disabled = !fence || draft.readOnly;
   for (const button of draftImages.querySelectorAll('button'))
     button.disabled = draft.readOnly;
   const reply = composition?.reply;
-  replyDraft.hidden = !reply;
+  replyDraft.hidden = inVoice || !reply;
   text(replyExcerpt, reply ?? '');
   removeReply.disabled = draft.readOnly;
   const images = composition?.images ?? [];
+  draftImages.hidden = inVoice || !images.length;
   const sendOnly = reply || composition?.sendOnly;
   const steering = !sendOnly && Number.isSafeInteger(active?.runningGeneration);
   const sending =
@@ -1261,6 +1575,7 @@ function controls() {
   if (!sending && steering) send.setAttribute('aria-describedby', 'steer-hint');
   else send.removeAttribute('aria-describedby');
   send.disabled =
+    inVoice ||
     !composition ||
     staleDraft ||
     Boolean(omitted) ||
@@ -1278,7 +1593,7 @@ function controls() {
         outbox.size >= outboxLimit ||
         images.some(item => item.invalid) ||
         (!draft.value.trim() && (reply || !images.length)));
-  review.hidden = !confirmed || !(staleDraft || omitted);
+  review.hidden = inVoice || !confirmed || !(staleDraft || omitted);
   text(review, omitted ? 'Use draft as shown' : 'Use draft in this context');
   deviceToggle.disabled = !registryKnown || changingDevice;
   const trustedOffline = offlineEnabled();
@@ -1286,6 +1601,7 @@ function controls() {
   offlineToggle.disabled =
     changingOffline || !(trustedOffline || (ready && navigator.onLine));
   useOfflineNote.hidden =
+    inVoice ||
     !confirmed ||
     !offlineNote ||
     Boolean(composition || delivery || unsent(topic.id));
@@ -1418,6 +1734,7 @@ function controls() {
                       : 'Ready';
   text($('#chat-status'), label);
   $('#chat-status').classList.toggle('sr', ready);
+  $('#chat-status').hidden = Boolean(voiceSession);
   text(
     $('#background-status'),
     ready && !busy && !topicsNote && topics.get(topic?.id)?.backgroundRunning
@@ -1488,7 +1805,7 @@ function controls() {
       .filter(Boolean)
       .join(' ')
   );
-  recoverDraft.hidden = !failed;
+  recoverDraft.hidden = inVoice || !failed;
   recoverDraft.disabled = !fence || Boolean(composition) || draft.readOnly;
   text(
     recoverDraft,
@@ -1506,11 +1823,11 @@ function controls() {
     busy ||
     delivery.fence !== fence ||
     !delivery.reviewed;
-  if (topic?.restoreDraftView === true && !draft.disabled) {
+  if (topic?.restoreDraftView === true && !draft.disabled && !inVoice) {
     // Let the browser settle the new route and composer layout before restoring.
     const frame = requestAnimationFrame(() => {
       if (current !== topic || topic.restoreDraftView !== frame) return;
-      if (draft.disabled) {
+      if (draft.disabled || voiceSession || choosingVoice) {
         topic.restoreDraftView = true;
         return;
       }
@@ -1559,6 +1876,7 @@ function openRecentMessage(id, entry, row) {
     return;
   }
   const alreadyOpen = current?.id === id;
+  stopVoice();
   visit(id);
   current.recentJump = {target: entry.target, row};
   current.messageUnavailable = false;
@@ -1857,6 +2175,7 @@ topicRows.addEventListener('keydown', event => {
 
 function setTitle({name = '', emoji = ''} = {}) {
   text(title, name);
+  if (voiceSession) text($('#voice-title'), name);
   const compactEmoji = $('#compact-topic-emoji');
   renderTopicEmoji(compactEmoji, emoji, '');
   compactEmoji.hidden = !emoji;
@@ -1935,12 +2254,14 @@ function showRoute(id, focus = false, scheduled, saved) {
       }
       setTitle(topic);
       if (scheduled !== undefined) {
+        stopVoice();
         current.scheduled = scheduled;
         refreshCurrent();
       }
     }
     return;
   }
+  stopVoice();
   if (topic) cancelTopicsReturn();
   if (taskDialog.open) taskDialog.close();
   menu.hidePopover();
@@ -2092,6 +2413,7 @@ function visit(id) {
   }
 }
 window.addEventListener('popstate', () => {
+  stopVoice();
   const interrupted = topicsReturn && (current || location.hash !== topicsHash);
   if (interrupted) cancelTopicsReturn();
   if (!backPending && current && location.hash === topicsHash)
@@ -2129,6 +2451,7 @@ window.addEventListener('popstate', () => {
 });
 topicsBack.onclick = () => {
   if (topicsReturn || backPending || !current || dismissWorkspace()) return;
+  stopVoice();
   chooseTopicsForResume();
   connection?.reading?.abort();
   current.finishSendCheck?.();
@@ -2411,6 +2734,17 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
     if (nextTarget) discardResume(view.id, nextTarget);
     pruneTopicCache(cacheScope, id => id !== view.id);
   }
+  // Only our pending first send may carry voice across an empty binding.
+  if (
+    nextTarget?.startsWith('local-') &&
+    voiceSession?.view === view &&
+    ((voiceSession.fence.startsWith('empty-') &&
+      voiceSession.turn?.state === 'prepared') ||
+      (view.initialized === nextTarget && voiceSession.fence === nextTarget))
+  )
+    return;
+  if (voiceSession?.view === view && nextTarget !== voiceSession.fence)
+    stopVoice();
   // Initialization changes the empty fence without replacing rendered history.
   if (
     nextTarget &&
@@ -2770,6 +3104,7 @@ function renderTopicMessages(target, live, settlingCache, sent) {
         turns.set(turn.id, {...turn, parts: previous.parts});
     }
   }
+  speakVoiceReply(target, fence, turn, messages, since);
   let working = false;
   const writable = () => {
     if (!working) messages = [...messages];
@@ -3058,6 +3393,7 @@ function reconcileDelivery(owner, target) {
   }
 }
 function closeConnection() {
+  stopVoice();
   const owner = connection;
   connection = null;
   owner?.reading?.abort();
@@ -3112,6 +3448,7 @@ function invalidateAccount(clearDisk = true) {
   return cleared;
 }
 function clearAccount() {
+  stopVoice();
   draftAccountEpoch++;
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;
@@ -3308,6 +3645,20 @@ async function connect(manual = false) {
     }
     topicsNote = '';
     phase = 'ready';
+    void fetch('/api/audio/voice-live/status', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.any([owner.auth.signal, AbortSignal.timeout(8000)])
+    })
+      .then(response => response.ok && response.json())
+      .then(status => {
+        if (connection === owner && status?.available === true) {
+          owner.gptLive = true;
+          controls();
+        }
+      })
+      .catch(() => {});
     retryDelay = 1000;
     failedAttempts = 0;
     failureStatus = '';
@@ -3389,10 +3740,15 @@ document.addEventListener('visibilitychange', () => {
     reconnectIfNeeded();
     refreshTopics();
     refreshCurrent();
-  } else saveResume();
+  } else {
+    stopVoice();
+    controls();
+    saveResume();
+  }
 });
 window.addEventListener('offline', disconnected);
 window.addEventListener('pagehide', event => {
+  stopVoice();
   saveResume();
   frozenResume = event.persisted ? resumeSnapshot(current) : undefined;
   current?.cancelSend?.();
@@ -3595,6 +3951,7 @@ window.visualViewport?.addEventListener('scroll', sizeTopicForms);
 
 function showTopicSettings() {
   if (!topicSettings.hidden) return;
+  stopVoice();
   if (taskDialog.open) taskDialog.close();
   if (settings.open) settings.close();
   $('#image-preview').close();
@@ -3976,6 +4333,7 @@ deleteButton.onclick = async event => {
 cancelDelete.onclick = () => closeDeleteConfirmation(true);
 newTopic.onclick = () => {
   if (newTopic.disabled || taskDialog.open) return;
+  stopVoice();
   nameField.value = '';
   text(taskError, '');
   taskDialog.showModal();
@@ -3983,6 +4341,7 @@ newTopic.onclick = () => {
   controls();
   nameField.focus();
 };
+taskDialog.addEventListener('close', controls);
 pin.onclick = () => {
   if (pin.disabled) return;
   const intent = captureTopicAction();
@@ -4083,8 +4442,9 @@ async function changeTopic(
   }
 }
 
-async function chatAction(action) {
-  if ((action === 'stop' ? stop : send).disabled) return;
+async function chatAction(action, voice) {
+  if (!voice && (action === 'stop' ? stop : send).disabled) return;
+  if (action === 'stop') stopVoice();
   const view = current;
   const {id, snapshot} = view;
   const fence = composerFence(view);
@@ -4097,7 +4457,10 @@ async function chatAction(action) {
   const sameDraftAccount = () =>
     account === actor && cacheScope === scope && draftAccountEpoch === epoch;
   let owner = connection;
-  const composition = drafts.get(id);
+  const voiceCall = voice?.session;
+  const composition = voice
+    ? {value: voice.value, fence, images: []}
+    : drafts.get(id);
   if (action === 'steer' && composition?.sendOnly) return;
   const intent = action === 'send' && new AbortController();
   const deferred =
@@ -4107,11 +4470,19 @@ async function chatAction(action) {
     fence,
     submissionId: requestId(),
     composition,
+    voice: Boolean(voice),
     state: 'prepared',
     admission: null,
     time: Date.now(),
     checks: 0
   };
+  if (voiceCall) {
+    voiceCall.turn = delivery;
+    voiceCall.cancel = () => {
+      intent.abort();
+      view.finishSendCheck?.();
+    };
+  }
   operations.set(key, action);
   notices.delete(key);
   if (action !== 'stop' && document.activeElement === send)
@@ -4119,14 +4490,14 @@ async function chatAction(action) {
   if (delivery) {
     rememberDraftView();
     outbox.set(delivery.submissionId, delivery);
-    drafts.delete(id);
+    if (!voice) drafts.delete(id);
     saveTabDrafts();
-    showDraft(id);
+    if (!voice) showDraft(id);
   } else if (action === 'steer') {
     composition.mayHaveSteered = true;
     saveTabDrafts();
   }
-  const consumed = action !== 'stop' && saveDeviceDraft(id);
+  const consumed = !voice && action !== 'stop' && saveDeviceDraft(id);
   controls();
   try {
     if (delivery) {
@@ -4167,6 +4538,7 @@ async function chatAction(action) {
           connection === owner &&
           phase === 'ready' &&
           navigator.onLine &&
+          (!voiceCall || ownsVoice(voiceCall)) &&
           (!deferred ||
             (current === view &&
               !backPending &&
@@ -4216,6 +4588,7 @@ async function chatAction(action) {
         {
           guard: {canSubmit, signal: intent.signal},
           ack: ack.signal,
+          voice: voice?.params,
           onInitialize(target) {
             if (!sameDraftAccount() || outbox.get(submissionId) !== delivery)
               return;
@@ -4225,6 +4598,11 @@ async function chatAction(action) {
               [fence, target].includes(view.topic.historyTarget)
             ) {
               view.initialized = target;
+              if (voiceCall?.turn === delivery) {
+                voiceCall.initializedFrom = fence;
+                voiceCall.fence = target;
+                delete voiceCall.subscription;
+              }
               const next = drafts.get(id);
               if (next?.fence === fence) {
                 next.fence = target;
@@ -4239,6 +4617,8 @@ async function chatAction(action) {
             delete view.cancelSend;
             if (uploadedImages) message.uploadedImages?.push(...uploadedImages);
             delivery.state = 'attempted';
+            if (voiceCall)
+              voiceCall.subscription = execution(view)?.subscription;
             delivery.abortAck = () => ack.abort();
             saveTabDrafts();
           }
@@ -4251,13 +4631,17 @@ async function chatAction(action) {
           saveTabDrafts();
         } else {
           failDelivery(delivery);
+          if (voice) {
+            if (voiceSession === voiceCall)
+              finishVoice('Hermes didn’t accept the voice message.');
+          } else
+            notices.set(
+              key,
+              reply
+                ? 'Hermes didn’t accept the reply.'
+                : 'Hermes didn’t accept the message.'
+            );
           if (current?.id === id) renderTopicMessages(current, false);
-          notices.set(
-            key,
-            reply
-              ? 'Hermes didn’t accept the reply.'
-              : 'Hermes didn’t accept the message.'
-          );
         }
       }
     } else if (action === 'steer') {
@@ -4326,12 +4710,28 @@ async function chatAction(action) {
       !delivery.savedRow
     ) {
       failDelivery(delivery);
+      if (voice) {
+        if (voiceSession === voiceCall)
+          finishVoice(
+            error.modelNotice ??
+              'Voice message not sent. Start voice again to continue.'
+          );
+      } else
+        notices.set(
+          key,
+          error.modelNotice ??
+            error.imageNotice ??
+            'Not sent. Your draft is intact. Check the current conversation before trying again.'
+        );
       if (current?.id === id) renderTopicMessages(current, false);
-      notices.set(
-        key,
-        error.modelNotice ??
-          error.imageNotice ??
-          'Not sent. Your draft is intact. Check the current conversation before trying again.'
+    } else if (
+      voiceCall &&
+      voiceSession === voiceCall &&
+      outbox.get(delivery.submissionId) === delivery &&
+      !delivery.savedRow
+    ) {
+      finishVoice(
+        'Voice delivery wasn’t confirmed. Check delivery before continuing.'
       );
     } else if (action === 'steer' && sameDraftAccount()) {
       const refused = [
@@ -4358,6 +4758,7 @@ async function chatAction(action) {
       );
     }
   } finally {
+    if (voiceCall) delete voiceCall.cancel;
     if (intent) delete view.cancelSend;
     if (delivery) delete delivery.abortAck;
     if (sameDraftAccount()) operations.delete(key);
@@ -4370,6 +4771,48 @@ $('#composer').onsubmit = event => {
   event.preventDefault();
   void chatAction(send.dataset.action);
 };
+voiceStart.onclick = () => {
+  if (voiceStart.disabled) return;
+  if (connection.gptLive !== true) return startVoiceCall('hermes');
+  rememberDraftView();
+  choosingVoice = true;
+  controls();
+  hermesVoice.focus({preventScroll: true});
+};
+hermesVoice.onclick = () => startVoiceCall('hermes');
+gptLive.onclick = () => startVoiceCall('gpt-live');
+$('#cancel-voice').onclick = $('#voice-end').onclick = () => finishVoice();
+$('#voice-screen-end').onclick = () => finishVoice();
+voiceMute.onclick = voiceScreenMute.onclick = () => {
+  if (!voiceSession) return;
+  const muted = voiceMute.getAttribute('aria-pressed') !== 'true';
+  setVoiceMuted(muted);
+  voiceSession.call.mute(muted);
+};
+voiceExpand.onclick = expandVoice;
+$('#voice-minimize').onclick = () => minimizeVoice();
+voiceScreen.oncancel = event => {
+  event.preventDefault();
+  minimizeVoice();
+};
+voiceCC.onclick = () => {
+  voiceCaptions.hidden = !voiceCaptions.hidden;
+  voiceCC.setAttribute('aria-pressed', String(!voiceCaptions.hidden));
+};
+voiceAction.onclick = () => {
+  if (voiceAction.hasAttribute('data-interrupt')) voiceSession.call.interrupt();
+  else minimizeVoice();
+};
+window.addEventListener('keydown', event => {
+  if (
+    (voiceSession || choosingVoice) &&
+    isPlainEscape(event) &&
+    !document.querySelector(':popover-open, dialog[open]')
+  ) {
+    event.preventDefault();
+    finishVoice();
+  }
+});
 let pressedAction;
 send.addEventListener('pointerdown', () => {
   pressedAction = {view: current, action: send.dataset.action};
@@ -4535,6 +4978,7 @@ function stageAttachments(picked) {
   controls();
 }
 draft.oninput = () => {
+  if (voiceSession || choosingVoice) return;
   if (current) {
     delete current.restoreDraftView;
     const composition = drafts.get(current.id) ?? {
@@ -4555,6 +4999,8 @@ draft.addEventListener('scroll', () => {
   const composition = drafts.get(current?.id);
   if (
     composition &&
+    !voiceSession &&
+    !choosingVoice &&
     !current.restoreDraftView &&
     location.hash === chatHash + encodeURIComponent(current.id)
   )
@@ -4747,12 +5193,22 @@ menu.addEventListener('toggle', () => {
   const open = menu.matches(':popover-open');
   overflow.setAttribute('aria-expanded', String(open));
 });
-search.onclick = () => openWorkspace('search', current.topic.name, search);
+search.onclick = () => {
+  stopVoice();
+  openWorkspace('search', current.topic.name, search);
+  controls();
+};
 files.onclick = () => {
+  stopVoice();
   const trigger = menu.matches(':popover-open') ? overflow : files;
   menu.hidePopover();
   openWorkspace('files', current.topic.name, trigger);
+  controls();
 };
+new MutationObserver(controls).observe(workspace, {
+  attributes: true,
+  attributeFilter: ['hidden']
+});
 const jobsPanel = $('#scheduled-jobs');
 let jobsLoad;
 jobsPanel.ontoggle = async () => {
@@ -4887,14 +5343,17 @@ settings.addEventListener('close', () => {
   if (appModelView?.changed) showSettingsToast('Changes saved.', true);
   appModelView = null;
   if (current?.topic.unread) refreshCurrent();
+  else controls();
 });
 
 $('#app-gear').onclick = () => {
   if (settings.open) return;
+  stopVoice();
   dismissSettingsToast($('#settings-toast'));
   dismissSettingsToast($('#app-settings-toast'));
   const view = (appModelView = {});
   settings.showModal();
+  controls();
   void loadModelOptions(appModel, view);
   void loadPushSettings();
 };
