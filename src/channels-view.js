@@ -612,7 +612,7 @@ function insertMessageBody(article, message, before = null) {
       : null;
   if (message.text)
     article.insertBefore(
-      message.role === 'assistant'
+      message.role === 'assistant' || message.role === 'cron'
         ? replyProse(
             reply?.html ?? renderReplyMarkdown(message.text),
             message.cached
