@@ -4647,8 +4647,8 @@ function placeActions() {
       topicsBack.focus({preventScroll: true});
     }
   } else {
-    $('.chat-head > div').append(title, jumpLatest);
-    $('.chat-head').append(search, files, overflow, replyComet);
+    $('.chat-head > div').append(title);
+    $('.chat-head').append(jumpLatest, search, files, overflow, replyComet);
     if (focused === topicsBack || focused === files) {
       (files.disabled ? $('#feed') : files).focus({preventScroll: true});
     }
