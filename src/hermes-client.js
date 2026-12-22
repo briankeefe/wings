@@ -212,12 +212,12 @@ const directivePrefixes = new Set(
 const maxDirectivePrefix = Math.max(
   ...previewDirectives.map(word => word.length - 1)
 );
-function previewText(raw) {
+function previewText(raw, complete = false) {
   // Hold a possible directive prefix at the wire boundary, not the whole line.
   const lines = raw.split('\n');
   const tail = lines.at(-1).toLowerCase();
   for (
-    let length = Math.min(maxDirectivePrefix, tail.length);
+    let length = complete ? 0 : Math.min(maxDirectivePrefix, tail.length);
     length > 0;
     length--
   ) {
@@ -422,7 +422,10 @@ export class HermesClient {
       user: admission?.user,
       final: admission?.reply,
       closed: reply.closed,
-      parts: reply.muted ? [] : reply.parts.map(previewText),
+      parts: reply.muted ? [] : reply.parts.map(part => previewText(part)),
+      sealedParts: reply.sealedParts ?? 0,
+      completedText: reply.muted ? '' : reply.completedText,
+      failed: reply.failed,
       calls: reply.muted ? [] : [...topic.tools.values()]
     };
   }
@@ -1041,6 +1044,9 @@ export class HermesClient {
       return false;
     if (event.type === 'message.complete') {
       reply.closed = true;
+      reply.failed = ['error', 'interrupted'].includes(payload?.status);
+      if (typeof payload?.text === 'string')
+        reply.completedText = previewText(payload.text, true);
       return false;
     }
     if (event.type !== 'message.delta' && event.type !== 'message.interim')
@@ -1061,7 +1067,9 @@ export class HermesClient {
     if (event.type === 'message.interim') {
       // A seal can carry commentary with no deltas. Never replace visible text
       // with a shorter or different interim rendering.
-      if (!text.startsWith(previous) || text === previous) return false;
+      if (!text.startsWith(previous)) return false;
+      reply.sealedParts = Math.max(reply.sealedParts ?? 0, segment + 1);
+      if (text === previous) return false;
       reply.parts[segment] = text;
     } else {
       // Stock offsets and JS string indices both count UTF-16 code units.
@@ -1628,6 +1636,8 @@ export class HermesClient {
       )
         message.editFence = session_id;
       if (!reply.row.truncated) reply.message.files = proof.files;
+      if (current && entry.submissionId && !reply.row.truncated)
+        reply.message.replyFor = entry.submissionId;
       if (proof.calls.length) {
         const trace = traces.get(proof.user);
         if (trace) trace.calls = proof.calls;
@@ -1707,8 +1717,7 @@ export class HermesClient {
       if (Array.isArray(result.channel_files))
         files.push(...result.channel_files);
       const calls = complete ? receiptTools(result) : [];
-      if (complete || files.length || calls.length)
-        proof = {user, reply, files, calls, complete};
+      proof = {user, reply, files, calls, complete};
     }
     return (entry.proof = proof);
   }
@@ -1719,7 +1728,7 @@ export class HermesClient {
     submissionId,
     fence,
     attachments,
-    {guard, ack, onInitialize, onSubmit}
+    {guard, ack, voice, onInitialize, onSubmit}
   ) {
     let link, topic, uploads;
     try {
@@ -1780,6 +1789,12 @@ export class HermesClient {
           require_idle: true,
           text,
           submission_id: submissionId,
+          ...(voice?.voice_turn === true
+            ? {voice_turn: true}
+            : voice?.surface === 'voice-live' &&
+                typeof voice.voice_context === 'string'
+              ? {surface: 'voice-live', voice_context: voice.voice_context}
+              : {}),
           ...uploads
         },
         ack

@@ -7,6 +7,7 @@ import binascii
 import fcntl
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import sqlite3
 import time
 import sys
 import unicodedata
+import wave
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -46,6 +49,9 @@ ASSETS = {
     'hermes-client.js',
     'topic-cache.js',
     'recent-history-worker.js',
+    'voice.js',
+    'voice-live.js',
+    'voice-wave.js',
     'appearance.js',
     'reply-markdown.mjs',
     'markdown-it.mjs',
@@ -78,6 +84,22 @@ AUTH = {
     ('GET', '/api/auth/me'): set(),
     ('POST', '/api/auth/ws-ticket'): set(),
 }
+AUDIO_TRANSCRIBE = '/api/audio/transcribe'
+AUDIO_SPEAK = '/api/audio/speak'
+AUDIO_LIVE_STATUS = '/api/audio/voice-live/status'
+AUDIO_LIVE_SESSION = '/api/audio/voice-live/session'
+AUDIO_POSTS = {
+    AUDIO_TRANSCRIBE: ('data_url', 3 << 20),
+    AUDIO_SPEAK: ('text', 64 << 10),
+    AUDIO_LIVE_SESSION: ('sdp', 128 << 10),
+}
+AUDIO_PATHS = {AUDIO_LIVE_STATUS, *AUDIO_POSTS}
+WAV_FRAMES = 60 * 16000
+WAV_PREFIX = 'data:audio/wav;base64,'
+VOICE_CONTEXT_LIMIT = 6000
+SPEECH_DATA_URL = re.compile(
+    r'data:audio/(?:mpeg|ogg|wav|flac);base64,[A-Za-z0-9+/]+={0,2}'
+)
 MEDIA = re.compile(
     r'/media/(?:(images)/([A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(?:png|jpe?g|gif|webp))|'
     r'(videos)/([A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(?:mp4|webm)))'
@@ -132,6 +154,9 @@ RPC = {
         'submission_id',
         'images',
         'files',
+        'voice_turn',
+        'surface',
+        'voice_context',
     },
     'prompt.receipt': {'session_id', 'admission_id', 'include_result'},
     'session.interrupt': {
@@ -1590,6 +1615,21 @@ class ChannelSocket:
                     require_idle = params.pop('require_idle', False)
                     if type(require_idle) is not bool:
                         raise Refusal('invalid_params')
+                    surface = params.get('surface')
+                    if (
+                        ('voice_turn' in params and params['voice_turn'] is not True)
+                        or ('surface' in params and surface != 'voice-live')
+                        or ('surface' in params and 'voice_turn' in params)
+                        or (
+                            'voice_context' in params
+                            and (
+                                surface != 'voice-live'
+                                or not isinstance(params['voice_context'], str)
+                                or len(params['voice_context']) > VOICE_CONTEXT_LIMIT
+                            )
+                        )
+                    ):
+                        raise Refusal('invalid_params')
                     text = params.get('text')
                     submission = params.get('submission_id')
                     if (
@@ -2068,6 +2108,196 @@ async def websocket(request, client, upstream, headers, topics):
         return ws
 
 
+def _voice_wav(data_url):
+    if not data_url.startswith(WAV_PREFIX):
+        return False
+    try:
+        raw = base64.b64decode(data_url[len(WAV_PREFIX) :], validate=True)
+        if len(raw) != int.from_bytes(raw[4:8], 'little') + 8:
+            return False
+        with wave.open(io.BytesIO(raw)) as recording:
+            if (
+                recording.getnchannels(),
+                recording.getsampwidth(),
+                recording.getframerate(),
+            ) != (1, 2, 16000) or not 0 < (
+                frames := recording.getnframes()
+            ) <= WAV_FRAMES:
+                return False
+            recording.setpos(frames - 1)
+            return len(recording.readframes(1)) == 2
+    except (binascii.Error, wave.Error, EOFError, RuntimeError):
+        return False
+
+
+def _voice_sdp(value, limit):
+    return (
+        isinstance(value, str)
+        and len(value) <= limit
+        and value.startswith(('v=0\r\n', 'v=0\n'))
+        and '\x00' not in value
+    )
+
+
+def _subscription_live_status(status):
+    if status is None:
+        return False
+    engines = status.get('engines')
+    gpt = engines.get('gpt-live') if isinstance(engines, dict) else None
+    if not isinstance(gpt, dict):
+        return False
+    credentials = gpt.get('credentials')
+    return (
+        gpt.get('available') is True
+        and gpt.get('auth') == 'subscription'
+        and gpt.get('source') == 'ChatGPT subscription'
+        and isinstance(credentials, dict)
+        and credentials.get('subscription') is True
+    )
+
+
+async def _audio(req, client, upstream, path, origin, public):
+    outgoing = CIMultiDict(
+        {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}
+    )
+    headers = select_headers(
+        req.headers, {'host', 'origin', 'cookie', 'sec-fetch-site'}
+    )
+    headers.update({'Accept': 'application/json', 'X-Forwarded-Proto': public.scheme})
+
+    async def stock_audio(
+        route, payload=None, *, limit=64 << 10, timeout=60, followup=False
+    ):
+        try:
+            async with client.request(
+                'GET' if payload is None else 'POST',
+                upstream + route,
+                headers=headers,
+                json=payload,
+                allow_redirects=False,
+                timeout=ClientTimeout(total=timeout, sock_connect=5),
+            ) as response:
+                for cookie in response.headers.getall('Set-Cookie', ()):
+                    outgoing.add('Set-Cookie', cookie)
+                if response.status in (401, 403):
+                    raise web.HTTPUnauthorized()
+                if (
+                    response.status != 200
+                    or response.content_type != 'application/json'
+                ):
+                    return None
+                if followup and response.cookies:
+                    cookies = SimpleCookie('; '.join(headers.getall('Cookie')))
+                    cookies.update(response.cookies)
+                    headers['Cookie'] = '; '.join(
+                        f'{name}={cookie.coded_value}'
+                        for name, cookie in cookies.items()
+                    )
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(64 << 10):
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        return None
+                result = json.loads(data)
+                if isinstance(result, dict) and result.get('ok') is True:
+                    return result
+        except (ClientError, TimeoutError, ValueError, RecursionError):
+            return None
+
+    try:
+        if req.headers.getall('Host', []) != [public.netloc]:
+            raise web.HTTPForbidden()
+        request_origins = req.headers.getall('Origin', [])
+        # Same-origin GET fetches omit Origin. Fetch Metadata is browser-controlled.
+        sites = req.headers.getall('Sec-Fetch-Site', [])
+        origin_ok = request_origins == [origin] or (
+            req.method == 'GET' and not request_origins and sites == ['same-origin']
+        )
+        if not origin_ok or (sites and sites != ['same-origin']):
+            raise web.HTTPForbidden()
+        if req.rel_url.raw_query_string or req.method != (
+            'GET' if path == AUDIO_LIVE_STATUS else 'POST'
+        ):
+            raise web.HTTPNotFound()
+        # Stock verifies the session cookie on each protected route. No bearer,
+        # native session token, query, or caller-selected profile reaches it.
+        if not headers.get('Cookie'):
+            raise web.HTTPUnauthorized()
+
+        if path == AUDIO_LIVE_STATUS:
+            status = await stock_audio(path, timeout=10)
+            return web.json_response(
+                {'available': _subscription_live_status(status)}, headers=outgoing
+            )
+
+        key, limit = AUDIO_POSTS[path]
+        if req.content_type != 'application/json' or 'Content-Encoding' in req.headers:
+            raise web.HTTPUnsupportedMediaType()
+        if req.content_length is not None and req.content_length >= limit:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=limit, actual_size=req.content_length
+            )
+        try:
+            async with asyncio.timeout(15):
+                body = json.loads(await req.clone(client_max_size=limit).read())
+        except (ValueError, RecursionError):
+            raise web.HTTPBadRequest() from None
+        except TimeoutError:
+            raise web.HTTPRequestTimeout() from None
+        if (
+            not isinstance(body, dict)
+            or body.keys() != {key}
+            or not isinstance(value := body[key], str)
+        ):
+            raise web.HTTPBadRequest()
+
+        if path == AUDIO_TRANSCRIBE:
+            if not _voice_wav(value):
+                raise web.HTTPBadRequest()
+            response = await stock_audio(path, {key: value})
+            transcript = (response or {}).get('transcript')
+            if not isinstance(transcript, str):
+                raise web.HTTPBadGateway()
+            result = {'transcript': transcript}
+        elif path == AUDIO_SPEAK:
+            if len(value) > 3000 or not value.strip():
+                raise web.HTTPBadRequest()
+            response = await stock_audio(path, {key: value}, limit=24 << 20)
+            data_url = (response or {}).get('data_url')
+            if not isinstance(data_url, str) or not SPEECH_DATA_URL.fullmatch(data_url):
+                raise web.HTTPBadGateway()
+            result = {'data_url': data_url}
+        else:
+            if not _voice_sdp(value, 64 << 10):
+                raise web.HTTPBadRequest()
+            # Stock v1.0.8 supports no per-call auth override. The stock profile
+            # must stay in explicit subscription mode, not auto, during setup.
+            status = await stock_audio(AUDIO_LIVE_STATUS, timeout=10, followup=True)
+            if not _subscription_live_status(status):
+                raise web.HTTPServiceUnavailable()
+            response = await stock_audio(
+                path, {'sdp': value, 'engine': 'gpt-live'}, limit=1 << 20, timeout=45
+            )
+            transport = (response or {}).get('transport')
+            if (
+                response is None
+                or response.get('engine') != 'gpt-live'
+                or response.get('protocol') != 'frameless_bidi'
+                or 'auth_fallback' in response
+                or 'release_id' in response
+                or not isinstance(transport, dict)
+                or transport.get('type') != 'webrtc'
+                or not _voice_sdp(transport.get('sdp'), 256 << 10)
+            ):
+                raise web.HTTPBadGateway()
+            result = {'sdp': transport['sdp']}
+        return web.json_response(result, headers=outgoing)
+    except web.HTTPException as error:
+        return web.json_response(
+            {'error': error.reason}, status=error.status, headers=outgoing
+        )
+
+
 def application(
     upstream_port, profile_home, origin, state, matrix=None, push_config=None
 ):
@@ -2121,9 +2351,11 @@ def application(
     app.cleanup_ctx.append(clients)
 
     async def serve(req):
+        path = req.rel_url.raw_path
+        if path in AUDIO_PATHS:
+            return await _audio(req, client, upstream, path, origin, public)
         if req.headers.getall('Host', []) != [public.netloc]:
             raise web.HTTPForbidden()
-        path = req.rel_url.raw_path
         if req.method == 'POST' or path == '/api/ws':
             if req.headers.getall('Origin', []) != [origin]:
                 raise web.HTTPForbidden()

@@ -76,6 +76,22 @@
         <symbol id="i-overflow" viewBox="0 0 24 24">
           <path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="3" />
         </symbol>
+        <symbol id="i-mic" viewBox="0 0 24 24">
+          <rect x="9" y="2" width="6" height="13" rx="3" />
+          <path d="M5 11a7 7 0 0 0 14 0m-7 7v4" />
+        </symbol>
+        <symbol id="i-mic-off" viewBox="0 0 24 24">
+          <path
+            d="m3 3 18 18M9 9v3a3 3 0 0 0 4.9 2.3M10 3a3 3 0 0 1 5 2v5M5 11a7 7 0 0 0 11.9 5M19 11q0 1.5-.6 2.6M12 18v4"
+          />
+        </symbol>
+        <symbol id="i-hangup" viewBox="0 0 24 24">
+          <path
+            fill="currentColor"
+            stroke="none"
+            d="M1.5 13.1c4.6-6.7 16.4-6.7 21 0 .6.9.4 1.6-.3 2.2l-2.1 1.6q-.9.6-1.8-.1l-2.5-2q-.5-.5-.3-1.6l.1-1.1q-3.6-1-7.2 0l.1 1.1q.2 1.1-.3 1.6l-2.5 2q-.9.7-1.8.1l-2.1-1.6c-.7-.6-.9-1.3-.3-2.2Z"
+          />
+        </symbol>
       </defs>
     </svg>
     <div id="app" class="app" data-page="topics">
@@ -370,7 +386,7 @@
                 hidden
                 aria-label="Selected attachments"
               ></div>
-              <div class="compose-box">
+              <div id="typed-entry" class="compose-box">
                 <input id="image-picker" type="file" multiple hidden />
                 <button
                   id="add-image"
@@ -395,6 +411,16 @@
                   disabled
                 ></textarea>
                 <button
+                  id="voice-start"
+                  class="square"
+                  type="button"
+                  aria-label="Start voice"
+                  title="Start voice"
+                  disabled
+                  ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M4 10v4m4-7v10m4-14v18m4-14v10m4-7v4" /></svg
+                ></button>
+                <button
                   id="send"
                   class="square"
                   type="submit"
@@ -409,6 +435,76 @@
                     />
                     <path class="send-spinner" d="M12 5a7 7 0 1 1-7 7" /></svg
                 ></button>
+              </div>
+              <div
+                id="voice-choice"
+                class="compose-box"
+                role="group"
+                aria-label="Voice engine"
+                hidden
+              >
+                <button id="hermes-voice" class="voice-action" type="button"
+                  >Hermes Voice</button
+                >
+                <button id="gpt-live" class="voice-action" type="button" hidden
+                  >GPT-Live</button
+                >
+                <button
+                  id="cancel-voice"
+                  class="square"
+                  type="button"
+                  aria-label="Cancel voice"
+                  title="Cancel voice"
+                  >×</button
+                >
+              </div>
+              <div id="voice-controls" class="compose-box" hidden>
+                <button
+                  id="voice-expand"
+                  type="button"
+                  aria-label="Expand voice"
+                  aria-haspopup="dialog"
+                  aria-controls="voice-screen"
+                >
+                  <svg
+                    id="voice-level"
+                    class="icon"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path d="M2 11v2m4-6v10m4-14v18m4-15v12m4-10v8m4-5v2" />
+                  </svg>
+                  <span class="voice-dock-copy">
+                    <span id="voice-status" role="status"></span>
+                    <span id="voice-dock-engine"></span>
+                  </span>
+                </button>
+                <button
+                  id="voice-mute"
+                  class="square"
+                  type="button"
+                  aria-label="Mute microphone"
+                  title="Mute microphone"
+                  aria-pressed="false"
+                >
+                  <svg class="icon voice-unmuted" aria-hidden="true">
+                    <use href="#i-mic" />
+                  </svg>
+                  <svg class="icon voice-muted" aria-hidden="true">
+                    <use href="#i-mic-off" />
+                  </svg>
+                </button>
+                <button
+                  id="voice-end"
+                  class="square"
+                  type="button"
+                  aria-label="End voice"
+                  title="End voice"
+                >
+                  <svg class="icon" aria-hidden="true">
+                    <use href="#i-hangup" />
+                  </svg>
+                </button>
               </div>
             </div>
           </form>
@@ -671,6 +767,97 @@
           </section> </div
       ></div>
     </main>
+    <dialog id="voice-screen" aria-labelledby="voice-title">
+      <header class="voice-screen-head">
+        <button id="voice-minimize" type="button" aria-label="Show chat">
+          <svg class="icon" aria-hidden="true"><use href="#i-right" /></svg>
+        </button>
+        <div class="voice-screen-heading">
+          <h2 id="voice-title">Voice</h2>
+          <div class="voice-screen-meta">
+            <svg class="icon voice-mark" aria-hidden="true">
+              <use href="#channels-mark" />
+            </svg>
+            <span id="voice-engine"></span>
+            <span aria-hidden="true">·</span>
+            <span id="voice-time">00:00</span>
+          </div>
+        </div>
+        <button
+          id="voice-cc"
+          type="button"
+          aria-label="Captions"
+          aria-pressed="true"
+          aria-controls="voice-captions"
+        >
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="4" />
+            <path d="M10 10a2.6 2.6 0 1 0 0 4m7-4a2.6 2.6 0 1 0 0 4" />
+          </svg>
+        </button>
+      </header>
+      <canvas
+        id="voice-wave"
+        width="840"
+        height="506"
+        aria-hidden="true"
+      ></canvas>
+      <div id="voice-state" role="status"></div>
+      <div
+        id="voice-captions"
+        tabindex="0"
+        role="region"
+        aria-label="Voice captions"
+      >
+        <p><span id="voice-current"></span><span id="voice-next"></span></p>
+      </div>
+      <footer class="voice-screen-actions">
+        <button id="voice-screen-mute" type="button" aria-pressed="false">
+          <span class="voice-disc">
+            <svg class="icon voice-unmuted" aria-hidden="true">
+              <use href="#i-mic" />
+            </svg>
+            <svg class="icon voice-muted" aria-hidden="true">
+              <use href="#i-mic-off" />
+            </svg>
+          </span>
+          <span class="voice-unmuted">Mute</span>
+          <span class="voice-muted">Unmute</span>
+        </button>
+        <button id="voice-action" type="button">
+          <span class="voice-disc">
+            <svg class="icon voice-chat" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M21 14a4 4 0 0 1-4 4H9l-6 4V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4zM8 9h8M8 13h5"
+              />
+            </svg>
+            <svg
+              class="icon voice-interrupt"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <rect
+                x="5"
+                y="5"
+                width="14"
+                height="14"
+                rx="3"
+                fill="currentColor"
+                stroke="none"
+              />
+            </svg>
+          </span>
+          <span class="voice-chat">Chat</span>
+          <span class="voice-interrupt">Interrupt</span>
+        </button>
+        <button id="voice-screen-end" type="button">
+          <span class="voice-disc">
+            <svg class="icon" aria-hidden="true"><use href="#i-hangup" /></svg>
+          </span>
+          <span>End</span>
+        </button>
+      </footer>
+    </dialog>
     <dialog id="image-preview" aria-labelledby="image-title">
       <header class="scope-bar"
         ><form method="dialog"

@@ -204,7 +204,7 @@ await run('native-timeline', async ({context, page, screenshot}) => {
       .count(),
     1
   );
-  const composer = page.locator('.compose-box');
+  const composer = page.locator('.compose-box:visible');
   const edges = () =>
     composer.evaluate(el => {
       const style = getComputedStyle(el);

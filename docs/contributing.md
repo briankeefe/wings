@@ -47,6 +47,10 @@ Use the stock revision pinned in `tests/e2e/run.py`. If Chromium can't start bec
 
 For changes to the Chat reply comet, run `native-timeline` on phone and desktop. It measures horizontal motion along the header divider, compares idle and active control positions, and checks that reduced motion leaves a steady accent line. Run `active-steering` for continuity through Steer, live tools, and history refresh, plus recovery after a failed read. `topic-running` checks the separate Topics row dots, and `accepted-history` distinguishes Send intake from a confirmed reply.
 
+For voice changes, also run `node --test tests/voice.test.mjs` and `PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_voice_proxy.py` with the stock Python environment. Exercise **Start voice** over HTTPS or localhost with microphone permission and working speech providers in a disposable profile. Check one submission per utterance, interruption during playback, mute, permission denial, and leaving Chat while transcription is pending. Keep an unsent draft in the topic and verify it survives. Check that an API key alone never offers GPT-Live. A local WebRTC peer can exercise the subscription wire format; it cannot establish an account’s voice entitlement or verify provider audio quality.
+
+In the full-screen call, check captions against the current utterance, **Interrupt** during playback, and the stationary waveform with reduced motion. Minimize with Escape and the down arrow, then expand from the composer. Verify the same timer and mute state, no second microphone request, and draft recovery after ending from either surface.
+
 Use `--suite pwa-manifest` to verify that Chromium sends the signed-in
 stock Hermes session cookie when fetching the Wings install manifest and parses
 it as a standalone app on phone and desktop.

@@ -131,6 +131,18 @@ To attach a copied PNG, JPEG, GIF, or WebP image, paste it into the message fiel
 - No sign-in form: Check `webapp.public_url` and `dashboard.basic_auth` in the Hermes profile.
 - Sign-in works but messages fail: Check the provider credentials and model endpoint in Hermes.
 
+## Voice conversations
+
+Open a topic over HTTPS (or localhost), choose **Start voice** and allow microphone access. **Hermes Voice** sends each spoken turn to the topic automatically after a pause. It uses the gateway’s [speech-to-text and text-to-speech providers](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/voice-mode.md), not the browser’s dictation service. Depending on your provider settings, recordings or reply text may leave the gateway and incur charges. The transcript stays in the topic like typed messages.
+
+In the full-screen view, **CC** toggles captions. Speak over a reply or choose **Interrupt** to stop playback without cancelling the work in Hermes. **Mute** pauses microphone input, not the reply.
+
+Use the down arrow or Escape to return to Chat during the call. Select the voice status in the composer to expand it again. **End** returns to your draft. Voice never sends your typed text, quote or attachments. Switching topics, hiding the tab or going offline ends the session.
+
+**GPT-Live** is optional. It sends microphone audio directly to OpenAI over WebRTC and hands requests for work to Hermes in the same topic. It requires a [subscription-capable gateway](https://github.com/NousResearch/hermes-agent/blob/v1.0.8/apps/docs/content/en/user-guide/features/voice-mode.md#subscription-or-api-key), a ChatGPT sign-in (`hermes auth add openai-codex`) and `voice.gpt_live.auth` set to `subscription` in that profile. Keep that setting fixed while calls start: Hermes reads it separately for the status check and session creation. For strict billing isolation, use a profile without API-key or Nous-credit alternatives.
+
+Wings hides GPT-Live on Hermes `v0.23.4`, in `auto` mode, or without a confirmed subscription. It does not retry a refused call on another provider. Your normal Hermes model usage still applies.
+
 ## Use an existing Hermes install
 
 These commands use the [stock Hermes Linux source installer](https://hermes-agent.nousresearch.com/docs/getting-started/installation#linux--macos--wsl2) layout. Tested with Hermes `v0.23.4`; keep your installed version. You need a working model and a gateway for one profile.
