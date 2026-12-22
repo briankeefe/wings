@@ -114,7 +114,7 @@ Send, proven self-initialization, and recovery with held or lost
 acknowledgement and stale history. It reloads before and after stock admission,
 checks tab isolation and attachment omission, and counts actual Send frames.
 
-Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and check unread before and after publishing the real metadata projection. It checks exact acknowledgment on reveal, not while above or below the viewport, in Search or Files, or behind a menu. Neither prefetch nor repeated projection should mark or count an event twice.
+Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and control when the real metadata projection is published. A verified reply seen before publication must not flash an unread badge after a follow-up or topic switch. A reply first rendered offscreen, in Search or Files, or behind a menu stays unread until revealed. Neither prefetch nor repeated projection should mark or count an event twice.
 
 Use `--suite background-outbox` to switch away from twelve separate deliberate
 Sends before stock receives them. The exact background completions free the
