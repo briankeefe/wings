@@ -1,7 +1,7 @@
 const PCM_RATE = 16000;
 const FRAME_MS = 20;
 const FRAME_SAMPLES = (PCM_RATE * FRAME_MS) / 1000;
-const PREROLL_FRAMES = 12;
+const PREROLL_FRAMES = 26;
 const MAX_FRAMES = 60000 / FRAME_MS;
 // Start long unpunctuated chunks without waiting for the end of a streamed reply.
 const SPEECH_CHUNK =
@@ -104,6 +104,8 @@ function startChained({
   let floor = 0.004;
   let preroll = [];
   let onset = 0;
+  let onsetQuiet = 0;
+  let lastFrameTime = 0;
   let recording = null;
   let pending = null;
   let transcribing = null;
@@ -112,7 +114,7 @@ function startChained({
 
   function updateStatus() {
     status(
-      reading?.source
+      reading?.current
         ? 'Speaking'
         : muted
           ? 'Muted'
@@ -131,62 +133,83 @@ function startChained({
     const old = reading;
     reading = null;
     old?.abort.abort();
-    if (old?.source) {
-      old.source.stop();
-      caption('');
+    clearTimeout(old?.opener);
+    for (const clip of [old?.current, old?.next]) {
+      if (!clip) continue;
+      clip.source.stop();
+      clip.source.disconnect();
+    }
+    if (old?.current) caption('');
+  }
+
+  function submitTranscript() {
+    const capture = transcribing;
+    if (!capture || onset || lastFrameTime < capture.readyAt) return;
+    transcribing = pending = null;
+    if (capture.error) {
+      fail(capture.error);
+      return;
+    }
+    const {text} = capture;
+    if (text) turn = {offset: 0, quiet: false};
+    updateStatus();
+    if (text) {
+      caption(text);
+      if (!signal.aborted) onTurn(text, {voice_turn: true});
     }
   }
 
   async function transcribe() {
     if (!pending || turn || transcribing || muted || signal.aborted) return;
-    const frames = pending;
-    const capture = new AbortController();
-    pending = null;
+    const capture = {abort: new AbortController(), readyAt: Infinity};
     transcribing = capture;
     updateStatus();
     try {
       const data = await post(
         'transcribe',
-        {data_url: wavDataUrl(frames)},
-        capture.signal
+        {data_url: wavDataUrl(pending.frames)},
+        capture.abort.signal
       );
-      if (signal.aborted || capture.signal.aborted) return;
       if (typeof data.transcript !== 'string')
         throw new Error('Hermes returned no voice transcript.');
-      const text = data.transcript.trim();
-      if (text) turn = {offset: 0, quiet: false};
-      transcribing = null;
-      updateStatus();
-      if (text) {
-        caption(text);
-        if (!signal.aborted) onTurn(text, {voice_turn: true});
-      }
+      capture.text = data.transcript.trim();
     } catch (error) {
-      if (!capture.signal.aborted) fail(error);
-    } finally {
-      if (transcribing === capture) transcribing = null;
+      capture.error = error;
     }
+    if (transcribing !== capture || signal.aborted) return;
+    // Let frames already rendered by the worklet resolve any speech onset.
+    capture.readyAt = pending.capped ? lastFrameTime : context.currentTime;
+    submitTranscript();
   }
 
-  function frame({rms, samples}) {
-    if (muted || transcribing || pending) return;
+  function frame({rms, samples, time}) {
+    if (muted) return;
+    lastFrameTime = time;
+    if (pending?.capped) return;
     if (!recording) {
       preroll.push(samples);
       if (preroll.length > PREROLL_FRAMES) preroll.shift();
-      const loud = rms >= Math.max(reading ? 0.026 : 0.012, floor * 3);
-      onset = loud ? onset + 1 : 0;
-      if (!loud && !reading) floor += (Math.min(rms, 0.02) - floor) * 0.05;
-      if (onset < 4) return;
-      const interruptedReading = Boolean(reading);
+      const replying = Boolean(reading || (turn && !turn.quiet));
+      const loud = rms >= Math.max(replying ? 0.045 : 0.012, floor * 3);
+      if (loud) {
+        onset += 1;
+        onsetQuiet = 0;
+      } else {
+        if (onset) {
+          onset = replying && ++onsetQuiet < 4 ? Math.max(0, onset - 0.5) : 0;
+        }
+        if (!replying) floor += (Math.min(rms, 0.02) - floor) * 0.05;
+      }
+      if (onset < (replying ? 15 : 4)) {
+        submitTranscript();
+        return;
+      }
+      // Only a recording stopped by silence can resume. It has room for the preroll.
+      const frames = pending?.frames ?? preroll;
+      if (pending) frames.push(...preroll);
+      recording = {frames, voiced: pending ? 8 : onset, quiet: 0};
+      discardPending();
       stopReading();
-      recording = {
-        frames: preroll,
-        voiced: onset,
-        quiet: 0,
-        interruptedReading
-      };
-      preroll = [];
-      onset = 0;
       updateStatus();
       return;
     }
@@ -197,62 +220,89 @@ function startChained({
     } else {
       recording.quiet += 1;
     }
-    if (recording.quiet < 32 && recording.frames.length < MAX_FRAMES) return;
-    // Preserve a short tail, but don't ship a long quiet suffix or a click/cough.
-    if (recording.voiced >= (recording.interruptedReading ? 10 : 8)) {
-      const {frames, quiet} = recording;
-      frames.length -= Math.max(0, quiet - 8);
-      pending = frames;
+    const {frames, quiet, voiced} = recording;
+    const capped = frames.length === MAX_FRAMES;
+    if (quiet < 75 && !capped) return;
+    if (voiced >= 8) {
+      frames.length -= Math.max(0, quiet - 20);
+      pending = {frames, capped};
     }
     recording = null;
     updateStatus();
     void transcribe();
   }
 
+  function discardPending() {
+    const capture = transcribing;
+    transcribing = pending = null;
+    preroll = [];
+    onset = onsetQuiet = 0;
+    capture?.abort.abort();
+  }
+
+  function advanceReading(batch) {
+    if (!batch.current && !batch.synthesizing && !batch.queue.length) {
+      reading = null;
+    } else {
+      void play(batch);
+    }
+    updateStatus();
+    if (reading === batch && batch.current) {
+      caption(
+        batch.current.text,
+        batch.next?.text ?? batch.synthesizing ?? batch.queue[0]
+      );
+    }
+  }
+
   async function play(batch) {
+    if (batch.synthesizing || batch.next || !batch.queue.length) return;
     const cancel = batch.abort.signal;
-    try {
-      while (!signal.aborted && !cancel.aborted && batch.queue.length) {
-        const text = batch.queue.shift();
-        const {data_url: url} = await post('speak', {text}, cancel);
-        if (signal.aborted || cancel.aborted) return;
-        const encoded =
-          typeof url === 'string' && /^data:audio\/[\w.+-]+;base64,/i.exec(url);
-        if (!encoded) throw new Error('Hermes returned invalid speech audio.');
-        const bytes = Uint8Array.from(
-          atob(url.slice(encoded[0].length)),
-          char => char.charCodeAt(0)
-        );
-        const audio = await context.decodeAudioData(bytes.buffer);
-        if (signal.aborted || cancel.aborted) return;
-        const source = context.createBufferSource();
-        source.buffer = audio;
-        source.connect(speaker);
-        try {
-          await new Promise(resolve => {
-            source.onended = resolve;
-            source.start();
-            batch.source = source;
-            batch.current = text;
-            updateStatus();
-            if (reading === batch) caption(text, batch.queue[0]);
-          });
-        } finally {
-          batch.source = null;
-          source.disconnect();
-          if (reading === batch) {
-            caption('');
-            updateStatus();
-          }
-        }
+    let text = batch.queue.shift();
+    while (text.length < 50 && batch.queue.length) {
+      const next = batch.queue[0];
+      if (text.length + 1 + next.length <= 300) {
+        text += ` ${batch.queue.shift()}`;
+      } else {
+        // A short opener alone wouldn't cover synthesis of this long clause.
+        const split = next.lastIndexOf(' ', Math.floor(next.length / 2));
+        if (text.length + 1 + split < 50) break;
+        text += ` ${next.slice(0, split)}`;
+        batch.queue[0] = next.slice(split + 1).trimStart();
       }
+    }
+    batch.synthesizing = text;
+    try {
+      const {data_url: url} = await post('speak', {text}, cancel);
+      if (signal.aborted || cancel.aborted) return;
+      const encoded =
+        typeof url === 'string' && /^data:audio\/[\w.+-]+;base64,/i.exec(url);
+      if (!encoded) throw new Error('Hermes returned invalid speech audio.');
+      const bytes = Uint8Array.from(atob(url.slice(encoded[0].length)), char =>
+        char.charCodeAt(0)
+      );
+      const audio = await context.decodeAudioData(bytes.buffer);
+      if (signal.aborted || cancel.aborted) return;
+      const startAt = Math.max(context.currentTime, batch.current?.end ?? 0);
+      const source = context.createBufferSource();
+      const clip = {source, text, end: startAt + audio.duration};
+      source.buffer = audio;
+      source.connect(speaker);
+      source.onended = () => {
+        if (reading !== batch || batch.current !== clip) return;
+        source.disconnect();
+        batch.current = batch.next;
+        batch.next = null;
+        if (!batch.current) caption('');
+        advanceReading(batch);
+      };
+      source.start(startAt);
+      if (batch.current) batch.next = clip;
+      else batch.current = clip;
+      batch.synthesizing = null;
+      advanceReading(batch);
     } catch (error) {
       if (!cancel.aborted) fail(error);
-    } finally {
-      if (reading === batch) {
-        reading = null;
-        updateStatus();
-      }
     }
   }
 
@@ -263,7 +313,8 @@ function startChained({
       while (turn.offset < text.length) {
         SPEECH_CHUNK.lastIndex = turn.offset;
         const chunk =
-          SPEECH_CHUNK.exec(text)?.[0] ?? (done ? text.slice(turn.offset) : '');
+          SPEECH_CHUNK.exec(text)?.[0].slice(0, 300) ??
+          (done ? text.slice(turn.offset) : '');
         if (!chunk) break;
         turn.offset += chunk.length;
         const spoken = chunk.trim();
@@ -272,11 +323,22 @@ function startChained({
           batch.queue.push(spoken);
         }
       }
-      if (batch && batch !== reading) {
+      if (batch) {
         reading = batch;
-        void play(batch);
-      } else if (batch?.source) {
-        caption(batch.current, batch.queue[0]);
+        // A streamed “Sure.” can finish before the next request even warms up.
+        // Give the next clause a brief chance to join it, never delaying a final.
+        if (
+          !done &&
+          !batch.current &&
+          !batch.synthesizing &&
+          batch.queue.length === 1 &&
+          batch.queue[0].length < 40
+        ) {
+          batch.opener ??= setTimeout(() => advanceReading(batch), 450);
+        } else {
+          clearTimeout(batch.opener);
+          advanceReading(batch);
+        }
       }
     }
     if (done) {
@@ -296,18 +358,15 @@ function startChained({
     mute(value) {
       muted = value;
       if (muted) {
-        transcribing?.abort();
-        transcribing = recording = pending = null;
-        preroll = [];
-        onset = 0;
+        recording = null;
+        discardPending();
       }
       updateStatus();
     },
     close() {
       stopReading();
-      transcribing?.abort();
-      transcribing = recording = pending = turn = null;
-      preroll = [];
+      recording = turn = null;
+      discardPending();
     }
   };
 }
@@ -398,7 +457,7 @@ export function startVoice({
       if (response.status === 401)
         throw new Error('Sign in again to use voice.');
       if (path === 'voice-live/session')
-        throw new Error('GPT-Live couldn’t connect. Try Hermes Voice instead.');
+        throw new Error('GPT-Live couldn’t connect. Try Wings Voice instead.');
       throw new Error(
         path === 'transcribe'
           ? 'Hermes couldn’t transcribe your speech. Nothing was sent to chat.'

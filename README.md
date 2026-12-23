@@ -124,7 +124,7 @@ To write without a connection, separately turn on **App settings → Draft recov
 
 To remove a topic, open **Topic settings** → **Delete topic** and confirm. Wings removes the topic, its settings and unread state, and its links to Hermes sessions. Its bookmark stops working, and imported topics do not come back on refresh. This cannot be undone in Wings. Hermes keeps its sessions, transcripts, and files; any running reply continues there.
 
-To attach a copied PNG, JPEG, GIF, or WebP image, paste it into the message field. Review or remove the preview before choosing **Send**. If your browser or paste menu doesn't provide the image, use **Attach files**.
+Choose **Attach files → Photos** for the device’s image picker or **Attach files → Files** for any file. You can also paste a copied PNG, JPEG, GIF, or WebP into the message field. Wings keeps images up to 5 MiB unchanged and tries to fit larger supported stills locally. Oversized animations and unsupported Photos formats show an error instead of being flattened or attached silently. Review or remove the preview before choosing **Send**.
 
 - `403`: Open the exact `--public-origin`. Wings checks `Host` and requires a matching `Origin` on POSTs and WebSocket upgrades.
 - `502`: Check that Hermes is listening on `127.0.0.1:8501`.
@@ -133,9 +133,9 @@ To attach a copied PNG, JPEG, GIF, or WebP image, paste it into the message fiel
 
 ## Voice conversations
 
-Open a topic over HTTPS (or localhost), choose **Start voice** and allow microphone access. **Hermes Voice** sends each spoken turn to the topic automatically after a pause. It uses the gateway’s [speech-to-text and text-to-speech providers](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/voice-mode.md), not the browser’s dictation service. Depending on your provider settings, recordings or reply text may leave the gateway and incur charges. The transcript stays in the topic like typed messages.
+Open a topic over HTTPS (or localhost), choose **Start voice** and allow microphone access. **Wings Voice** starts transcribing after about 1.5 seconds of quiet, then sends the transcript to the topic automatically. If you resume speaking while transcription is pending, Wings Voice can resend the earlier audio together with your continuation to the speech-to-text provider and send one combined message to the topic. It uses the gateway’s [speech-to-text and text-to-speech providers](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/voice-mode.md), not the browser’s dictation service. Depending on your provider settings, recordings or reply text may leave the gateway and incur charges. The transcript stays in the topic like typed messages.
 
-In the full-screen view, **CC** toggles captions. Speak over a reply or choose **Interrupt** to stop playback without cancelling the work in Hermes. **Mute** pauses microphone input, not the reply.
+In the full-screen view, **CC** toggles captions. **Interrupt** stops playback immediately; speaking over a Wings Voice reply stops playback after it detects sustained speech. Neither cancels the work in Hermes. **Mute** pauses microphone input, not the reply.
 
 Use the down arrow or Escape to return to Chat during the call. Select the voice status in the composer to expand it again. **End** returns to your draft. Voice never sends your typed text, quote or attachments. Switching topics, hiding the tab or going offline ends the session.
 

@@ -28,6 +28,15 @@ export const status = (page, text) =>
     `Expected conversation status: ${text}`
   );
 
+export async function attachmentPicker(page, option = 'Files') {
+  await button(page, 'Attach files').click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    button(page.locator(':popover-open'), option).click()
+  ]);
+  return chooser;
+}
+
 export async function checkBlockedReturn(page) {
   const field = draft(page);
   const before = await field.inputValue();

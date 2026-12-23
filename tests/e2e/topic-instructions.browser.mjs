@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  attachmentPicker,
   button,
   createTopic,
   draft,
@@ -36,9 +37,8 @@ await run('topic-instructions', async ({context, page, screenshot}) => {
     await status(page, 'Ready');
   };
   const attach = async (...files) => {
-    const picker = page.waitForEvent('filechooser');
-    await button(page, 'Attach files').click();
-    await (await picker).setFiles(files);
+    const picker = await attachmentPicker(page);
+    await picker.setFiles(files);
   };
   const checkImage = row =>
     eventually(

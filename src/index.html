@@ -388,11 +388,20 @@
               ></div>
               <div id="typed-entry" class="compose-box">
                 <input id="image-picker" type="file" multiple hidden />
+                <input
+                  id="photo-picker"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  hidden
+                />
                 <button
                   id="add-image"
                   type="button"
                   aria-label="Attach files"
                   title="Attach files"
+                  popovertarget="attachment-options"
+                  aria-expanded="false"
                   disabled
                   ><svg
                     class="icon"
@@ -403,6 +412,25 @@
                       d="m8 13 6.5-6.5a2 2 0 0 1 2.8 2.8l-8 8a4 4 0 0 1-5.7-5.6l8.7-8.7a6 6 0 0 1 8.5 8.5l-8.6 8.6"
                     /></svg
                 ></button>
+                <div
+                  id="attachment-options"
+                  popover="auto"
+                  role="group"
+                  aria-label="Attachment options"
+                >
+                  <button id="pick-photos" type="button" autofocus
+                    ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="3" y="3" width="18" height="18" rx="2" />
+                      <circle cx="8.5" cy="8.5" r="1.5" />
+                      <path d="m21 15-5-5L5 21" /></svg
+                    >Photos</button
+                  >
+                  <button id="pick-files" type="button"
+                    ><svg class="icon" aria-hidden="true">
+                      <use href="#i-files" /></svg
+                    >Files</button
+                  >
+                </div>
                 <textarea
                   id="draft"
                   rows="1"
@@ -444,7 +472,7 @@
                 hidden
               >
                 <button id="hermes-voice" class="voice-action" type="button"
-                  >Hermes Voice</button
+                  >Wings Voice</button
                 >
                 <button id="gpt-live" class="voice-action" type="button" hidden
                   >GPT-Live</button

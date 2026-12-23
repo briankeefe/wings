@@ -3,6 +3,26 @@ import test from 'node:test';
 import {startVoice} from '../src/voice.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const speech = {data_url: 'data:audio/wav;base64,AA=='};
+const first =
+  'The first trail crosses a wooden bridge before climbing into the hills.';
+const second =
+  'The second trail follows the river until it reaches the old stone mill.';
+const third =
+  'The third trail ends at a quiet clearing with a view across the valley.';
+
+function wavFrom(request) {
+  const [, base64] = /^data:audio\/wav;base64,(.*)$/.exec(
+    request.body.data_url
+  );
+  return Buffer.from(base64, 'base64');
+}
+
+function pcmFrames(wav) {
+  return Array.from({length: (wav.length - 44) / 640}, (_, index) =>
+    wav.readInt16LE(44 + index * 640)
+  );
+}
 
 function replace(t, object, key, value) {
   const previous = Object.getOwnPropertyDescriptor(object, key);
@@ -13,9 +33,10 @@ function replace(t, object, key, value) {
   });
 }
 
-function browser(t, {engine = 'hermes', capture} = {}) {
+function browser(t, {engine = 'hermes', capture, respond} = {}) {
   let port;
   let analyser;
+  let elapsed = 0;
   const requests = [],
     turns = [],
     statuses = [],
@@ -31,7 +52,9 @@ function browser(t, {engine = 'hermes', capture} = {}) {
   });
   const stream = {getAudioTracks: () => [track], getTracks: () => [track]};
   const context = {
-    currentTime: 0,
+    get currentTime() {
+      return elapsed / 1000;
+    },
     destination: {},
     audioWorklet: {addModule: async () => {}},
     resume: async () => {},
@@ -51,19 +74,26 @@ function browser(t, {engine = 'hermes', capture} = {}) {
       });
     },
     createGain: () => ({gain: {value: 1}, connect() {}, disconnect() {}}),
-    decodeAudioData: async () => ({}),
+    decodeAudioData: async () => ({duration: 2}),
     createBufferSource() {
-      return {
+      return Object.assign(new EventTarget(), {
         connect() {},
         disconnect() {},
-        start() {
+        start(when = 0) {
+          this.startTime = Math.max(when, context.currentTime);
           audio.push(this);
         },
         stop() {
           this.stopped = true;
-          this.onended();
+          queueMicrotask(() => this.finish());
+        },
+        finish() {
+          if (this.ended) return;
+          this.ended = true;
+          this.onended?.();
+          this.dispatchEvent(new Event('ended'));
         }
-      };
+      });
     }
   };
   replace(t, navigator, 'mediaDevices', {
@@ -93,12 +123,15 @@ function browser(t, {engine = 'hermes', capture} = {}) {
     }
   );
   replace(t, globalThis, 'fetch', async (path, {body, signal}) => {
-    requests.push({path, body: JSON.parse(body), signal});
-    const data = path.endsWith('/transcribe')
-      ? {transcript: 'hello'}
-      : path.endsWith('/speak')
-        ? {data_url: 'data:audio/wav;base64,AA=='}
-        : {sdp: 'subscription answer'};
+    const request = {path, body: JSON.parse(body), signal};
+    requests.push(request);
+    const data =
+      respond?.(request) ??
+      (path.endsWith('/transcribe')
+        ? {transcript: 'hello'}
+        : path.endsWith('/speak')
+          ? speech
+          : {sdp: 'subscription answer'});
     return {ok: true, json: async () => data};
   });
   const call = startVoice({
@@ -110,6 +143,14 @@ function browser(t, {engine = 'hermes', capture} = {}) {
     onEnd: text => endings.push(text)
   });
   t.after(call.end);
+  function advance(ms) {
+    elapsed += ms;
+    for (const source of audio) {
+      const end = source.startTime + source.buffer.duration;
+      if (!source.stopped && Math.round(end * 1000) <= elapsed) source.finish();
+    }
+    t.mock.timers.tick(ms);
+  }
   return {
     call,
     context,
@@ -121,22 +162,25 @@ function browser(t, {engine = 'hermes', capture} = {}) {
     captions,
     endings,
     audio,
+    advance,
     playback(rms, samples = 1) {
       analyser.rms = rms;
-      for (let index = 0; index < samples; index++) t.mock.timers.tick(60);
+      for (let index = 0; index < samples; index++) advance(60);
       return rms * (analyser.target.gain?.value ?? 1);
     },
     frame(rms, count) {
       const samples = new Int16Array(320).fill(Math.round(rms * 32768));
       for (let index = 0; index < count; index++) {
-        context.currentTime += 0.02;
+        advance(20);
         port.onmessage({data: {rms, samples, time: context.currentTime}});
       }
     }
   };
 }
 
-test('Hermes captures PCM with preroll, streams a sentence once and serializes barge-in', async t => {
+test('Hermes keeps natural pauses and preserves speech while an interrupted turn finishes', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
+  const lateSpeech = Promise.withResolvers();
   const {
     call,
     track,
@@ -147,12 +191,15 @@ test('Hermes captures PCM with preroll, streams a sentence once and serializes b
     endings,
     audio,
     frame
-  } = browser(t);
+  } = browser(t, {
+    respond: request =>
+      request.body.text === second ? lateSpeech.promise : undefined
+  });
   await tick();
   assert.equal(statuses.at(-1), 'Listening');
   frame(0.001, 50);
   frame(0.04, 2); // A transient isn't a turn.
-  frame(0.001, 40);
+  frame(0.001, 100);
   assert.equal(requests.length, 0);
   call.mute(true);
   frame(0.15, 30);
@@ -161,55 +208,77 @@ test('Hermes captures PCM with preroll, streams a sentence once and serializes b
   frame(0.001, 40);
   call.mute(false);
   assert.equal(track.enabled, true);
-  frame(0.001, 12);
-  frame(0.08, 12);
-  frame(0.001, 32);
+  frame(0.001, 30);
+  frame(0.08, 5);
+  frame(0.001, 55); // 1.1 seconds is a pause, not end of turn.
+  await tick();
+  assert.equal(requests.length, 0);
+  frame(0.12, 12);
+  frame(0.001, 100);
   await tick();
   assert.deepEqual(turns, [['hello', {voice_turn: true}]]);
   const [capture] = requests;
   assert.equal(capture.path, '/api/audio/transcribe');
-  const [, base64] = /^data:audio\/wav;base64,(.*)$/.exec(
-    capture.body.data_url
-  );
-  const wav = Buffer.from(base64, 'base64');
+  const wav = wavFrom(capture);
   assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
   assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
   assert.equal(wav.readUInt16LE(22), 1);
   assert.equal(wav.readUInt32LE(24), 16000);
   assert.equal(wav.readUInt16LE(34), 16);
   assert.equal(wav.readUInt32LE(40), wav.length - 44);
+  const pcm = pcmFrames(wav);
+  assert.equal(pcm[0], 33, 'quiet before speech was included');
   assert.equal(
-    wav.readInt16LE(44),
-    33,
-    'quiet frame before speech was included'
-  );
-  assert.equal(
-    wav.readInt16LE(44 + 8 * 320 * 2),
+    pcm.find(sample => sample !== 33),
     2621,
-    'first voiced frame was preserved'
+    'first syllable was preserved'
   );
+  assert.ok(pcm.includes(3932), 'speech after the pause was included');
 
-  call.reply('First sentence. Second', false);
-  call.reply('First sentence. Second sentence', false);
+  call.reply(`${first} The second`, false);
   await tick();
-  assert.deepEqual(requests[1].body, {text: 'First sentence.'});
+  assert.equal(statuses.at(-1), 'Speaking');
+  call.reply(`${first} ${second} `, false);
+  await tick();
+  assert.deepEqual(
+    requests.slice(1).map(request => request.body.text),
+    [first, second]
+  );
   assert.equal(audio.length, 1);
-  frame(0.08, 12);
-  frame(0.001, 32);
+  frame(0.08, 9); // A loud 180 ms spike must not interrupt.
+  frame(0.001, 10);
+  frame(0.03, 30); // Sustained soft noise must not interrupt either.
+  frame(0.001, 10);
+  assert.equal(statuses.at(-1), 'Speaking');
+  assert.ok(!audio[0].stopped);
+  frame(0.08, 22);
   assert.equal(audio[0].stopped, true);
-  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(requests[2].signal.aborted, true);
+  lateSpeech.resolve(speech);
+  frame(0.001, 100);
+  frame(0.15, 12);
+  frame(0.001, 100);
+  await tick();
+  assert.equal(audio.length, 1, 'audio arriving after barge-in must not play');
   assert.equal(
     requests.length,
-    2,
+    3,
     'a second utterance waits for the first turn'
   );
-  call.reply('First sentence. Second sentence.', true);
+  assert.equal(turns.length, 1);
+  call.reply(`${first} ${second} ${third}`, true);
   await tick();
-  assert.equal(turns.length, 2);
+  assert.deepEqual(turns.slice(1), [['hello', {voice_turn: true}]]);
+  assert.equal(requests.length, 4);
   assert.equal(
-    requests[2].path,
+    requests[3].path,
     '/api/audio/transcribe',
     'old speech was not resumed'
+  );
+  const pendingPcm = pcmFrames(wavFrom(requests[3]));
+  assert.ok(
+    pendingPcm.includes(2621) && pendingPcm.includes(4915),
+    'the pending utterance kept both speech segments'
   );
   call.reply('', true);
   assert.equal(statuses.at(-1), 'Listening');
@@ -221,11 +290,13 @@ test('Hermes captures PCM with preroll, streams a sentence once and serializes b
   assert.deepEqual(endings, ['']);
 });
 
-test('Hermes captions follow the source and Interrupt discards the rest of the reply', async t => {
-  t.mock.timers.enable({apis: ['setInterval']});
+test('Hermes schedules contiguous speech ahead and moves captions at audible handoff', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
+  const firstSpeech = Promise.withResolvers();
   const {
     call,
     audio,
+    advance,
     captions,
     statuses,
     levels,
@@ -233,41 +304,81 @@ test('Hermes captions follow the source and Interrupt discards the rest of the r
     frame,
     playback,
     turns
-  } = browser(t);
+  } = browser(t, {
+    respond: request =>
+      request.body.text === first ? firstSpeech.promise : undefined
+  });
   await tick();
   frame(0.08, 12);
-  frame(0.001, 32);
+  frame(0.001, 100);
   await tick();
   assert.deepEqual(captions.at(-1), ['hello', '']);
   assert.equal(statuses.at(-1), 'Thinking');
 
-  call.reply('One. Two. Three. ', false);
+  call.reply(`${first} ${second} `, false);
   assert.equal(statuses.at(-1), 'Thinking', 'a TTS request is not playback');
   await tick();
+  assert.deepEqual(
+    requests.slice(1).map(request => request.body.text),
+    [first],
+    'only one synthesis runs at a time'
+  );
+  firstSpeech.resolve(speech);
+  await tick();
   assert.equal(statuses.at(-1), 'Speaking');
-  assert.deepEqual(captions.at(-1), ['One.', 'Two.']);
+  assert.equal(
+    audio.length,
+    2,
+    'the next buffer is scheduled before the first ends'
+  );
+  assert.equal(
+    audio[1].startTime,
+    audio[0].startTime + audio[0].buffer.duration
+  );
+  assert.deepEqual(captions.at(-1), [first, second]);
+  call.reply(`${first} ${second} ${third} `, false);
+  await tick();
+  assert.equal(
+    audio.length,
+    2,
+    'a new sentence must not overfill the lookahead'
+  );
   call.mute(true);
   assert.equal(statuses.at(-1), 'Speaking');
   assert.equal(playback(0.12), 0.12);
   assert.ok(levels.at(-1) > 0.7);
-  audio[0].onended();
+  advance(1900);
+  assert.deepEqual(captions.at(-1), [first, second]);
+  advance(60);
   await tick();
-  assert.deepEqual(captions.at(-1), ['Two.', 'Three.']);
+  assert.deepEqual(captions.at(-1), [second, third]);
+  assert.equal(audio.length, 3, 'the next source is queued after the handoff');
+  assert.equal(
+    audio[2].startTime,
+    audio[1].startTime + audio[1].buffer.duration
+  );
 
   call.interrupt();
   assert.equal(audio[1].stopped, true);
+  assert.equal(audio[2].stopped, true);
   assert.deepEqual(captions.at(-1), ['', '']);
   assert.equal(statuses.at(-1), 'Muted');
-  call.reply('One. Two. Three. Four.', true);
+  call.reply(
+    `${first} ${second} ${third} There will be no fourth sentence.`,
+    true
+  );
+  advance(4000);
   await tick();
   assert.deepEqual(
     requests.slice(1).map(request => request.body.text),
-    ['One.', 'Two.']
+    [first, second, third]
   );
+  assert.equal(audio.length, 3);
+  assert.deepEqual(captions.at(-1), ['', '']);
 
   call.mute(false);
   frame(0.08, 12);
-  frame(0.001, 32);
+  frame(0.001, 100);
   await tick();
   assert.equal(turns.length, 2);
   const long = 'word '.repeat(90);
@@ -280,8 +391,62 @@ test('Hermes captions follow the source and Interrupt discards the rest of the r
     'a long sentence need not finish first'
   );
   call.reply(`${long}finished.`, true);
+  await tick();
   const [current, upcoming] = captions.at(-1);
   assert.equal(`${current} ${upcoming}`, `${long}finished.`);
+});
+
+test('a short streamed opener can share synthesis with the next sentence', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
+  const {call, frame, advance, requests} = browser(t);
+  await tick();
+  frame(0.08, 20);
+  frame(0.001, 100);
+  await tick();
+  call.reply('Sure. The first', false);
+  advance(300);
+  call.reply(`Sure. ${first}`, true);
+  await tick();
+  advance(1000);
+  assert.deepEqual(
+    requests.slice(1).map(request => request.body.text),
+    [`Sure. ${first}`]
+  );
+});
+
+test('Hermes merges speech during delayed transcription and discards the stale result', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
+  const delayed = Promise.withResolvers();
+  let captures = 0;
+  const {frame, requests, turns} = browser(t, {
+    respond: () =>
+      ++captures === 1 ? delayed.promise : {transcript: 'both segments'}
+  });
+  await tick();
+  frame(0.08, 12);
+  frame(0.001, 100);
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(turns, []);
+
+  frame(0.12, 12);
+  delayed.resolve({transcript: 'stale first segment'});
+  await tick();
+  assert.deepEqual(
+    turns,
+    [],
+    'the first response must not submit while speech continues'
+  );
+  frame(0.001, 100);
+  await tick();
+  assert.equal(requests.length, 2);
+  const pcm = pcmFrames(wavFrom(requests[1]));
+  const firstFrame = pcm.indexOf(2621);
+  assert.ok(
+    firstFrame >= 0 && pcm.lastIndexOf(3932) > firstFrame,
+    'the replacement recording includes both segments in order'
+  );
+  assert.deepEqual(turns, [['both segments', {voice_turn: true}]]);
 });
 
 test('hanging up during permission stops late input and never calls back synchronously', async t => {
