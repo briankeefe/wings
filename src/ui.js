@@ -1312,7 +1312,8 @@ function expandVoice() {
     text(clock, `${minutes}:${String(elapsed % 60).padStart(2, '0')}`);
   }
   tick();
-  if (!voiceScreen.open) voiceScreen.showModal();
+  if (!voiceScreen.open && !voiceScreen.hasAttribute('data-holding'))
+    voiceScreen.showModal();
   session.timer = setInterval(tick, 1000);
   session.wave ??= voiceWave($('#voice-wave'));
   session.wave.update(voiceStatus.textContent, session.level);
@@ -1330,11 +1331,12 @@ function setTopicVoicePending(pending) {
 
 function minimizeVoice(ending = false) {
   if (topicVoiceIntent) return cancelTopicVoice();
-  if (!voiceScreen.open) return;
+  if (!voiceScreen.open && !voiceScreen.hasAttribute('data-holding')) return;
   clearInterval(voiceSession.timer);
   delete voiceSession.timer;
   voiceSession.wave?.stop();
   voiceSession.wave = null;
+  voiceScreen.removeAttribute('data-holding');
   voiceScreen.close();
   if (!ending) voiceExpand.focus({preventScroll: true});
 }
@@ -2080,6 +2082,7 @@ function cancelTopicVoice() {
     topicVoiceIntent.wave?.stop();
     topicVoiceIntent = undefined;
     setTopicVoicePending(false);
+    voiceScreen.removeAttribute('data-holding');
     voiceScreen.close();
   } else if (press?.expanded && press.expanded === voiceSession) {
     minimizeVoice(true);
@@ -2103,12 +2106,11 @@ function canHoldTopic() {
 }
 
 function overTopic(press, {clientX: x, clientY: y}) {
-  if (Math.hypot(press.x - x, press.y - y) > 10) return false;
-  // While the modal is open, hit testing sees the dialog, not the inert row.
-  if (!voiceScreen.open)
-    return press.button.contains(document.elementFromPoint(x, y));
-  const {left, top, right, bottom} = press.button.getBoundingClientRect();
-  return x >= left && x < right && y >= top && y < bottom;
+  const slop = press.touch ? 18 : 10;
+  return (
+    Math.hypot(press.x - x, press.y - y) <= slop &&
+    press.button.contains(document.elementFromPoint(x, y))
+  );
 }
 
 function ownsTopicPress(press) {
@@ -2145,7 +2147,6 @@ function openHeldTopicVoice(intent) {
   if (
     !canOpenTopicVoice(intent) ||
     performance.now() >= intent.until ||
-    navigator.userActivation?.isActive === false ||
     view.dirty ||
     !view.fresh ||
     view.snapshot?.fence !== fence ||
@@ -2173,6 +2174,9 @@ function previewTopicVoice(press) {
 
   // Suppress the release click even if the gesture cancels after opening.
   topicHoldClick = {button: press.button, pointer: press.pointer};
+  // A modal makes the pressed row inert. Keep the native touch (and scroll)
+  // on the row until release, then promote the same screen to a modal.
+  voiceScreen.setAttribute('data-holding', '');
   if (press.expanded) {
     expandVoice();
     return;
@@ -2189,7 +2193,6 @@ function previewTopicVoice(press) {
   text($('#voice-engine'), 'Wings Voice');
   text($('#voice-time'), '00:00');
   setVoiceScreenStatus('Release to start');
-  voiceScreen.showModal();
   press.wave = voiceWave($('#voice-wave'));
 }
 
@@ -2215,6 +2218,7 @@ document.addEventListener('pointerdown', event => {
     button,
     id,
     pointer: event.pointerId,
+    touch: event.pointerType !== 'mouse',
     x: event.clientX,
     y: event.clientY,
     from: current,
@@ -2235,7 +2239,7 @@ document.addEventListener('pointerleave', event => {
   if (
     topicPress?.pointer === event.pointerId &&
     (event.target === document.documentElement ||
-      (!voiceScreen.open && event.target === topicPress.button))
+      event.target === topicPress.button)
   )
     cancelTopicVoice();
 }, true);
@@ -2269,8 +2273,12 @@ document.addEventListener('pointerup', event => {
   )
     return cancelTopicVoice();
   topicPress = undefined;
+  voiceScreen.showModal();
+  voiceScreen.removeAttribute('data-holding');
   if (!pending) return;
 
+  // The matching trusted release, not pointerdown's transient activation,
+  // gives this exact verification read its two seconds.
   press.until = performance.now() + topicVoiceVerificationMs;
   press.timer = setTimeout(() => {
     if (topicVoiceIntent === press) cancelTopicVoice();
@@ -2315,7 +2323,6 @@ document.addEventListener('contextmenu', event => {
 }, true);
 document.addEventListener('keydown', event => {
   if (
-    voiceScreen.open &&
     (topicVoiceIntent || topicPress?.expanded) &&
     isPlainEscape(event)
   )
