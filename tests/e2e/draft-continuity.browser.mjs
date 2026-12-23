@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  attachmentPicker,
   button,
   checkBlockedReturn,
   createTopic,
@@ -97,11 +98,8 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await button(assistant, 'Reply').click();
   await page.locator('#reply-draft').waitFor();
   await message.fill(textA);
-  const picker = page.waitForEvent('filechooser');
-  await button(page, 'Attach files').click();
-  await (
-    await picker
-  ).setFiles({
+  const picker = await attachmentPicker(page);
+  await picker.setFiles({
     name: 'private-draft-file.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('private attachment bytes')
@@ -557,11 +555,8 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     },
     {times: 1}
   );
-  const file = page.waitForEvent('filechooser');
-  await button(page, 'Attach files').click();
-  await (
-    await file
-  ).setFiles({
+  const file = await attachmentPicker(page);
+  await file.setFiles({
     name: 'proposal.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('Synthetic text')

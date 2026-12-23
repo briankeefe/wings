@@ -36,6 +36,7 @@ import {
 } from './topic-cache.js';
 
 import {isQuotableReplyLine, renderReplyMarkdown} from './reply-markdown.mjs';
+import {fitPhoto} from './photo.js';
 import {startVoice} from './voice.js';
 import {voiceWave} from './voice-wave.js';
 
@@ -48,6 +49,8 @@ const app = $('#app'),
   stop = $('#stop'),
   resume = $('#resume');
 const picker = $('#image-picker'),
+  photoPicker = $('#photo-picker'),
+  attachmentOptions = $('#attachment-options'),
   addImage = $('#add-image'),
   draftImages = $('#draft-images');
 const replyDraft = $('#reply-draft'),
@@ -437,7 +440,7 @@ let freshIntent,
   settingsBackPending = false;
 let deleteIntent;
 let appModelView;
-let pickerOwner;
+let pickerOwner, photoConversion;
 let voiceSession, choosingVoice;
 
 function text(element, value) {
@@ -474,6 +477,7 @@ function restoreUnsent(entry) {
     composition.reply ||
     composition.omitted
   ) {
+    if (current?.id === id) cancelAttachmentWork();
     rememberDraft(id, composition);
     showDraft(id);
   }
@@ -866,6 +870,7 @@ useOfflineNote.onclick = async () => {
     return true;
   });
   if (moved) {
+    if (current?.id === id) cancelAttachmentWork();
     tabOnlyTopics.delete(id);
     draftVersions.set(id, version);
     drafts.set(id, {value, fence: 'offline', images: []});
@@ -1119,6 +1124,7 @@ function showDraft(id) {
 }
 
 function clearDraft(id, deleting = false) {
+  if (current?.id === id) cancelAttachmentWork();
   releaseDraft(drafts.get(id));
   drafts.delete(id);
   void saveDeviceDraft(id, deleting);
@@ -1549,7 +1555,14 @@ function controls() {
   voiceControls.hidden = !voiceSession;
   draft.disabled = !editingFence(topic);
   draft.readOnly = op === 'steer' || inVoice;
-  addImage.disabled = !fence || draft.readOnly;
+  addImage.disabled = !attachmentFence();
+  if (addImage.disabled) attachmentOptions.hidePopover();
+  if (pickerOwner && !ownsAttachmentContext(pickerOwner))
+    pickerOwner = undefined;
+  if (photoConversion && !ownsAttachmentContext(photoConversion))
+    photoConversion = undefined;
+  if (photoConversion) addImage.setAttribute('aria-disabled', 'true');
+  else addImage.removeAttribute('aria-disabled');
   for (const button of draftImages.querySelectorAll('button'))
     button.disabled = draft.readOnly;
   const reply = composition?.reply;
@@ -1576,6 +1589,7 @@ function controls() {
   else send.removeAttribute('aria-describedby');
   send.disabled =
     inVoice ||
+    Boolean(photoConversion) ||
     !composition ||
     staleDraft ||
     Boolean(omitted) ||
@@ -1602,6 +1616,7 @@ function controls() {
     changingOffline || !(trustedOffline || (ready && navigator.onLine));
   useOfflineNote.hidden =
     inVoice ||
+    Boolean(photoConversion) ||
     !confirmed ||
     !offlineNote ||
     Boolean(composition || delivery || unsent(topic.id));
@@ -1732,7 +1747,10 @@ function controls() {
                     : awaitingHistory
                       ? 'Waiting for history…'
                       : 'Ready';
-  text($('#chat-status'), label);
+  text(
+    $('#chat-status'),
+    ready && photoConversion ? 'Preparing photos…' : label
+  );
   $('#chat-status').classList.toggle('sr', ready);
   $('#chat-status').hidden = Boolean(voiceSession);
   text(
@@ -1806,7 +1824,8 @@ function controls() {
       .join(' ')
   );
   recoverDraft.hidden = inVoice || !failed;
-  recoverDraft.disabled = !fence || Boolean(composition) || draft.readOnly;
+  recoverDraft.disabled =
+    !fence || Boolean(composition || photoConversion) || draft.readOnly;
   text(
     recoverDraft,
     failed?.textUnavailable ? 'Dismiss unsent message' : 'Recover unsent draft'
@@ -2262,6 +2281,7 @@ function showRoute(id, focus = false, scheduled, saved) {
     return;
   }
   stopVoice();
+  cancelAttachmentWork();
   if (topic) cancelTopicsReturn();
   if (taskDialog.open) taskDialog.close();
   menu.hidePopover();
@@ -3394,6 +3414,7 @@ function reconcileDelivery(owner, target) {
 }
 function closeConnection() {
   stopVoice();
+  cancelAttachmentWork();
   const owner = connection;
   connection = null;
   owner?.reading?.abort();
@@ -3449,6 +3470,7 @@ function invalidateAccount(clearDisk = true) {
 }
 function clearAccount() {
   stopVoice();
+  cancelAttachmentWork();
   draftAccountEpoch++;
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;
@@ -3480,8 +3502,6 @@ function clearAccount() {
   backPending = false;
   for (const id of drafts.keys()) clearDraft(id);
   renderDraftImages();
-  pickerOwner = undefined;
-  picker.value = '';
   notices.clear();
   stopRequested.clear();
   clearView();
@@ -4874,8 +4894,9 @@ $('#thread').addEventListener('message-edit', event => {
   )
     return;
   const key = operationKey(id);
-  const notice =
-    drafts.has(id) || draft.value || unsent(id)
+  const notice = photoConversion
+    ? 'Wait for the photos to finish preparing before editing a sent message.'
+    : drafts.has(id) || draft.value || unsent(id)
       ? 'Clear or send your draft before editing a sent message.'
       : execution(current)?.busy !== false ||
           operations.has(key) ||
@@ -4904,26 +4925,106 @@ removeReply.onclick = () => {
   draft.focus({preventScroll: true});
 };
 stop.onclick = () => void chatAction('stop');
-addImage.onclick = () => {
-  pickerOwner = current;
-  picker.click();
-};
-picker.onchange = () => {
-  const picked = Array.from(picker.files);
-  picker.value = '';
+function attachmentFence() {
   if (
-    !current ||
-    pickerOwner !== current ||
-    addImage.disabled ||
-    !picked.length
+    current &&
+    !draft.readOnly &&
+    !app.inert &&
+    !settings.open &&
+    !taskDialog.open &&
+    workspace.hidden &&
+    !backPending &&
+    location.hash === chatHash + encodeURIComponent(current.id)
   )
-    return;
-  stageAttachments(picked);
+    return composerFence(current);
+}
+
+function captureAttachmentContext() {
+  return {
+    view: current,
+    fence: attachmentFence(),
+    target: topics.get(current.id)?.historyTarget
+  };
+}
+
+function ownsAttachmentContext({view, fence, target}) {
+  return (
+    view === current &&
+    fence === attachmentFence() &&
+    target === topics.get(view.id)?.historyTarget
+  );
+}
+
+function cancelAttachmentWork() {
+  pickerOwner = photoConversion = undefined;
+  attachmentOptions.hidePopover();
+}
+
+function positionAttachmentOptions() {
+  const {left, top} = addImage.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  attachmentOptions.style.setProperty(
+    '--attach-left',
+    `${Math.max(8, left)}px`
+  );
+  attachmentOptions.style.setProperty('--attach-top', `${top - 4}px`);
+  attachmentOptions.style.setProperty(
+    '--attach-space',
+    `${Math.max(0, top - (viewport?.offsetTop ?? 0) - 12)}px`
+  );
+}
+
+function repositionAttachmentOptions() {
+  if (attachmentOptions.matches(':popover-open')) positionAttachmentOptions();
+}
+
+window.addEventListener('resize', repositionAttachmentOptions);
+window.visualViewport?.addEventListener('resize', repositionAttachmentOptions);
+window.visualViewport?.addEventListener('scroll', repositionAttachmentOptions);
+attachmentOptions.addEventListener('beforetoggle', event => {
+  if (event.newState !== 'open') return;
+  if (!attachmentFence() || photoConversion) event.preventDefault();
+  else positionAttachmentOptions();
+});
+attachmentOptions.addEventListener('toggle', () => {
+  addImage.setAttribute(
+    'aria-expanded',
+    String(attachmentOptions.matches(':popover-open'))
+  );
+});
+addImage.onclick = () => {
+  if (!attachmentOptions.matches(':popover-open'))
+    addImage.focus({preventScroll: true});
 };
+for (const [button, input] of [
+  [$('#pick-photos'), photoPicker],
+  [$('#pick-files'), picker]
+]) {
+  button.onclick = () => {
+    if (!attachmentFence() || photoConversion) return;
+    pickerOwner = {...captureAttachmentContext(), input};
+    attachmentOptions.hidePopover();
+    addImage.focus({preventScroll: true});
+    input.click();
+  };
+  input.oncancel = () => {
+    if (pickerOwner?.input === input) pickerOwner = undefined;
+  };
+  input.onchange = () => {
+    const picked = Array.from(input.files);
+    input.value = '';
+    const owner = pickerOwner;
+    if (owner?.input !== input) return;
+    pickerOwner = undefined;
+    if (picked.length && !photoConversion && ownsAttachmentContext(owner))
+      void stageAttachments(picked, input === photoPicker);
+  };
+}
 draft.onpaste = event => {
   if (
     event.defaultPrevented ||
-    addImage.disabled ||
+    !attachmentFence() ||
+    photoConversion ||
     document.activeElement !== draft ||
     !event.clipboardData
   )
@@ -4943,36 +5044,63 @@ draft.onpaste = event => {
     controls();
     return;
   }
-  stageAttachments(images);
+  void stageAttachments(images);
 };
 
-function stageAttachments(picked) {
-  const key = operationKey(current.id);
-  const composition = drafts.get(current.id) ?? {
-    value: draft.value,
-    fence: composerFence(current),
-    images: []
-  };
-  const failure =
-    composition.images.length + picked.length > IMAGE_LIMIT
-      ? `Choose up to ${IMAGE_LIMIT} attachments.`
-      : picked.some(
-            file =>
-              file.size === 0 ||
-              file.size >
-                (IMAGE_TYPES.includes(file.type) ? IMAGE_BYTES : FILE_BYTES)
-          )
-        ? 'Choose nonempty attachments: up to 5 MiB per image or 16 MiB per file.'
-        : '';
+const needsPhotoFit = file =>
+  file.size > IMAGE_BYTES && IMAGE_TYPES.includes(file.type);
+
+async function stageAttachments(picked, photosOnly = false) {
+  const {id} = current;
+  const key = operationKey(id);
+  const oldNotice = notices.get(key);
+  const tooMany = () =>
+    (drafts.get(id)?.images.length ?? 0) + picked.length > IMAGE_LIMIT;
+  const limitNotice = `Choose up to ${IMAGE_LIMIT} attachments.`;
+  let failure =
+    photosOnly && picked.some(file => !IMAGE_TYPES.includes(file.type))
+      ? 'Choose a PNG, JPEG, GIF, or WebP photo. Export it in one of those formats, or use Files to attach the original as a file.'
+      : tooMany()
+        ? limitNotice
+        : picked.some(
+              file =>
+                !file.size ||
+                (!IMAGE_TYPES.includes(file.type) && file.size > FILE_BYTES)
+            )
+          ? 'Choose nonempty attachments: up to 5 MiB per image or 16 MiB per file.'
+          : '';
+  if (!failure && picked.some(needsPhotoFit)) {
+    const work = (photoConversion = captureAttachmentContext());
+    controls();
+    try {
+      for (let i = 0; i < picked.length; i++) {
+        if (!needsPhotoFit(picked[i])) continue;
+        picked[i] = await fitPhoto(picked[i], IMAGE_BYTES);
+        if (photoConversion !== work || !ownsAttachmentContext(work)) break;
+      }
+    } catch (error) {
+      failure =
+        error?.message || 'Could not fit this photo. Choose a smaller copy.';
+    }
+    if (photoConversion !== work) return;
+    photoConversion = undefined;
+    if (!ownsAttachmentContext(work)) {
+      controls();
+      return;
+    }
+    if (tooMany()) failure = limitNotice;
+  }
   if (failure) notices.set(key, failure);
   else {
-    for (const file of picked)
-      composition.images.push({
-        file,
-        url: IMAGE_TYPES.includes(file.type) ? URL.createObjectURL(file) : null
-      });
-    rememberDraft(current.id, composition);
-    notices.delete(key);
+    // Use the live draft after fitting, so typing and removals stay intact.
+    const composition = drafts.get(id) ?? {
+      value: draft.value,
+      fence: composerFence(current),
+      images: []
+    };
+    for (const file of picked) composition.images.push({file, url: null});
+    rememberDraft(id, composition);
+    if (notices.get(key) === oldNotice) notices.delete(key);
     renderDraftImages();
   }
   controls();

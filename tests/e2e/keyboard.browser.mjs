@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  attachmentPicker,
   button,
   createTopic,
   draft,
@@ -341,11 +342,8 @@ await run('keyboard', async ({page}) => {
 
   const source = page.url();
   await message.fill('Original draft');
-  const chooser = page.waitForEvent('filechooser');
-  await button(page, 'Attach files').click();
-  await (
-    await chooser
-  ).setFiles({
+  const chooser = await attachmentPicker(page);
+  await chooser.setFiles({
     name: 'notes.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('Unsent')

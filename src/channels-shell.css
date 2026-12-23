@@ -512,6 +512,47 @@
 ) {
   color: var(--link);
 }
+#attachment-options {
+  position: fixed;
+  inset: var(--attach-top) auto auto var(--attach-left);
+  transform: translateY(-100%);
+  margin: 0;
+  width: min(11rem, calc(100% - var(--attach-left) - 8px));
+  max-height: var(--attach-space);
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--menu);
+  color: var(--text);
+  box-shadow: 0 8px 24px var(--sheet-shadow, #0004);
+}
+#attachment-options button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 6px 12px;
+  font-weight: 500;
+}
+#attachment-options button + button {
+  border-block-start: 1px solid var(--divider);
+}
+#attachment-options .icon {
+  width: 17px;
+  height: 17px;
+  color: var(--muted);
+}
+#attachment-options button:focus-visible {
+  outline-offset: -2px;
+}
+#attachment-options button:active {
+  background: var(--field);
+}
+#add-image[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
 #reply-draft {
   display: flex;
   align-items: center;

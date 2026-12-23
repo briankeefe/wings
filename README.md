@@ -124,7 +124,7 @@ To write without a connection, separately turn on **App settings → Draft recov
 
 To remove a topic, open **Topic settings** → **Delete topic** and confirm. Wings removes the topic, its settings and unread state, and its links to Hermes sessions. Its bookmark stops working, and imported topics do not come back on refresh. This cannot be undone in Wings. Hermes keeps its sessions, transcripts, and files; any running reply continues there.
 
-To attach a copied PNG, JPEG, GIF, or WebP image, paste it into the message field. Review or remove the preview before choosing **Send**. If your browser or paste menu doesn't provide the image, use **Attach files**.
+Choose **Attach files → Photos** for the device’s image picker or **Attach files → Files** for any file. You can also paste a copied PNG, JPEG, GIF, or WebP into the message field. Wings keeps images up to 5 MiB unchanged and tries to fit larger supported stills locally. Oversized animations and unsupported Photos formats show an error instead of being flattened or attached silently. Review or remove the preview before choosing **Send**.
 
 - `403`: Open the exact `--public-origin`. Wings checks `Host` and requires a matching `Origin` on POSTs and WebSocket upgrades.
 - `502`: Check that Hermes is listening on `127.0.0.1:8501`.

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {crc32} from 'node:zlib';
 import {
+  attachmentPicker,
   button,
   createTopic,
   draft,
@@ -46,13 +49,42 @@ const decodedFixture = images =>
   images[0].naturalWidth === 96 &&
   images[0].naturalHeight === 64;
 
+async function sizedPng(png, size) {
+  // Insert a valid private ancillary chunk before IEND so the pixels stay the same.
+  const chunk = Buffer.alloc(size - (await png.evaluate(blob => blob.size)));
+  chunk.writeUInt32BE(chunk.length - 12);
+  chunk.write('paDd', 4);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+  return png.evaluateHandle(
+    (blob, {head, length, tail}) =>
+      new Blob(
+        [
+          blob.slice(0, -12),
+          Uint8Array.from(head),
+          new Uint8Array(length),
+          Uint8Array.from(tail),
+          blob.slice(-12)
+        ],
+        {type: 'image/png'}
+      ),
+    {
+      head: [...chunk.subarray(0, 8)],
+      length: chunk.length - 12,
+      tail: [...chunk.subarray(-4)]
+    }
+  );
+}
+
 await run('clipboard-paste', async ({context, page, screenshot}) => {
   let uploads = 0;
   let submits = 0;
   const inputGets = [];
   page.on('request', request => {
     const path = new URL(request.url()).pathname;
-    if (request.method() === 'POST' && path.startsWith('/media/uploads/'))
+    if (
+      request.method() === 'POST' &&
+      /^\/media\/(?:file-)?uploads\//.test(path)
+    )
       uploads++;
     if (request.method() === 'GET' && path.startsWith('/media/inputs/'))
       inputGets.push(path);
@@ -175,18 +207,20 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   await syntheticPaste({count: 3});
   assert.equal(await notice.textContent(), 'Choose up to 3 attachments.');
   assert.equal(await thumbs.count(), 1);
-  await syntheticPaste({size: 5 * 1024 * 1024 + 1});
-  assert.match(await notice.textContent(), /up to 5 MiB per image/);
-  assert.equal(await thumbs.count(), 1);
 
-  const pickerEvent = page.waitForEvent('filechooser');
-  await attach.click();
+  const picker = await attachmentPicker(page, 'Photos');
+  assert.deepEqual(
+    await picker.element().evaluate(input => ({
+      accept: input.accept,
+      multiple: input.multiple,
+      capture: input.hasAttribute('capture')
+    })),
+    {accept: 'image/*', multiple: true, capture: false}
+  );
   const bytes = await png.evaluate(async blob => [
     ...new Uint8Array(await blob.arrayBuffer())
   ]);
-  await (
-    await pickerEvent
-  ).setFiles({
+  await picker.setFiles({
     name: 'picker.png',
     mimeType: 'image/png',
     buffer: Buffer.from(bytes)
@@ -403,9 +437,121 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   } finally {
     await peer.close();
   }
+
+  await createTopic(page, 'Clipboard conversion check');
+  // Read actual preview responses. The app's CSP allows blob: images, not fetch(blob:).
+  const images = new Map();
+  page.on('response', response => {
+    if (response.request().resourceType() === 'image')
+      images.set(response.url(), response);
+  });
+  const imageBytes = async locator => {
+    const url = await locator.evaluate(img => img.currentSrc);
+    return (await eventually(() => images.get(url), 'Image response')).body();
+  };
+  const uploadStart = uploads;
+  const submitStart = submits;
+  await field.fill(caption);
+  await field.press(key);
+  await pasted.waitFor();
+  await thumbs.evaluate(img => img.decode());
+  const prior = await imageBytes(thumbs);
+  const checkPriorDraft = async () => {
+    assert.equal(await field.inputValue(), caption);
+    assert.equal(await chips.count(), 1);
+    assert.equal(await pasted.isVisible(), true);
+    assert.deepEqual(await imageBytes(thumbs), prior);
+  };
+
+  const files = await attachmentPicker(page);
+  assert.deepEqual(
+    await files.element().evaluate(input => ({
+      accept: input.accept,
+      multiple: input.multiple
+    })),
+    {accept: '', multiple: true}
+  );
+  // Playwright intercepts the native dialog; an empty selection models Cancel.
+  await files.setFiles([]);
+  await checkPriorDraft();
+
+  const cap = 5 * 1024 * 1024;
+  const candidate = thumbs.nth(1);
+  const pasteImage = async blob => {
+    await field.focus();
+    await syntheticPaste({blob});
+    await candidate.evaluate(img => img.decode());
+  };
+  for (const size of [cap - 1, cap]) {
+    const original = await sizedPng(png, size);
+    await pasteImage(original);
+    const preview = await imageBytes(candidate);
+    assert.equal(preview.length, size);
+    assert.deepEqual(
+      [...createHash('sha256').update(preview).digest()],
+      await original.evaluate(async blob => {
+        const data = await blob.arrayBuffer();
+        return [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))];
+      }),
+      'An in-limit image is staged byte-for-byte'
+    );
+    await original.dispose();
+    await button(page, 'Remove synthetic-0.png').click();
+  }
+
+  await field.focus();
+  await syntheticPaste({size: cap + 1});
+  await eventually(
+    async () => /smaller|resize/i.test(await notice.textContent()),
+    'A malformed oversized PNG offers a fallback instead of staging'
+  );
+  await checkPriorDraft();
+
+  const oversized = await sizedPng(png, cap + 1);
+  assert.equal(
+    await oversized.evaluate(async blob => {
+      (await createImageBitmap(blob)).close();
+      return blob.size;
+    }),
+    cap + 1,
+    'The oversized fixture is a decodable PNG'
+  );
+  await pasteImage(oversized);
+  await oversized.dispose();
+  await pasted.click();
+  assert.equal(await thumbs.evaluateAll(decodedFixture), true);
+  const converted = await imageBytes(thumbs);
+  assert.ok(converted.length > 0 && converted.length <= cap);
+  assert.equal(await field.inputValue(), caption);
+  assert.equal(uploads, uploadStart, 'Staging and cancel must not upload');
+  assert.equal(submits, submitStart);
+  assert.equal(await userMessages.count(), 0);
+
+  await button(page, 'Send').click();
+  await page
+    .getByText('Model received image and caption.', {exact: true})
+    .waitFor();
+  await status(page, 'Ready');
+  await page.reload();
+  await status(page, 'Ready');
+  const restoredImage = userMessages.locator('img');
+  await eventually(
+    () => restoredImage.evaluateAll(decodedFixture),
+    'Reload decodes the persisted converted image'
+  );
+  assert.match(
+    await restoredImage.evaluate(img => new URL(img.currentSrc).pathname),
+    /^\/media\/inputs\//
+  );
+  assert.deepEqual(await imageBytes(restoredImage), converted);
+  assert.equal(uploads, uploadStart + 1, 'Converted Send uploads exactly once');
+  assert.equal(submits, submitStart + 1);
+
   return {
     clipboard: 'Trusted Chromium Ctrl+V for PNG and text',
     synthetic: 'mixed, focus and limits',
+    conversion:
+      'Valid PNGs one byte below and at 5 MiB remain byte-identical; one byte over is converted and persists byte-identically after one explicit Send; cancel and failed conversion preserve the draft',
     remove:
       'Centered 44 px targets for clipboard and picker images; keyboard and pointer removal restore focus',
     send: 'Rejected upload restored a decoded draft; retry showed the image before upload, delivered it to stock Hermes, and reused it without a download; a fresh page decoded both persisted images'

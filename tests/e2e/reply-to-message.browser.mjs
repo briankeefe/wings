@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  attachmentPicker,
   button,
   checkBlockedReturn,
   createTopic,
@@ -328,10 +329,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
     '**/media/file-uploads/*',
     route => new Promise(resolve => rejectUpload(() => resolve(route.abort())))
   );
-  const [chooser] = await Promise.all([
-    page.waitForEvent('filechooser'),
-    button(page, 'Attach files').click()
-  ]);
+  const chooser = await attachmentPicker(page);
   await chooser.setFiles({
     name: 'note.txt',
     mimeType: 'text/plain',

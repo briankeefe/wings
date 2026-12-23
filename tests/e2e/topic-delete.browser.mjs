@@ -3,6 +3,7 @@ import {readFile, rename, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {
+  attachmentPicker,
   button,
   createTopic,
   draft,
@@ -46,11 +47,8 @@ await run('topic-delete', async ({context, page, screenshot}) => {
     'base64'
   );
   await draft(page).fill(caption);
-  const picker = page.waitForEvent('filechooser');
-  await button(page, 'Attach files').click();
-  await (
-    await picker
-  ).setFiles({name: 'kept.png', mimeType: 'image/png', buffer: png});
+  const picker = await attachmentPicker(page, 'Photos');
+  await picker.setFiles({name: 'kept.png', mimeType: 'image/png', buffer: png});
   await button(page, 'Send').click();
   const image = page.locator('#thread article[data-role=user] img');
   await eventually(

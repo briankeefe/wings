@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  attachmentPicker,
   button,
   checkBlockedReturn,
   createTopic,
@@ -157,10 +158,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   assert.equal(await notice.textContent(), '');
   assert.equal(await steer.isEnabled(), false, 'Steer needs draft text');
   await message.fill('Change the tool turn answer');
-  const [chooser] = await Promise.all([
-    page.waitForEvent('filechooser'),
-    button(page, 'Attach files').click()
-  ]);
+  const chooser = await attachmentPicker(page);
   await chooser.setFiles({
     name: 'note.txt',
     mimeType: 'text/plain',

@@ -49,6 +49,7 @@ ASSETS = {
     'hermes-client.js',
     'topic-cache.js',
     'recent-history-worker.js',
+    'photo.js',
     'voice.js',
     'voice-live.js',
     'voice-wave.js',

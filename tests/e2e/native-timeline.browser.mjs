@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  attachmentPicker,
   button,
   draft,
   eventually,
@@ -251,11 +252,8 @@ await run('native-timeline', async ({context, page, screenshot}) => {
     );
   }
   await screenshot('empty-conversation-focused');
-  const chooser = page.waitForEvent('filechooser');
-  await attach.click();
-  await (
-    await chooser
-  ).setFiles({
+  const chooser = await attachmentPicker(page);
+  await chooser.setFiles({
     name: 'draft.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('Unsent attachment')

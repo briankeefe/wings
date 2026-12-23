@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  attachmentPicker,
   button,
   checkBlockedReturn,
   createTopic,
@@ -426,11 +427,8 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await createTopic(page, 'Disconnected before stock accepts');
   fault = {mode: 'pass', dropBeforeStock: true};
   await draft(page).fill('An uncertain file submission');
-  const chooser = page.waitForEvent('filechooser');
-  await button(page, 'Attach files').click();
-  await (
-    await chooser
-  ).setFiles({
+  const chooser = await attachmentPicker(page);
+  await chooser.setFiles({
     name: 'synthetic-outbox.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('Disposable attachment bytes')
