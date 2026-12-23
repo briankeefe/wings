@@ -1350,7 +1350,7 @@ function startVoiceCall(engine) {
   });
   notices.delete(operationKey(current.id));
   setVoiceMuted(false);
-  const label = engine === 'hermes' ? 'Hermes Voice' : 'GPT-Live';
+  const label = engine === 'hermes' ? 'Wings Voice' : 'GPT-Live';
   text($('#voice-engine'), label);
   text($('#voice-dock-engine'), label);
   text($('#voice-title'), title.textContent);

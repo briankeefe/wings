@@ -457,7 +457,7 @@ export function startVoice({
       if (response.status === 401)
         throw new Error('Sign in again to use voice.');
       if (path === 'voice-live/session')
-        throw new Error('GPT-Live couldn’t connect. Try Hermes Voice instead.');
+        throw new Error('GPT-Live couldn’t connect. Try Wings Voice instead.');
       throw new Error(
         path === 'transcribe'
           ? 'Hermes couldn’t transcribe your speech. Nothing was sent to chat.'
