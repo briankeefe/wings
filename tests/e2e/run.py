@@ -2,12 +2,14 @@
 
 import argparse
 from contextlib import ExitStack
+from errno import ENXIO
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -127,6 +129,19 @@ for path, colors in zip(sys.argv[1:], (
         release_tool = Event()
         release_reply = Event()
         late_started = Event()
+        process_gate = home / 'process.fifo'
+        process_writer = None
+        if suite == 'background-work':
+            # A reader proves the real terminal process started; closing the writer ends it.
+            os.mkfifo(process_gate, 0o600)
+
+        def release_process():
+            nonlocal process_writer
+            if process_writer is not None:
+                os.close(process_writer)
+                process_writer = None
+
+        stack.callback(release_process)
         stream_gates = {f'/chunk/{i}': Event() for i in range(4)}
         model_requests = []
 
@@ -143,6 +158,26 @@ for path, colors in zip(sys.argv[1:], (
                 self.wfile.write(body)
 
             def do_POST(self):
+                nonlocal process_writer
+                if suite == 'background-work' and self.path == '/wait-process':
+                    deadline = time.monotonic() + 10
+                    while process_writer is None and time.monotonic() < deadline:
+                        try:
+                            process_writer = os.open(
+                                process_gate, os.O_WRONLY | os.O_NONBLOCK
+                            )
+                        except OSError as error:
+                            if error.errno != ENXIO:
+                                raise
+                            time.sleep(0.05)
+                    self.send_response(204 if process_writer is not None else 504)
+                    self.end_headers()
+                    return
+                if suite == 'background-work' and self.path == '/release-process':
+                    release_process()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if gate := {
                     '/release': release,
                     '/release-tool': release_tool,
@@ -526,6 +561,36 @@ for path, colors in zip(sys.argv[1:], (
                     elif last_user == 'Hold survey worker' and not release.wait(45):
                         self.send_error(504, 'Browser did not release the worker')
                         return
+                    elif last_user.endswith('Start the local background process'):
+                        if request['messages'][-1]['role'] == 'user':
+                            command = shlex.join(
+                                (
+                                    '/usr/bin/timeout',
+                                    '90',
+                                    '/usr/bin/cat',
+                                    str(process_gate),
+                                )
+                            )
+                            message = {
+                                'role': 'assistant',
+                                'content': None,
+                                'tool_calls': [
+                                    {
+                                        'id': 'call_background_process_fixture',
+                                        'type': 'function',
+                                        'function': {
+                                            'name': 'terminal',
+                                            'arguments': json.dumps(
+                                                {'command': command, 'background': True}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                            finish_reason = 'tool_calls'
+                        elif not release_tool.wait(25):
+                            self.send_error(504, 'Browser did not release the parent')
+                            return
                 if suite == 'tool-labels':
                     if request['messages'][-1]['role'] == 'user':
                         names = (

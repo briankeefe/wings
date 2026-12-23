@@ -1794,7 +1794,7 @@ class ChannelSocket:
         )
         return result
 
-    async def live_delegation_owners(self):
+    async def live_work_owners(self):
         # The stock roster returns counts, not worker records. Older stock
         # releases may not serve it; keep ordinary topic listing available.
         try:
@@ -1810,8 +1810,10 @@ class ChannelSocket:
             for row in sessions
             if isinstance(row, dict)
             and isinstance(row.get('session_id'), str)
-            and type(row.get('subagents')) is int
-            and row['subagents'] > 0
+            and any(
+                type(count) is int and count > 0
+                for count in (row.get('subagents'), row.get('background'))
+            )
         }
 
     def background_topics(self, owners):
@@ -1864,7 +1866,7 @@ class ChannelSocket:
         if method == 'topic.list':
             self.topics.refresh()
             await self.import_web_topics()
-            owners = await self.live_delegation_owners()
+            owners = await self.live_work_owners()
             active = await self.call('session.active_list', {})
             # Stock distinguishes started executions (including waits for input) from queued admissions.
             running = {
@@ -1873,7 +1875,7 @@ class ChannelSocket:
                 if row['status'] in ('working', 'waiting')
             }
             rows = self.topics.rows(running)
-            # Stock counts synchronous children too. Only project children of
+            # Stock counts synchronous children too. Only project work from
             # idle bindings, and give a running current turn visual priority.
             background = self.background_topics(owners - running)
             for row in rows:

@@ -120,7 +120,7 @@ To read recent saved conversations offline, turn on **App settings → Offline r
 
 To write without a connection, separately turn on **App settings → Draft recovery → Keep drafts on this device** while online. Wings opens a blank note field offline, never an old draft. Once connected, choose **Review offline note here** in a topic with an empty composer, review the text, then send it yourself. [Draft storage and cleanup](docs/operations.md#unsent-drafts)
 
-**Background work running** means stock Hermes reports live delegated workers for the topic, including earlier **Start fresh** sessions. Sending stays available. Wings rechecks while visible and on reconnect; it does not infer activity from transcripts or track commands, schedules, nested workers separately, or work outside Hermes's live roster.
+**Background work running** appears above the draft in idle Chat when stock Hermes reports live delegated workers or running terminal jobs for the topic, including earlier **Start fresh** sessions. Sending stays available. Wings rechecks while visible and on reconnect. It does not infer activity from transcripts or track schedules, nested workers separately, or work outside Hermes's live roster.
 
 To remove a topic, open **Topic settings** → **Delete topic** and confirm. Wings removes the topic, its settings and unread state, and its links to Hermes sessions. Its bookmark stops working, and imported topics do not come back on refresh. This cannot be undone in Wings. Hermes keeps its sessions, transcripts, and files; any running reply continues there.
 
