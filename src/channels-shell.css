@@ -622,6 +622,10 @@
 #topics-status:empty {
   display: none;
 }
+#topic-rows .channel-item {
+  -webkit-touch-callout: none;
+}
+
 .name-source:not([hidden]) {
   display: block;
   color: var(--muted);

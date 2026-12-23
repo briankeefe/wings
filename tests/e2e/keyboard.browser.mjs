@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
 import {
   attachmentPicker,
   button,
@@ -9,6 +10,67 @@ import {
   run,
   status
 } from './browser.mjs';
+
+async function checkTopicHoldVoice(page, normal, moved) {
+  const phone = process.argv[2] === 'phone';
+  const touch = phone ? await page.context().newCDPSession(page) : null;
+  // Pause at the microphone permission boundary so the dialog can be checked
+  // before denial closes it. Never access the host microphone.
+  const mic = await page.evaluateHandle(() => {
+    const pending = {calls: 0};
+    navigator.mediaDevices.getUserMedia = () =>
+      new Promise((_, reject) => {
+        pending.calls++;
+        pending.deny = () => reject(new DOMException('', 'NotAllowedError'));
+      });
+    return pending;
+  });
+  const calls = () => mic.evaluate(pending => pending.calls);
+  async function hold(row, move = false) {
+    await row.scrollIntoViewIfNeeded();
+    const {x, y, width, height} = await row.boundingBox();
+    const start = {x: Math.round(x + width / 2), y: Math.round(y + height / 2)};
+    const end = {...start, y: start.y - height};
+    const input = (type, point) =>
+      touch.send('Input.dispatchTouchEvent', {
+        type,
+        touchPoints: point ? [point] : []
+      });
+    if (touch) {
+      await input('touchStart', start);
+      if (move) await input('touchMove', end);
+    } else {
+      await page.mouse.move(start.x, start.y);
+      await page.mouse.down();
+      if (move) await page.mouse.move(end.x, end.y);
+    }
+    await delay(650);
+    assert.equal(await calls(), 0, 'Holding without release must not start the mic');
+    if (touch) await input('touchEnd');
+    else await page.mouse.up();
+  }
+
+  const showTopics = button(page, 'Show Topics');
+  if (!phone && (await showTopics.isVisible())) await showTopics.click();
+  if (phone) await normal.tap();
+  else await normal.click();
+  await status(page, 'Ready');
+  assert.equal(await calls(), 0, 'Normal topic activation must not start the mic');
+  if (phone) await button(page, 'Back to Topics').tap();
+
+  await hold(moved, true);
+  assert.equal(await calls(), 0, 'A moved press must not start the mic');
+  const name = 'Research notes 01';
+  await hold(button(page, name));
+  const voice = page.getByRole('dialog', {name, exact: true});
+  await voice.getByText('Wings Voice', {exact: true}).waitFor();
+  assert.equal(await calls(), 1);
+  await mic.evaluate(pending => pending.deny());
+  await page.getByText('Microphone permission was denied.', {exact: true}).waitFor();
+  await voice.waitFor({state: 'hidden'});
+  await page.getByRole('heading', {name, level: 1}).waitFor();
+  assert.equal(await page.getByRole('article', {name: 'User', exact: true}).count(), 0);
+}
 
 await run('keyboard', async ({page}) => {
   await createTopic(page, 'Project notes');
@@ -148,11 +210,13 @@ await run('keyboard', async ({page}) => {
     await back.evaluate(el => el.click());
     await page.waitForURL(`${origin}/#/topics`);
     assert.equal(await focused(row), true);
+    await checkTopicHoldVoice(page, middle, first);
 
     return [
       'Compact shortcuts and help are off; tap navigation and drafts are unchanged',
       'Touch return focuses Topics without outlining a row or changing scroll or unread state',
-      'Keyboard and non-pointer Back restore the originating row'
+      'Keyboard and non-pointer Back restore the originating row',
+      'Long press opens Wings Voice in the held topic; taps and moved presses leave the mic off'
     ];
   }
   const message = draft(page);
@@ -521,10 +585,12 @@ await run('keyboard', async ({page}) => {
     .getByRole('article', {name: 'Assistant', exact: true})
     .getByText('Fixture reply')
     .waitFor();
+  await checkTopicHoldVoice(page, middle, first);
   return [
     'Tab order, page-sized focus movement, route and unread state',
     'Workspace help and native topic activation',
     'Escape from the composer, transcript, header and body; collapsed rail, cancel and preserved drafts',
-    'Menu, dialog and search precedence; composer keys'
+    'Menu, dialog and search precedence; composer keys',
+    'Long press opens Wings Voice in the held topic; clicks and moved presses leave the mic off'
   ];
 });
