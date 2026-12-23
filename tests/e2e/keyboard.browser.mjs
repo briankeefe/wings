@@ -26,7 +26,7 @@ async function checkTopicHoldVoice(page, normal, moved) {
     return pending;
   });
   const calls = () => mic.evaluate(pending => pending.calls);
-  async function hold(row, move = false) {
+  async function hold(row, {moveBefore, pendingVoice, moveAfter} = {}) {
     await row.scrollIntoViewIfNeeded();
     const {x, y, width, height} = await row.boundingBox();
     const start = {x: Math.round(x + width / 2), y: Math.round(y + height / 2)};
@@ -36,16 +36,34 @@ async function checkTopicHoldVoice(page, normal, moved) {
         type,
         touchPoints: point ? [point] : []
       });
+    const move = () =>
+      touch ? input('touchMove', end) : page.mouse.move(end.x, end.y);
     if (touch) {
       await input('touchStart', start);
-      if (move) await input('touchMove', end);
     } else {
       await page.mouse.move(start.x, start.y);
       await page.mouse.down();
-      if (move) await page.mouse.move(end.x, end.y);
     }
-    await delay(650);
+    if (moveBefore) await move();
+    if (pendingVoice) {
+      await pendingVoice.getByText('Release to start', {exact: true}).waitFor({
+        timeout: 1500
+      });
+      await pendingVoice.getByText('Wings Voice', {exact: true}).waitFor();
+      for (const name of ['Mute', 'Captions']) {
+        const control = pendingVoice.getByRole('button', {name, exact: true});
+        assert.equal(await control.isVisible(), true);
+        assert.equal(await control.isDisabled(), true);
+      }
+    } else {
+      await delay(450);
+      assert.equal(await page.locator('#voice-screen').isVisible(), false);
+    }
     assert.equal(await calls(), 0, 'Holding without release must not start the mic');
+    if (moveAfter) {
+      await move();
+      await pendingVoice.waitFor({state: 'hidden'});
+    }
     if (touch) await input('touchEnd');
     else await page.mouse.up();
   }
@@ -58,13 +76,36 @@ async function checkTopicHoldVoice(page, normal, moved) {
   assert.equal(await calls(), 0, 'Normal topic activation must not start the mic');
   if (phone) await button(page, 'Back to Topics').tap();
 
-  await hold(moved, true);
+  await hold(moved, {moveBefore: true});
   assert.equal(await calls(), 0, 'A moved press must not start the mic');
   const name = 'Research notes 01';
-  await hold(button(page, name));
+  const row = button(page, name);
   const voice = page.getByRole('dialog', {name, exact: true});
-  await voice.getByText('Wings Voice', {exact: true}).waitFor();
-  assert.equal(await calls(), 1);
+  const before = await page.evaluate(() => location.href);
+  await hold(row, {pendingVoice: voice, moveAfter: true});
+  assert.equal(await page.evaluate(() => location.href), before);
+  assert.equal(await calls(), 0, 'Dragging after preview must not start the mic');
+
+  const closes = await page.locator('#voice-screen').evaluateHandle(dialog => {
+    const state = {count: 0};
+    const observer = new MutationObserver(records => {
+      state.count += records.filter(record => record.oldValue !== null).length;
+    });
+    observer.observe(dialog, {
+      attributes: true,
+      attributeFilter: ['open'],
+      attributeOldValue: true
+    });
+    state.stop = () => observer.disconnect();
+    return state;
+  });
+  await hold(row, {pendingVoice: voice});
+  await eventually(async () => (await calls()) === 1, 'Mic starts after release');
+  assert.equal(await voice.isVisible(), true);
+  for (const name of ['Mute', 'Captions'])
+    assert.equal(await voice.getByRole('button', {name, exact: true}).isEnabled(), true);
+  assert.equal(await closes.evaluate(state => state.count), 0);
+  await closes.evaluate(state => state.stop());
   await mic.evaluate(pending => pending.deny());
   await page.getByText('Microphone permission was denied.', {exact: true}).waitFor();
   await voice.waitFor({state: 'hidden'});
@@ -216,7 +257,7 @@ await run('keyboard', async ({page}) => {
       'Compact shortcuts and help are off; tap navigation and drafts are unchanged',
       'Touch return focuses Topics without outlining a row or changing scroll or unread state',
       'Keyboard and non-pointer Back restore the originating row',
-      'Long press opens Wings Voice in the held topic; taps and moved presses leave the mic off'
+      'Long press previews Wings Voice before release; taps and canceled holds leave the mic off'
     ];
   }
   const message = draft(page);
@@ -591,6 +632,6 @@ await run('keyboard', async ({page}) => {
     'Workspace help and native topic activation',
     'Escape from the composer, transcript, header and body; collapsed rail, cancel and preserved drafts',
     'Menu, dialog and search precedence; composer keys',
-    'Long press opens Wings Voice in the held topic; clicks and moved presses leave the mic off'
+    'Long press previews Wings Voice before release; clicks and canceled holds leave the mic off'
   ];
 });

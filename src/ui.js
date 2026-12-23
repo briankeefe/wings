@@ -93,18 +93,13 @@ const topicsStatus = $('#topics-status'),
   chatRetry = $('#chat-retry'),
   topicsSkeleton = $('#topics-skeleton');
 const skeletonRow = topicsSkeleton.firstElementChild;
-app.addEventListener('animationstart', event => {
-  if (event.animationName !== 'typing-bounce') return;
-  // Every indicator joins the document timeline without restarting the visible ones.
-  for (const dot of event.target.parentElement.children) {
-    for (const animation of dot.getAnimations()) {
-      if (
-        animation.animationName === event.animationName &&
-        animation.startTime !== 0
-      )
-        animation.startTime = 0;
-    }
-  }
+topicRows.addEventListener('animationstart', event => {
+  if (event.animationName !== 'reply-comet') return;
+  const animation = event.target
+    .getAnimations()
+    .find(item => item.animationName === event.animationName);
+  // A newly visible row joins the beat without resetting other rows.
+  if (animation) animation.startTime = 0;
 });
 new ResizeObserver(
   ([
@@ -1280,7 +1275,10 @@ function voiceIdle(view) {
 
 function expandVoice() {
   const session = voiceSession;
-  if (!session || voiceScreen.open) return;
+  if (!session || session.timer !== undefined || topicVoiceIntent) return;
+  text($('#voice-title'), title.textContent);
+  text($('#voice-engine'), $('#voice-dock-engine').textContent);
+  setVoiceScreenStatus(voiceStatus.textContent);
   const clock = $('#voice-time');
   function tick() {
     const elapsed = Math.floor((performance.now() - session.started) / 1000);
@@ -1288,16 +1286,28 @@ function expandVoice() {
     text(clock, `${minutes}:${String(elapsed % 60).padStart(2, '0')}`);
   }
   tick();
-  voiceScreen.showModal();
+  if (!voiceScreen.open) voiceScreen.showModal();
   session.timer = setInterval(tick, 1000);
-  session.wave = voiceWave($('#voice-wave'));
+  session.wave ??= voiceWave($('#voice-wave'));
   session.wave.update(voiceStatus.textContent, session.level);
 }
 
+function setVoiceScreenStatus(status) {
+  text($('#voice-state'), status);
+  voiceAction.toggleAttribute('data-interrupt', status === 'Speaking');
+}
+
+function setTopicVoicePending(pending) {
+  voiceScreen.toggleAttribute('data-pending', pending);
+  voiceCC.disabled = voiceScreenMute.disabled = pending;
+}
+
 function minimizeVoice(ending = false) {
+  if (topicVoiceIntent) return cancelTopicVoice();
   if (!voiceScreen.open) return;
   clearInterval(voiceSession.timer);
-  voiceSession.wave.stop();
+  delete voiceSession.timer;
+  voiceSession.wave?.stop();
   voiceSession.wave = null;
   voiceScreen.close();
   if (!ending) voiceExpand.focus({preventScroll: true});
@@ -1309,16 +1319,18 @@ function setVoiceMuted(muted) {
   voiceScreen.toggleAttribute('data-muted', muted);
 }
 
-function stopVoice() {
-  cancelTopicVoice();
+function stopVoice(keepTopicVoice = false) {
+  if (!keepTopicVoice) cancelTopicVoice();
   const view = voiceSession?.view ?? (choosingVoice && current);
   if (view && view === current && drafts.has(view.id))
     view.restoreDraftView = true;
   choosingVoice = false;
   const session = voiceSession;
   if (!session) return;
-  minimizeVoice(true);
-  text($('#voice-title'), '');
+  if (!keepTopicVoice) {
+    minimizeVoice(true);
+    text($('#voice-title'), '');
+  }
   text($('#voice-current'), '');
   text($('#voice-next'), '');
   voiceSession = undefined;
@@ -1339,13 +1351,19 @@ function finishVoice(message) {
     (voiceStart.disabled ? feed : voiceStart).focus({preventScroll: true});
 }
 
-function startVoiceCall(engine) {
+function startVoiceCall(engine, intent) {
   if (
     voiceStart.disabled ||
     voiceSession ||
+    topicVoiceIntent !== intent ||
     (engine === 'gpt-live' && connection?.gptLive !== true)
   )
     return;
+  if (intent) {
+    clearTimeout(intent.timer);
+    topicVoiceIntent = undefined;
+    setTopicVoicePending(false);
+  }
   rememberDraftView();
   choosingVoice = false;
   const session = (voiceSession = {
@@ -1354,15 +1372,13 @@ function startVoiceCall(engine) {
     fence: composerFence(current),
     started: performance.now(),
     level: 0,
+    wave: intent?.wave,
     plain: document.createElement('template'),
     subscription: execution(current)?.subscription
   });
   notices.delete(operationKey(current.id));
   setVoiceMuted(false);
-  const label = engine === 'hermes' ? 'Wings Voice' : 'GPT-Live';
-  text($('#voice-engine'), label);
-  text($('#voice-dock-engine'), label);
-  text($('#voice-title'), title.textContent);
+  text($('#voice-dock-engine'), engine === 'hermes' ? 'Wings Voice' : 'GPT-Live');
   voiceLevel.style.removeProperty('--voice-level');
   text(voiceStatus, 'Starting voice…');
   try {
@@ -1392,8 +1408,7 @@ function startVoiceCall(engine) {
       onStatus(status) {
         if (voiceSession !== session) return;
         text(voiceStatus, status);
-        text($('#voice-state'), status);
-        voiceAction.toggleAttribute('data-interrupt', status === 'Speaking');
+        if (!topicVoiceIntent) setVoiceScreenStatus(status);
         session.wave?.update(status, session.level);
       },
       onCaption(current, upcoming = '') {
@@ -1558,8 +1573,8 @@ function controls() {
     topics.get(topic?.id)?.historyTarget !== fence ||
     !voiceIdle(topic);
   hermesVoice.disabled = gptLive.disabled = voiceStart.disabled;
-  if (topicVoiceIntent && !canOpenTopicVoice(topicVoiceIntent))
-    topicVoiceIntent = undefined;
+  if (topicVoiceIntent?.view && !canOpenTopicVoice(topicVoiceIntent))
+    cancelTopicVoice();
   gptLive.hidden = connection?.gptLive !== true;
   $('#typed-entry').hidden = inVoice;
   voiceChoices.hidden = !choosingVoice;
@@ -1702,7 +1717,12 @@ function controls() {
   nameField.disabled = !ready || Boolean(creation);
   taskSubmit.disabled = nameField.disabled || !nameField.value.trim();
   $('#topics-empty').hidden = !registryKnown || topics.size > 0;
-  const retry = !ready && !suspended && (!navigator.onLine || !!failureStatus);
+  const recovery = ready
+    ? ''
+    : !navigator.onLine
+      ? 'Offline'
+      : failureStatus;
+  const retry = Boolean(recovery) && !suspended;
   if (registryKnown || suspended) {
     clearTimeout(topicsSkeletonTimer);
     topicsSkeletonTimer = undefined;
@@ -1716,22 +1736,17 @@ function controls() {
   $('#topics-rows-state').setAttribute('aria-busy', String(!ready));
   $('#topics-resume').hidden = !ready || !topicsNote;
   resume.hidden = !ready || !topic?.readFailed;
-  const recovery = !navigator.onLine
-    ? 'Offline. Reconnecting when back online…'
-    : failureStatus || 'Reconnecting…';
   topicsRetry.hidden = !retry || !!current;
   chatRetry.hidden = !retry || !current;
   topicsRetry.ariaDisabled = chatRetry.ariaDisabled = String(starting);
-  topicsStatus.classList.toggle('sr', !registryKnown && starting && !retry);
+  topicsStatus.classList.toggle('sr', !ready && !recovery);
   text(
     topicsStatus,
     ready
       ? topicsNote
       : current
         ? ''
-        : registryKnown || !starting || retry
-          ? recovery
-          : 'Connecting to Hermes…'
+        : recovery || (registryKnown || suspended ? '' : 'Connecting to Hermes…')
   );
   const label = !ready
     ? recovery
@@ -1762,7 +1777,7 @@ function controls() {
     $('#chat-status'),
     ready && photoConversion ? 'Preparing photos…' : label
   );
-  $('#chat-status').classList.toggle('sr', ready);
+  $('#chat-status').classList.toggle('sr', !recovery);
   $('#chat-status').hidden = Boolean(voiceSession);
   text(
     $('#background-status'),
@@ -2028,9 +2043,20 @@ $('#topic-filter-clear').onclick = () => {
 };
 
 const topicContacts = new Set();
+const topicVoiceVerificationMs = 2000;
 
 function cancelTopicVoice() {
-  topicPress = topicVoiceIntent = undefined;
+  const press = topicPress;
+  topicPress = undefined;
+  clearTimeout((topicVoiceIntent ?? press)?.timer);
+  if (topicVoiceIntent) {
+    topicVoiceIntent.wave?.stop();
+    topicVoiceIntent = undefined;
+    setTopicVoicePending(false);
+    voiceScreen.close();
+  } else if (press?.expanded && press.expanded === voiceSession) {
+    minimizeVoice(true);
+  }
 }
 
 function canHoldTopic() {
@@ -2049,24 +2075,33 @@ function canHoldTopic() {
   );
 }
 
-function overTopic(press, event) {
+function overTopic(press, {clientX: x, clientY: y}) {
+  if (Math.hypot(press.x - x, press.y - y) > 10) return false;
+  // While the modal is open, hit testing sees the dialog, not the inert row.
+  if (!voiceScreen.open)
+    return press.button.contains(document.elementFromPoint(x, y));
+  const {left, top, right, bottom} = press.button.getBoundingClientRect();
+  return x >= left && x < right && y >= top && y < bottom;
+}
+
+function ownsTopicPress(press) {
   return (
-    Math.hypot(press.x - event.clientX, press.y - event.clientY) <= 10 &&
-    press.button.contains(
-      document.elementFromPoint(event.clientX, event.clientY)
-    )
+    canHoldTopic() &&
+    current === press.from &&
+    location.hash === press.hash &&
+    connection === press.owner &&
+    topics.get(press.id)?.historyTarget === press.fence &&
+    topicButtons.get(press.id) === press.button
   );
 }
 
-function canOpenTopicVoice({view, owner, fence, until}) {
-  const listed = topics.get(view.id);
+function canOpenTopicVoice({id, view, owner, fence}) {
+  const listed = topics.get(id);
   return (
-    performance.now() < until &&
-    navigator.userActivation?.isActive !== false &&
+    view?.id === id &&
     connection === owner &&
     voiceRoute(view) &&
-    topicSettings.hidden &&
-    !view.dirty &&
+    canHoldTopic() &&
     listed?.historyTarget === fence &&
     !listed.running &&
     !view.snapshot?.busy &&
@@ -2079,22 +2114,61 @@ function canOpenTopicVoice({view, owner, fence, until}) {
 
 function openHeldTopicVoice(intent) {
   const {view, fence} = intent;
+  if (topicVoiceIntent !== intent) return;
   if (
     !canOpenTopicVoice(intent) ||
+    performance.now() >= intent.until ||
+    navigator.userActivation?.isActive === false ||
+    view.dirty ||
     !view.fresh ||
     view.snapshot?.fence !== fence ||
+    composerFence(view) !== fence ||
+    voiceStart.disabled ||
     !voiceIdle(view) ||
     (fence.startsWith('local-') &&
       (!view.snapshot.subscription ||
         execution(view)?.subscription !== view.snapshot.subscription))
   )
+    return cancelTopicVoice();
+  startVoiceCall('hermes', intent);
+}
+
+function previewTopicVoice(press) {
+  if (
+    topicPress !== press ||
+    !ownsTopicPress(press) ||
+    !overTopic(press, {clientX: press.x, clientY: press.y})
+  )
     return;
-  startVoiceCall('hermes');
+  if (voiceSession?.view?.id === press.id && ownsVoice(voiceSession)) {
+    press.expanded = voiceSession;
+  } else if (!press.fence || voiceScreen.open) return;
+
+  // Suppress the release click even if the gesture cancels after opening.
+  topicHoldClick = {button: press.button, pointer: press.pointer};
+  if (press.expanded) {
+    expandVoice();
+    return;
+  }
+  topicVoiceIntent = press;
+  // A different topic's minimized call must not capture behind this preview.
+  if (voiceSession || choosingVoice) {
+    stopVoice(true);
+    controls();
+  }
+  setVoiceMuted(false);
+  setTopicVoicePending(true);
+  text($('#voice-title'), topics.get(press.id).name);
+  text($('#voice-engine'), 'Wings Voice');
+  text($('#voice-time'), '00:00');
+  setVoiceScreenStatus('Release to start');
+  voiceScreen.showModal();
+  press.wave = voiceWave($('#voice-wave'));
 }
 
 document.addEventListener('pointerdown', event => {
   cancelTopicVoice();
-  topicHoldClick = undefined;
+  if (topicHoldClick?.pointer === event.pointerId) topicHoldClick = undefined;
   const overlapping = topicContacts.size > 0;
   if (event.pointerType !== 'mouse') topicContacts.add(event.pointerId);
   if (
@@ -2109,97 +2183,101 @@ document.addEventListener('pointerdown', event => {
   const button = event.target.closest?.('button[data-topic-id]');
   if (!topicRows.contains(button)) return;
   const id = button.dataset.topicId;
-  topicPress = {
+  rememberDraftView();
+  const press = (topicPress = {
     button,
     id,
     pointer: event.pointerId,
     x: event.clientX,
     y: event.clientY,
-    time: event.timeStamp,
+    from: current,
     owner: connection,
-    view: current,
     hash: location.hash,
     fence: topics.get(id)?.historyTarget
-  };
+  });
+  press.timer = setTimeout(() => previewTopicVoice(press), 350);
 }, true);
 document.addEventListener('pointermove', event => {
   if (
     topicPress?.pointer === event.pointerId &&
     (event.buttons !== 1 || !overTopic(topicPress, event))
   )
-    topicPress = undefined;
+    cancelTopicVoice();
 }, true);
 document.addEventListener('pointerleave', event => {
-  if (event.target === topicPress?.button) topicPress = undefined;
+  if (
+    topicPress?.pointer === event.pointerId &&
+    (event.target === document.documentElement ||
+      (!voiceScreen.open && event.target === topicPress.button))
+  )
+    cancelTopicVoice();
 }, true);
 for (const type of ['pointercancel', 'lostpointercapture']) {
   document.addEventListener(type, event => {
     if (type === 'pointercancel') topicContacts.delete(event.pointerId);
-    if (topicPress?.pointer === event.pointerId) topicPress = undefined;
+    if (topicPress?.pointer === event.pointerId) cancelTopicVoice();
   }, true);
 }
 document.addEventListener('pointerup', event => {
   topicContacts.delete(event.pointerId);
+  if (topicHoldClick?.pointer === event.pointerId)
+    Object.assign(topicHoldClick, {
+      x: event.clientX,
+      y: event.clientY,
+      time: event.timeStamp
+    });
   const press = topicPress;
   if (press?.pointer !== event.pointerId) return;
-  topicPress = undefined;
+  clearTimeout(press.timer);
+  const pending = topicVoiceIntent === press;
+  if (!pending && !press.expanded) {
+    topicPress = undefined;
+    return;
+  }
   if (
     !event.isTrusted ||
     event.button !== 0 ||
-    event.timeStamp - press.time < 500 ||
     !overTopic(press, event) ||
-    !canHoldTopic() ||
-    current !== press.view ||
-    location.hash !== press.hash ||
-    connection !== press.owner ||
-    topicButtons.get(press.id) !== press.button
+    !ownsTopicPress(press)
   )
-    return;
+    return cancelTopicVoice();
+  topicPress = undefined;
+  if (!pending) return;
 
-  topicHoldClick = {
-    button: press.button,
-    pointer: press.pointer,
-    x: event.clientX,
-    y: event.clientY,
-    time: event.timeStamp
-  };
+  press.until = performance.now() + topicVoiceVerificationMs;
+  press.timer = setTimeout(() => {
+    if (topicVoiceIntent === press) cancelTopicVoice();
+  }, topicVoiceVerificationMs);
+  setVoiceScreenStatus('Starting');
   pointerNavigation = true;
-  visit(press.id);
-  if (current?.id !== press.id || !voiceRoute(current)) return;
-  if (voiceSession?.view === current && ownsVoice(voiceSession)) {
-    expandVoice();
-    return;
-  }
-  if (!press.fence) return;
-  const intent = {
-    view: current,
-    owner: press.owner,
-    fence: press.fence,
-    until: performance.now() + 2000
-  };
-  if (current.fresh) openHeldTopicVoice(intent);
-  else if (press.owner.reading && canOpenTopicVoice(intent)) {
-    // Only this read can spend the gesture. A refresh or retry cannot inherit it.
-    topicVoiceIntent = {...intent, read: press.owner.reading};
-  }
+  visit(press.id, true);
+  if (topicVoiceIntent !== press) return;
+  press.view = current;
+  if (!canOpenTopicVoice(press)) return cancelTopicVoice();
+  if (press.view.fresh) return openHeldTopicVoice(press);
+  // Only this read can spend the gesture. A refresh or retry cannot inherit it.
+  const read = press.owner.reading;
+  if (!read || read.signal.aborted) return cancelTopicVoice();
+  press.read = read;
 }, true);
 document.addEventListener('click', event => {
   const held = topicHoldClick;
-  topicHoldClick = undefined;
+  if (held?.time !== undefined && event.timeStamp - held.time >= 500)
+    topicHoldClick = undefined;
   if (
-    held &&
-    event.timeStamp - held.time < 500 &&
+    topicHoldClick &&
+    event.detail > 0 &&
     (event.pointerId === held.pointer ||
-      (event.detail > 0 &&
+      (event.pointerId === undefined &&
         (held.button.contains(event.target) ||
-          (event.pointerId === undefined &&
-            Math.hypot(event.clientX - held.x, event.clientY - held.y) <= 10))))
+          Math.hypot(event.clientX - held.x, event.clientY - held.y) <= 10)))
   ) {
+    topicHoldClick = undefined;
     event.preventDefault();
     event.stopPropagation();
   } else cancelTopicVoice();
 }, true);
-topicRows.addEventListener('contextmenu', event => {
+document.addEventListener('contextmenu', event => {
   if (
     topicPress &&
     event.pointerId === topicPress.pointer &&
@@ -2207,12 +2285,24 @@ topicRows.addEventListener('contextmenu', event => {
   )
     event.preventDefault();
   else cancelTopicVoice();
-});
-for (const type of ['keydown', 'input', 'wheel', 'dragstart'])
+}, true);
+document.addEventListener('keydown', event => {
+  if (
+    voiceScreen.open &&
+    (topicVoiceIntent || topicPress?.expanded) &&
+    isPlainEscape(event)
+  )
+    event.preventDefault();
+  cancelTopicVoice();
+}, true);
+for (const type of ['input', 'wheel', 'dragstart'])
   document.addEventListener(type, cancelTopicVoice, {
     capture: true,
     passive: true
   });
+topicsPane.addEventListener('scroll', () => {
+  if (topicPress) cancelTopicVoice();
+}, {passive: true});
 window.addEventListener('blur', () => {
   topicContacts.clear();
   cancelTopicVoice();
@@ -2396,7 +2486,7 @@ topicRows.addEventListener('keydown', event => {
 
 function setTitle({name = '', emoji = ''} = {}) {
   text(title, name);
-  if (voiceSession) text($('#voice-title'), name);
+  if (voiceSession && !topicVoiceIntent) text($('#voice-title'), name);
   const compactEmoji = $('#compact-topic-emoji');
   renderTopicEmoji(compactEmoji, emoji, '');
   compactEmoji.hidden = !emoji;
@@ -2459,7 +2549,7 @@ function slideToTopics(update) {
   });
 }
 
-function showRoute(id, focus = false, scheduled, saved) {
+function showRoute(id, focus = false, scheduled, saved, heldVoice = false) {
   const topic = topics.get(id);
   if ((current?.id ?? null) === id) {
     if (current) {
@@ -2482,7 +2572,7 @@ function showRoute(id, focus = false, scheduled, saved) {
     }
     return;
   }
-  stopVoice();
+  stopVoice(heldVoice);
   cancelAttachmentWork();
   if (topic) cancelTopicsReturn();
   if (taskDialog.open) taskDialog.close();
@@ -2609,7 +2699,7 @@ function applyLocation(focus = false, navigated = false) {
     showTopicSettings();
   else closeTopicSettings(focus);
 }
-function visit(id) {
+function visit(id, heldVoice = false) {
   if (backPending || !topics.has(id)) return;
   const fromTopicSwitch = switchingTopic;
   setTopicSwitch(false);
@@ -2628,7 +2718,7 @@ function visit(id) {
     '',
     chatHash + encodeURIComponent(id)
   );
-  showRoute(id, true);
+  showRoute(id, !heldVoice, undefined, undefined, heldVoice);
   if (fromTopicSwitch) {
     if (draft.disabled) current.focusDraft = true;
     else draft.focus({preventScroll: true});
@@ -3256,15 +3346,13 @@ async function readCurrent(owner) {
           )
             draft.focus({preventScroll: true});
         }
-        if (topicVoiceIntent?.read === read) {
-          const intent = topicVoiceIntent;
-          topicVoiceIntent = undefined;
-          if (!signal.aborted) openHeldTopicVoice(intent);
-        }
+        if (!signal.aborted && topicVoiceIntent?.read === read)
+          openHeldTopicVoice(topicVoiceIntent);
         if (target.dirty) void readCurrent(owner);
       }
       scheduleHistory(owner);
     }
+    if (topicVoiceIntent?.read === read) cancelTopicVoice();
   }
 }
 

@@ -42,6 +42,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
   const secondRow = page
     .locator('#topic-rows button')
     .filter({hasText: 'Other conversation'});
+  const second = secondRow.locator('.running-mark');
   await unread.waitFor();
   const titleSpan = async row => {
     const {x, width} = await row.locator('.topic-copy').boundingBox();
@@ -79,6 +80,10 @@ await run('topic-running', async ({context, page, screenshot}) => {
   if (phone) await subject.click();
   await status(page, 'Ready');
   await begin();
+  if (!phone) {
+    assert.equal(await subject.getAttribute('aria-current'), 'true');
+    await indicator.waitFor();
+  }
 
   if (phone) await back();
   await other.click();
@@ -87,6 +92,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
   const otherUrl = page.url();
   if (phone) await back();
   await indicator.waitFor();
+  assert.equal(await second.isVisible(), false, 'The idle topic stays quiet');
   await page
     .getByRole('button', {
       name: /Fixture Matrix topic.*Hermes reply in progress.*unread.*Pinned/i
@@ -97,22 +103,39 @@ await run('topic-running', async ({context, page, screenshot}) => {
     idle,
     'Showing the indicator moves neither the title nor the other markers'
   );
-  const indicatorBox = await indicator.boundingBox();
-  const unreadBox = await unread.boundingBox();
-  assert.ok(
-    indicatorBox.x + indicatorBox.width < unreadBox.x,
-    'Unread is trailing on both layouts'
+  const {x, y, width} = await subject.boundingBox();
+  assert.deepEqual(
+    await indicator.boundingBox(),
+    {x, y, width, height: 2},
+    'The track spans the top edge of the topic row'
   );
-  const dots = indicator.locator('.typing-dots > span');
-  const animations = () =>
-    dots.evaluateAll(items =>
-      items.map(dot => getComputedStyle(dot).animationName)
-    );
   await page.emulateMedia({reducedMotion: 'no-preference'});
-  assert.deepEqual(await animations(), Array(3).fill('typing-bounce'));
-  await page.emulateMedia({reducedMotion: 'reduce'});
-  assert.deepEqual(await animations(), Array(3).fill('none'));
-  await page.emulateMedia({reducedMotion: 'no-preference'});
+  const sweep = indicator.locator('.topic-reply-sweep');
+  assert.notEqual(
+    await sweep.evaluate(el => getComputedStyle(el).backgroundImage),
+    'none'
+  );
+  const initialX = (await sweep.boundingBox()).x;
+  await eventually(async () => {
+    const {x} = await sweep.boundingBox();
+    return Math.abs(x - initialX) > 1;
+  }, 'The sweep moves horizontally along the row');
+  for (const media of [{reducedMotion: 'reduce'}, {forcedColors: 'active'}]) {
+    await page.emulateMedia({reducedMotion: 'no-preference', ...media});
+    assert.deepEqual(await indicator.boundingBox(), {x, y, width, height: 2});
+    const {paint, ink, animations} = await indicator.evaluate(el => {
+      const style = getComputedStyle(el);
+      return {
+        paint: style.backgroundColor,
+        ink: style.color,
+        animations: el.getAnimations({subtree: true}).length
+      };
+    });
+    assert.notEqual(paint, 'rgba(0, 0, 0, 0)');
+    assert.equal(paint, ink, 'The fallback is a solid accent line');
+    assert.equal(animations, 0);
+  }
+  await page.emulateMedia({reducedMotion: 'no-preference', forcedColors: null});
   await screenshot('working-with-unread-and-pin');
 
   if (phone) await other.click();
@@ -121,7 +144,6 @@ await run('topic-running', async ({context, page, screenshot}) => {
   await button(page, 'Send').click();
   await status(page, 'Receiving reply');
   if (phone) await back();
-  const second = secondRow.locator('.running-mark');
   await second.waitFor();
   assert.equal(
     await secondRow.locator('.unread-mark').isVisible(),
@@ -131,19 +153,11 @@ await run('topic-running', async ({context, page, screenshot}) => {
   await eventually(
     () =>
       page.evaluate(() => {
-        const groups = [
-          ...document.querySelectorAll(
-            '#topic-rows .running-mark:not([hidden]) .typing-dots'
-          )
-        ];
-        const times = groups.map(group =>
-          [...group.children].map(dot => dot.getAnimations()[0]?.currentTime)
-        );
-        return (
-          times.length === 2 &&
-          times[0].every(time => typeof time === 'number' && time > 0) &&
-          times.every(group => group.every((time, i) => time === times[0][i]))
-        );
+        const times = Array.from(
+          document.querySelectorAll('#topic-rows .topic-reply-sweep'),
+          el => el.getAnimations()[0]?.currentTime
+        ).filter(time => typeof time === 'number');
+        return times.length === 2 && times[0] > 0 && times[0] === times[1];
       }),
     'The later topic joins the first topic on the same beat'
   );
@@ -191,6 +205,8 @@ await run('topic-running', async ({context, page, screenshot}) => {
   return {
     draft: 'not running',
     switchedTopic: true,
+    progressTrack:
+      '2px at row top; synchronized sweep; static in reduced motion and forced colors',
     nameAndMarkersDoNotMove: true,
     reconnect: 'hidden offline; restored while running',
     backgroundCompletion: 'cleared while keeping unread and pinned',

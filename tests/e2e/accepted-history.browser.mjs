@@ -288,7 +288,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
 
   async function reconnect() {
     await context.setOffline(true);
-    await status(page, 'Offline. Reconnecting when back online…');
+    await status(page, 'Offline');
     await context.setOffline(false);
     await status(page, 'Ready');
   }
@@ -540,7 +540,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   );
 
   await context.setOffline(true);
-  await status(page, 'Offline. Reconnecting when back online…');
+  await status(page, 'Offline');
   assert.equal(await page.evaluate(() => navigator.onLine), false);
   assert.equal(await send.isEnabled(), false);
   await checkBlockedReturn(page);

@@ -482,7 +482,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.equal(reload.rows, 232);
   assert.match(await messages.last().textContent(), /New garden reply/);
   await context.setOffline(true);
-  await status(page, 'Offline. Reconnecting when back online…');
+  await status(page, 'Offline');
   assert.match(await messages.last().textContent(), /New garden reply/);
   frames.length = 0;
   await context.setOffline(false);
@@ -495,7 +495,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   // reported identity to exercise reconnect with the same topic and binding.
   for (const boundary of ['account', 'profile']) {
     await context.setOffline(true);
-    await status(page, 'Offline. Reconnecting when back online…');
+    await status(page, 'Offline');
     if (boundary === 'account')
       await page.route('**/api/auth/me', async route => {
         const response = await route.fetch();

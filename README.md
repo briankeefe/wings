@@ -135,7 +135,7 @@ Choose **Attach files → Photos** for the device’s image picker or **Attach f
 
 Open a topic over HTTPS (or localhost), choose **Start voice** and allow microphone access. **Wings Voice** starts transcribing after about 1.5 seconds of quiet, then sends the transcript to the topic automatically. If you resume speaking while transcription is pending, Wings Voice can resend the earlier audio together with your continuation to the speech-to-text provider and send one combined message to the topic. It uses the gateway’s [speech-to-text and text-to-speech providers](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/voice-mode.md), not the browser’s dictation service. Depending on your provider settings, recordings or reply text may leave the gateway and incur charges. The transcript stays in the topic like typed messages.
 
-For a shortcut, hold a topic row for half a second and release to open **Wings Voice** directly. It starts only if Wings can promptly verify the topic is idle. Holding the current topic again expands a minimized call without restarting it.
+For a shortcut, hold a topic row until **Wings Voice** appears, then release to start. The microphone stays off unless Wings verifies the topic is idle within two seconds of release. Holding the current topic expands a minimized call without restarting it. Holding another topic ends the current call.
 
 In the full-screen view, **CC** toggles captions. **Interrupt** stops playback immediately; speaking over a Wings Voice reply stops playback after it detects sustained speech. Neither cancels the work in Hermes. **Mute** pauses microphone input, not the reply.
 

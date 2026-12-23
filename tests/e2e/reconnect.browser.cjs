@@ -43,6 +43,8 @@ async function check(browser, device, options) {
     const visible = loc => loc.waitFor({state: 'visible'});
     const hidden = loc => loc.waitFor({state: 'hidden'});
     const status = page.locator('#topics-status');
+    const rows = page.locator('#topics-rows-state');
+    const retry = page.getByRole('button', {name: 'Retry', exact: true});
     const skeleton = page.locator('#topics-skeleton');
     const submit = page.getByRole('button', {name: 'Send', exact: true});
     const message = page.getByRole('textbox', {name: 'Message', exact: true});
@@ -54,15 +56,11 @@ async function check(browser, device, options) {
     };
     await page.goto(`${origin}/#/topics`);
     await visible(skeleton);
-    await page.getByText('Reconnecting…', {exact: true}).first().waitFor();
+    assert.equal(await status.textContent(), 'Connecting to Hermes…');
+    assert.equal(await retry.count(), 0);
     await screenshot('skeleton');
     const cold = authChecks;
-    await page.waitForFunction(
-      () =>
-        document
-          .querySelector('#topics-rows-state')
-          .getAttribute('aria-busy') === 'true'
-    );
+    assert.equal(await rows.getAttribute('aria-busy'), 'true');
     outage = false;
     await hidden(skeleton);
     assert.ok(
@@ -90,18 +88,17 @@ async function check(browser, device, options) {
     );
     await page.goto(`${origin}/#/topics`);
     await visible(row);
+    const rowTop = (await row.boundingBox()).y;
     outage = true;
     drop();
-    await visible(status.filter({hasText: 'Reconnecting'}));
-    await visible(row);
+    await visible(rows.and(page.locator('[aria-busy=true]')));
+    assert.equal(await status.textContent(), '');
+    assert.equal((await row.boundingBox()).y, rowTop);
     assert.equal(await skeleton.isVisible(), false);
-    assert.equal(
-      await page.getByRole('button', {name: 'Reconnect', exact: true}).count(),
-      0
-    );
+    assert.equal(await retry.count(), 0);
     await screenshot('reconnecting-topics');
     outage = false;
-    await hidden(status);
+    await visible(rows.and(page.locator('[aria-busy=false]')));
     await row.click();
     await page.waitForFunction(
       () => document.querySelector('#chat-status').textContent === 'Ready'
@@ -114,7 +111,8 @@ async function check(browser, device, options) {
     assert.equal(position, 80, 'Reconnect is exercised from older history');
     await message.fill('Keep this unsent draft.');
     await context.setOffline(true);
-    await visible(page.locator('#chat-status').filter({hasText: 'Offline'}));
+    await visible(page.locator('#chat-status').filter({hasText: /^Offline$/}));
+    await visible(retry);
     await visible(
       page
         .getByRole('article', {name: 'User', exact: true})
