@@ -442,6 +442,7 @@ let deleteIntent;
 let appModelView;
 let pickerOwner, photoConversion;
 let voiceSession, choosingVoice;
+let topicPress, topicHoldClick, topicVoiceIntent;
 
 function text(element, value) {
   if (element.textContent !== value) element.textContent = value;
@@ -1257,15 +1258,22 @@ function ownsVoice(session) {
   );
 }
 
+function voiceBlocked(id) {
+  const key = operationKey(id);
+  return (
+    operations.has(key) ||
+    stopRequested.has(key) ||
+    marker(id) ||
+    outbox.size >= outboxLimit
+  );
+}
+
 function voiceIdle(view) {
   return (
     voiceRoute(view) &&
     view.snapshot &&
     !view.snapshot?.partial &&
-    !operations.has(operationKey(view.id)) &&
-    !stopRequested.has(operationKey(view.id)) &&
-    !marker(view.id) &&
-    outbox.size < outboxLimit &&
+    !voiceBlocked(view.id) &&
     (execution(view)?.busy ?? view.snapshot?.busy) === false
   );
 }
@@ -1302,6 +1310,7 @@ function setVoiceMuted(muted) {
 }
 
 function stopVoice() {
+  cancelTopicVoice();
   const view = voiceSession?.view ?? (choosingVoice && current);
   if (view && view === current && drafts.has(view.id))
     view.restoreDraftView = true;
@@ -1549,6 +1558,8 @@ function controls() {
     topics.get(topic?.id)?.historyTarget !== fence ||
     !voiceIdle(topic);
   hermesVoice.disabled = gptLive.disabled = voiceStart.disabled;
+  if (topicVoiceIntent && !canOpenTopicVoice(topicVoiceIntent))
+    topicVoiceIntent = undefined;
   gptLive.hidden = connection?.gptLive !== true;
   $('#typed-entry').hidden = inVoice;
   voiceChoices.hidden = !choosingVoice;
@@ -2015,6 +2026,197 @@ $('#topic-filter-clear').onclick = () => {
   applyTopicFilter();
   topicFilterName.focus({preventScroll: true});
 };
+
+const topicContacts = new Set();
+
+function cancelTopicVoice() {
+  topicPress = topicVoiceIntent = undefined;
+}
+
+function canHoldTopic() {
+  return (
+    phase === 'ready' &&
+    navigator.onLine &&
+    !document.hidden &&
+    !app.inert &&
+    !settings.open &&
+    !taskDialog.open &&
+    topicSettings.hidden &&
+    workspace.hidden &&
+    !menu.matches(':popover-open') &&
+    !backPending &&
+    !topicsReturn
+  );
+}
+
+function overTopic(press, event) {
+  return (
+    Math.hypot(press.x - event.clientX, press.y - event.clientY) <= 10 &&
+    press.button.contains(
+      document.elementFromPoint(event.clientX, event.clientY)
+    )
+  );
+}
+
+function canOpenTopicVoice({view, owner, fence, until}) {
+  const listed = topics.get(view.id);
+  return (
+    performance.now() < until &&
+    navigator.userActivation?.isActive !== false &&
+    connection === owner &&
+    voiceRoute(view) &&
+    topicSettings.hidden &&
+    !view.dirty &&
+    listed?.historyTarget === fence &&
+    !listed.running &&
+    !view.snapshot?.busy &&
+    !owner.client.execution(view.id, fence)?.busy &&
+    !voiceBlocked(view.id) &&
+    !voiceSession &&
+    !choosingVoice
+  );
+}
+
+function openHeldTopicVoice(intent) {
+  const {view, fence} = intent;
+  if (
+    !canOpenTopicVoice(intent) ||
+    !view.fresh ||
+    view.snapshot?.fence !== fence ||
+    !voiceIdle(view) ||
+    (fence.startsWith('local-') &&
+      (!view.snapshot.subscription ||
+        execution(view)?.subscription !== view.snapshot.subscription))
+  )
+    return;
+  startVoiceCall('hermes');
+}
+
+document.addEventListener('pointerdown', event => {
+  cancelTopicVoice();
+  topicHoldClick = undefined;
+  const overlapping = topicContacts.size > 0;
+  if (event.pointerType !== 'mouse') topicContacts.add(event.pointerId);
+  if (
+    overlapping ||
+    !event.isTrusted ||
+    !event.isPrimary ||
+    event.buttons !== 1 ||
+    !['touch', 'pen', 'mouse'].includes(event.pointerType) ||
+    !canHoldTopic()
+  )
+    return;
+  const button = event.target.closest?.('button[data-topic-id]');
+  if (!topicRows.contains(button)) return;
+  const id = button.dataset.topicId;
+  topicPress = {
+    button,
+    id,
+    pointer: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp,
+    owner: connection,
+    view: current,
+    hash: location.hash,
+    fence: topics.get(id)?.historyTarget
+  };
+}, true);
+document.addEventListener('pointermove', event => {
+  if (
+    topicPress?.pointer === event.pointerId &&
+    (event.buttons !== 1 || !overTopic(topicPress, event))
+  )
+    topicPress = undefined;
+}, true);
+document.addEventListener('pointerleave', event => {
+  if (event.target === topicPress?.button) topicPress = undefined;
+}, true);
+for (const type of ['pointercancel', 'lostpointercapture']) {
+  document.addEventListener(type, event => {
+    if (type === 'pointercancel') topicContacts.delete(event.pointerId);
+    if (topicPress?.pointer === event.pointerId) topicPress = undefined;
+  }, true);
+}
+document.addEventListener('pointerup', event => {
+  topicContacts.delete(event.pointerId);
+  const press = topicPress;
+  if (press?.pointer !== event.pointerId) return;
+  topicPress = undefined;
+  if (
+    !event.isTrusted ||
+    event.button !== 0 ||
+    event.timeStamp - press.time < 500 ||
+    !overTopic(press, event) ||
+    !canHoldTopic() ||
+    current !== press.view ||
+    location.hash !== press.hash ||
+    connection !== press.owner ||
+    topicButtons.get(press.id) !== press.button
+  )
+    return;
+
+  topicHoldClick = {
+    button: press.button,
+    pointer: press.pointer,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp
+  };
+  pointerNavigation = true;
+  visit(press.id);
+  if (current?.id !== press.id || !voiceRoute(current)) return;
+  if (voiceSession?.view === current && ownsVoice(voiceSession)) {
+    expandVoice();
+    return;
+  }
+  if (!press.fence) return;
+  const intent = {
+    view: current,
+    owner: press.owner,
+    fence: press.fence,
+    until: performance.now() + 2000
+  };
+  if (current.fresh) openHeldTopicVoice(intent);
+  else if (press.owner.reading && canOpenTopicVoice(intent)) {
+    // Only this read can spend the gesture. A refresh or retry cannot inherit it.
+    topicVoiceIntent = {...intent, read: press.owner.reading};
+  }
+}, true);
+document.addEventListener('click', event => {
+  const held = topicHoldClick;
+  topicHoldClick = undefined;
+  if (
+    held &&
+    event.timeStamp - held.time < 500 &&
+    (event.pointerId === held.pointer ||
+      (event.detail > 0 &&
+        (held.button.contains(event.target) ||
+          (event.pointerId === undefined &&
+            Math.hypot(event.clientX - held.x, event.clientY - held.y) <= 10))))
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+  } else cancelTopicVoice();
+}, true);
+topicRows.addEventListener('contextmenu', event => {
+  if (
+    topicPress &&
+    event.pointerId === topicPress.pointer &&
+    (event.pointerType === 'touch' || event.pointerType === 'pen')
+  )
+    event.preventDefault();
+  else cancelTopicVoice();
+});
+for (const type of ['keydown', 'input', 'wheel', 'dragstart'])
+  document.addEventListener(type, cancelTopicVoice, {
+    capture: true,
+    passive: true
+  });
+window.addEventListener('blur', () => {
+  topicContacts.clear();
+  cancelTopicVoice();
+});
 
 function renderTopics() {
   const template = $('#topic-row');
@@ -3053,6 +3255,11 @@ async function readCurrent(owner) {
             document.activeElement === $('#feed')
           )
             draft.focus({preventScroll: true});
+        }
+        if (topicVoiceIntent?.read === read) {
+          const intent = topicVoiceIntent;
+          topicVoiceIntent = undefined;
+          if (!signal.aborted) openHeldTopicVoice(intent);
         }
         if (target.dirty) void readCurrent(owner);
       }
