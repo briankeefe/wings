@@ -26,7 +26,10 @@ async function checkTopicHoldVoice(page, normal, moved) {
     return pending;
   });
   const calls = () => mic.evaluate(pending => pending.calls);
-  async function hold(row, {moveBefore, pendingVoice, moveAfter} = {}) {
+  async function hold(
+    row,
+    {moveBefore, pendingVoice, moveAfter, extended} = {}
+  ) {
     await row.scrollIntoViewIfNeeded();
     const {x, y, width, height} = await row.boundingBox();
     const start = {x: Math.round(x + width / 2), y: Math.round(y + height / 2)};
@@ -36,15 +39,15 @@ async function checkTopicHoldVoice(page, normal, moved) {
         type,
         touchPoints: point ? [point] : []
       });
-    const move = () =>
-      touch ? input('touchMove', end) : page.mouse.move(end.x, end.y);
+    const move = ({x, y}) =>
+      touch ? input('touchMove', {x, y}) : page.mouse.move(x, y);
     if (touch) {
       await input('touchStart', start);
     } else {
       await page.mouse.move(start.x, start.y);
       await page.mouse.down();
     }
-    if (moveBefore) await move();
+    if (moveBefore) await move(end);
     if (pendingVoice) {
       await pendingVoice.getByText('Release to start', {exact: true}).waitFor({
         timeout: 1500
@@ -60,8 +63,20 @@ async function checkTopicHoldVoice(page, normal, moved) {
       assert.equal(await page.locator('#voice-screen').isVisible(), false);
     }
     assert.equal(await calls(), 0, 'Holding without release must not start the mic');
+    if (extended) {
+      await move({...start, x: start.x - (phone ? 14 : 3)});
+      assert.equal(
+        await pendingVoice
+          .getByText('Release to start', {exact: true})
+          .isVisible(),
+        true,
+        'A long hold with slight drift keeps the preview armed'
+      );
+      // Don't evaluate the page after waiting: Playwright can renew activation.
+      await delay(phone ? 2600 : 5250);
+    }
     if (moveAfter) {
-      await move();
+      await move(end);
       await pendingVoice.waitFor({state: 'hidden'});
     }
     if (touch) await input('touchEnd');
@@ -99,7 +114,7 @@ async function checkTopicHoldVoice(page, normal, moved) {
     state.stop = () => observer.disconnect();
     return state;
   });
-  await hold(row, {pendingVoice: voice});
+  await hold(row, {pendingVoice: voice, extended: true});
   await eventually(async () => (await calls()) === 1, 'Mic starts after release');
   assert.equal(await voice.isVisible(), true);
   for (const name of ['Mute', 'Captions'])
@@ -257,7 +272,7 @@ await run('keyboard', async ({page}) => {
       'Compact shortcuts and help are off; tap navigation and drafts are unchanged',
       'Touch return focuses Topics without outlining a row or changing scroll or unread state',
       'Keyboard and non-pointer Back restore the originating row',
-      'Long press previews Wings Voice before release; taps and canceled holds leave the mic off'
+      'Extended topic holds survive slight drift; taps and canceled holds leave the mic off'
     ];
   }
   const message = draft(page);
@@ -632,6 +647,6 @@ await run('keyboard', async ({page}) => {
     'Workspace help and native topic activation',
     'Escape from the composer, transcript, header and body; collapsed rail, cancel and preserved drafts',
     'Menu, dialog and search precedence; composer keys',
-    'Long press previews Wings Voice before release; clicks and canceled holds leave the mic off'
+    'Extended topic holds start voice only on release; clicks and canceled holds leave the mic off'
   ];
 });

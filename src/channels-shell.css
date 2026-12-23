@@ -111,9 +111,14 @@
   overflow: auto;
   text-align: center;
 }
-#voice-screen[open] {
+#voice-screen[open],
+#voice-screen[data-holding] {
   display: grid;
   grid-template-rows: auto auto auto minmax(3rem, 1fr) auto;
+}
+#voice-screen[data-holding] {
+  z-index: 1;
+  pointer-events: none;
 }
 .voice-screen-head,
 .voice-screen-actions {
@@ -633,6 +638,8 @@
 }
 #topic-rows .channel-item {
   -webkit-touch-callout: none;
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
 }
 
 .name-source:not([hidden]) {

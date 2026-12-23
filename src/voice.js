@@ -497,7 +497,7 @@ export function startVoice({
     context = new Audio();
     if (!context.audioWorklet)
       throw new Error('This browser does not support voice capture.');
-    // Both calls start in the tap's user activation, before any network or module await.
+    // Begin audio setup before any network or module await.
     const resume = context.resume();
     const capture = navigator.mediaDevices
       .getUserMedia({
