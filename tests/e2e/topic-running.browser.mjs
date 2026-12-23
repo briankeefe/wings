@@ -79,6 +79,32 @@ await run('topic-running', async ({context, page, screenshot}) => {
   );
   if (phone) await subject.click();
   await status(page, 'Ready');
+  await page.evaluate(() => {
+    const starts = new WeakMap();
+    const sweep = event =>
+      event.target.matches('.topic-reply-sweep') &&
+      event.target
+        .getAnimations()
+        .find(animation => animation.animationName === event.animationName);
+    window.sweepOffsets = [];
+    document.addEventListener(
+      'animationstart',
+      event => {
+        const animation = sweep(event);
+        if (animation) starts.set(animation, animation.startTime);
+      },
+      true
+    );
+    document.addEventListener('animationstart', event => {
+      const animation = sweep(event);
+      if (animation)
+        window.sweepOffsets.push(
+          animation.startTime +
+            animation.effect.getTiming().delay -
+            starts.get(animation)
+        );
+    });
+  });
   await begin();
   if (!phone) {
     assert.equal(await subject.getAttribute('aria-current'), 'true');
@@ -137,6 +163,10 @@ await run('topic-running', async ({context, page, screenshot}) => {
   }
   await page.emulateMedia({reducedMotion: 'no-preference', forcedColors: null});
   await screenshot('working-with-unread-and-pin');
+  const rowStart = () => sweep.evaluate(el => el.getAnimations()[0]?.startTime);
+  const firstStart = phone
+    ? null
+    : await eventually(rowStart, 'The first topic has a running sweep');
 
   if (phone) await other.click();
   await status(page, 'Ready');
@@ -153,13 +183,24 @@ await run('topic-running', async ({context, page, screenshot}) => {
   await eventually(
     () =>
       page.evaluate(() => {
-        const times = Array.from(
+        const sweeps = Array.from(
           document.querySelectorAll('#topic-rows .topic-reply-sweep'),
-          el => el.getAnimations()[0]?.currentTime
-        ).filter(time => typeof time === 'number');
-        return times.length === 2 && times[0] > 0 && times[0] === times[1];
+          el => el.getAnimations()[0]?.effect.getComputedTiming()
+        ).filter(Boolean);
+        return (
+          sweeps.length === 2 &&
+          sweeps.every(sweep => sweep.currentIteration >= 1) &&
+          Math.abs(sweeps[0].progress - sweeps[1].progress) < 0.001
+        );
       }),
     'The later topic joins the first topic on the same beat'
+  );
+  if (!phone)
+    assert.equal(await rowStart(), firstStart, 'The first sweep never resets');
+  const offsets = await page.evaluate(() => window.sweepOffsets);
+  assert.ok(
+    offsets.length >= 2 && offsets.every(offset => Math.abs(offset) < 0.01),
+    `Each sweep starts at its own left edge, including a later reply: ${offsets}`
   );
   await page.emulateMedia({reducedMotion: null});
   await release('release-tool');
@@ -206,7 +247,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
     draft: 'not running',
     switchedTopic: true,
     progressTrack:
-      '2px at row top; synchronized sweep; static in reduced motion and forced colors',
+      '2px at row top; left entry before synchronization; static in reduced motion and forced colors',
     nameAndMarkersDoNotMove: true,
     reconnect: 'hidden offline; restored while running',
     backgroundCompletion: 'cleared while keeping unread and pinned',

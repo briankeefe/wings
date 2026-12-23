@@ -93,13 +93,39 @@ const topicsStatus = $('#topics-status'),
   chatRetry = $('#chat-retry'),
   topicsSkeleton = $('#topics-skeleton');
 const skeletonRow = topicsSkeleton.firstElementChild;
-topicRows.addEventListener('animationstart', event => {
-  if (event.animationName !== 'reply-comet') return;
-  const animation = event.target
+topicRows.addEventListener('animationstart', ({animationName, target}) => {
+  if (animationName !== 'reply-comet') return;
+  const animation = target
     .getAnimations()
-    .find(item => item.animationName === event.animationName);
-  // A newly visible row joins the beat without resetting other rows.
-  if (animation) animation.startTime = 0;
+    .find(item => item.animationName === animationName);
+  const start = animation?.startTime;
+  if (start == null) return;
+  const peer = topicRows
+    .getAnimations({subtree: true})
+    .find(
+      item =>
+        item.animationName === animationName &&
+        item.startTime !== null &&
+        item.startTime < start
+    );
+  if (!peer) return;
+  // Enter from the left now, then join the shared loop at the boundary
+  // nearest one full pass away without changing any other row's clock.
+  const timing = animation.effect.getTiming();
+  const {duration} = timing;
+  const delay = start - peer.startTime;
+  const firstPass = duration * (1 + Math.round(delay / duration)) - delay;
+  animation.effect.updateTiming({
+    delay,
+    duration: firstPass,
+    iterations: 1,
+    fill: 'forwards'
+  });
+  animation.startTime = peer.startTime;
+  animation.finished.then(
+    () => animation.effect.updateTiming(timing),
+    () => {} // CSS cancels the sweep if the row goes idle or is hidden.
+  );
 });
 new ResizeObserver(
   ([
