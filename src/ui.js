@@ -36,6 +36,7 @@ import {
 } from './topic-cache.js';
 
 import {isQuotableReplyLine, renderReplyMarkdown} from './reply-markdown.mjs';
+import {SendDiagnostics, setupSendDiagnostics} from './send-diagnostics.js';
 import {fitPhoto} from './photo.js';
 import {startVoice} from './voice.js';
 import {voiceWave} from './voice-wave.js';
@@ -151,6 +152,11 @@ const taskSubmit = $('#topic-submit'),
   newTopic = $('#new-topic'),
   settings = $('#options');
 let cacheScope;
+const sendDiagnostics = new SendDiagnostics();
+const diagnosticsSettings = setupSendDiagnostics(
+  $('#send-diagnostics'),
+  sendDiagnostics
+);
 const accountEvents = new BroadcastChannel('channels.account');
 const topicSettings = $('#topic-settings'),
   openTopicSettings = $('#open-topic-settings'),
@@ -3425,6 +3431,17 @@ function turnDelivery(id, fence, turn) {
   )
     return delivery;
 }
+function diagnosticView(id) {
+  if (
+    current?.id === id &&
+    app.dataset.page === 'chat' &&
+    workspace.hidden &&
+    !settings.open &&
+    !document.hidden
+  )
+    return (current.diagnosticView ??= Symbol());
+}
+
 function renderTopicMessages(target, live, settlingCache, sent) {
   const {snapshot, id, turns} = target;
   const fence =
@@ -3634,7 +3651,29 @@ function renderTopicMessages(target, live, settlingCache, sent) {
       ? !snapshot?.messages.some(row => row.id === turn.final)
       : snapshot?.running)
   );
+  const timing = turn?.submissionId && sendDiagnostics.get(turn.submissionId);
+  const mounted =
+    timing?.renderView &&
+    timing.renderView === diagnosticView(id) &&
+    messages.find(
+      row =>
+        row.role === 'assistant' &&
+        !row.cached &&
+        row.text?.trim() &&
+        (row.id === turn.id ||
+          row.id === turn.final ||
+          row.replyFor === turn.submissionId)
+    );
   renderMessages(messages, live, sent, settlingCache, place);
+  if (
+    mounted &&
+    $(
+      `#thread article[data-id="${CSS.escape(String(mounted.id))}"] .reply-copy`
+    )?.textContent.trim()
+  ) {
+    timing.mark('rendered');
+    timing.renderView = undefined;
+  }
 }
 
 function paintLive(id) {
@@ -3815,15 +3854,22 @@ function invalidateAccount(clearDisk = true) {
   resumeExpected = undefined;
   const raw = readResumeKey();
   if (clearDisk || savedResume(raw)?.scope === cacheScope) replaceResume(raw);
+  const diagnosticsCleared = sendDiagnostics.use(undefined, clearDisk);
   const cleared =
     clearDisk &&
-    Promise.all([clearRecentHistory(), eraseDevice().catch(deviceUnavailable)]);
+    Promise.all([
+      clearRecentHistory(),
+      eraseDevice().catch(deviceUnavailable),
+      diagnosticsCleared
+    ]);
   clearPreviews();
   discardTabDrafts();
   clearAccount();
   return cleared;
 }
 function clearAccount() {
+  sendDiagnostics.use(undefined);
+  diagnosticsSettings.reset();
   stopVoice();
   cancelAttachmentWork();
   draftAccountEpoch++;
@@ -3976,6 +4022,7 @@ async function connect(manual = false) {
           refreshTopics();
         },
         onReply: paintLive,
+        diagnosticView,
         onDisconnect() {
           if (connection?.client === active) disconnected();
         }
@@ -4021,6 +4068,8 @@ async function connect(manual = false) {
     }
     topicsNote = '';
     phase = 'ready';
+    sendDiagnostics.use(cacheScope);
+    void diagnosticsSettings.refresh();
     void fetch('/api/audio/voice-live/status', {
       credentials: 'same-origin',
       cache: 'no-store',
@@ -4118,6 +4167,7 @@ document.addEventListener('visibilitychange', () => {
     refreshCurrent();
   } else {
     stopVoice();
+    if (current) delete current.diagnosticView;
     controls();
     saveResume();
   }
@@ -4820,6 +4870,7 @@ async function changeTopic(
 
 async function chatAction(action, voice) {
   if (!voice && (action === 'stop' ? stop : send).disabled) return;
+  const started = action === 'send' && !voice ? performance.now() : undefined;
   if (action === 'stop') stopVoice();
   const view = current;
   const {id, snapshot} = view;
@@ -4852,6 +4903,9 @@ async function chatAction(action, voice) {
     time: Date.now(),
     checks: 0
   };
+  const timing =
+    started !== undefined &&
+    sendDiagnostics.start(delivery.submissionId, started);
   if (voiceCall) {
     voiceCall.turn = delivery;
     voiceCall.cancel = () => {
@@ -4900,6 +4954,7 @@ async function chatAction(action, voice) {
       if (message.stagedImages.length) message.uploadedImages = [];
       delivery.message = message;
       renderTopicMessages(view, false, false, submissionId);
+      if (timing && diagnosticView(id)) timing.mark('optimistic');
       const notSent = () =>
         Object.assign(new Error('Send no longer current.'), {
           notSubmitted: true
@@ -4964,6 +5019,7 @@ async function chatAction(action, voice) {
         {
           guard: {canSubmit, signal: intent.signal},
           ack: ack.signal,
+          timing,
           voice: voice?.params,
           onInitialize(target) {
             if (!sameDraftAccount() || outbox.get(submissionId) !== delivery)
@@ -5079,6 +5135,7 @@ async function chatAction(action, voice) {
         stopRequested.add(key);
     }
   } catch (error) {
+    if (timing && !timing.dispatched) timing.finish('not-sent');
     if (
       delivery &&
       error?.notSubmitted === true &&
@@ -5823,6 +5880,7 @@ settings.addEventListener('cancel', event => {
 settings.addEventListener('close', () => {
   jobsPanel.open = false;
   if (settings.open) return;
+  diagnosticsSettings.reset();
   appModel.field.hidePopover();
   appModel.request = null;
   if (appModelView?.changed) showSettingsToast('Changes saved.', true);

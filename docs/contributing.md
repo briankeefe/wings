@@ -67,6 +67,8 @@ fixture measures time from the first delta to visible text and from the
 terminal frame to the next enabled Send, submits an explicit follow-up before
 history is released, and verifies that the saved reply reuses its mounted row.
 
+Use `--suite send-diagnostics` to measure controlled preparation, acknowledgement, first text and Chat rendering delays on stock Hermes on both layouts. It also checks early reply ordering, background and incomplete attempts, privacy, storage isolation and retention, and clearing saved timings.
+
 Use `--suite background-work` to check a real detached stock Hermes delegation and a real background terminal process, foreground priority, topic isolation, Send, Start fresh, reconnect, and completion on both layouts. Detached work alone shows its own status without lighting the Chat header or Topics row.
 
 Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to check JPEG and PNG previews, original download names and bytes, reload, and Files Jump through authenticated stock receipts. A steered turn exercises two attachments on a receipt that identifies the committed reply without proving the whole turn. The suite also checks ordinary links and file downloads, and that Markdown images, scratch paths, and Desktop preview directives don't become attachments.

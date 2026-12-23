@@ -56,6 +56,7 @@ SUITES += (
     'topic-filter',
     'draft-continuity',
     'topic-instructions',
+    'send-diagnostics',
 )
 
 
@@ -503,6 +504,21 @@ for path, colors in zip(sys.argv[1:], (
                         return
                     release_reply.clear()
                     reply = 'The survey reply is ready.'
+                if (
+                    suite == 'send-diagnostics'
+                    and 'Hold diagnostic reply:' in last_user
+                ):
+                    if not release_reply.wait(25):
+                        self.send_error(
+                            504, 'Browser did not release the diagnostic reply'
+                        )
+                        return
+                    release_reply.clear()
+                if (
+                    suite == 'send-diagnostics'
+                    and 'Directive-only timing fixture' in last_user
+                ):
+                    reply = 'MEDIA:/private/fixture-send-diagnostics.png'
                 base = {'id': 'fixture-reply', 'created': 1, 'model': 'fixture-model'}
                 message = {'role': 'assistant', 'content': reply}
                 finish_reason = 'stop'

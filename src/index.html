@@ -1215,6 +1215,32 @@
               ></button>
               <p id="notification-status" role="status"></p>
             </section>
+            <section class="settings-row" aria-labelledby="diagnostics-title">
+              <div>
+                <h3 id="diagnostics-title">Diagnostics</h3>
+                <p
+                  >Send timings stay in this browser. No message content or
+                  analytics.</p
+                >
+              </div>
+              <div>
+                <details id="send-diagnostics">
+                  <summary>View send timings</summary>
+                  <p id="send-diagnostics-status" role="status"></p>
+                  <div id="send-diagnostics-report"></div>
+                  <button type="button" id="clear-send-timings" hidden
+                    >Clear send timings</button
+                  >
+                  <div id="confirm-clear-send-timings" hidden>
+                    <p>Delete all saved send timings from this browser?</p>
+                    <button type="button" data-action="clear"
+                      >Clear timings</button
+                    >
+                    <button type="button" data-action="cancel">Cancel</button>
+                  </div>
+                </details>
+              </div>
+            </section>
             <section class="settings-row">
               <div
                 ><h3>Scheduled jobs</h3
