@@ -45,7 +45,9 @@ python3 -B tests/e2e/run.py /tmp/channels-e2e-hermes --artifacts "$(mktemp -d)/r
 
 Use the stock revision pinned in `tests/e2e/run.py`. If Chromium can't start because of missing system libraries, install the ones Playwright reports. Use `--suite native-timeline` (or another name from `tests/e2e/run.py --help`) and `--device phone|desktop` to limit the run.
 
-For changes to the Chat reply comet, run `native-timeline` on phone and desktop. It measures horizontal motion along the header divider, compares idle and active control positions, and checks that reduced motion leaves a steady accent line. Run `active-steering` for continuity through Steer, live tools, and history refresh, plus recovery after a failed read. `topic-running` checks the separate Topics row dots, and `accepted-history` distinguishes Send intake from a confirmed reply.
+For changes to the Chat reply comet, run `native-timeline` on phone and desktop. It measures horizontal motion along the header divider, compares idle and active control positions, and checks that reduced motion leaves a steady accent line. Run `active-steering` for continuity through Steer, live tools, and history refresh, plus recovery after a failed read. `accepted-history` distinguishes Send intake from a confirmed reply.
+
+For changes to Topics reply progress, run `--suite topic-running` on phone and desktop. It checks the 2px top-edge track, synchronized horizontal motion across independently running rows, and a steady line in reduced motion and forced colors. It also checks stable title, unread and pin positions, isolation, reconnect, completion, and Stop.
 
 For voice changes, also run `node --test tests/voice.test.mjs` and `PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_voice_proxy.py` with the stock Python environment. Exercise **Start voice** over HTTPS or localhost with microphone permission and working speech providers in a disposable profile. Check one submission per utterance, interruption during playback, mute, permission denial, and leaving Chat while transcription is pending. Keep an unsent draft in the topic and verify it survives. Check that an API key alone never offers GPT-Live. A local WebRTC peer can exercise the subscription wire format; it cannot establish an account’s voice entitlement or verify provider audio quality.
 
@@ -126,7 +128,7 @@ outbox slots without opening or acknowledging those topics.
 
 Use `--suite topic-filter` to check local topic and recent-message matches on phone and desktop. It checks pin order and unread status, zero requests while filtering, offline names, clear and Escape restoration, draft isolation, fit at 320 CSS px, and jumping only after the exact result is verified, including a second client starting fresh.
 
-For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve the status slots even when neither indicator is visible.
+For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve trailing space for unread; the reply progress track uses no layout space.
 
 On Linux x86-64, if Playwright downloads Chromium but stalls extracting it, unpack the pinned [Chrome Headless Shell archive](https://cdn.playwright.dev/builds/cft/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip) with `unzip -o <archive> -d "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217"` and rerun the Python command.
 

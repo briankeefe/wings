@@ -11,6 +11,8 @@ await run('topic-loading', async ({context, page, screenshot}) => {
   let hold = true;
   let drop;
   let rejectChat = false;
+  let firstChatAttempt;
+  let failFirstChatAttempt;
   let dropped = 0;
   let submissions = 0;
   const retry = button(page, 'Retry');
@@ -18,11 +20,15 @@ await run('topic-loading', async ({context, page, screenshot}) => {
     const upstream = socket.connectToServer();
     const listing = new Set();
     drop = () => socket.close();
-    socket.onMessage(message => {
+    socket.onMessage(async message => {
       const frame = JSON.parse(message);
       if (frame.method === 'prompt.submit') submissions++;
       if (rejectChat && frame.method === 'runtime.describe') {
         dropped++;
+        if (dropped === 1) {
+          firstChatAttempt.resolve();
+          await failFirstChatAttempt.promise;
+        }
         return socket.close();
       }
       if (frame.method === 'topic.list') listing.add(frame.id);
@@ -91,14 +97,16 @@ await run('topic-loading', async ({context, page, screenshot}) => {
   gate = Promise.withResolvers();
   listingHeld = Promise.withResolvers();
   await drop();
-  await status.filter({hasText: 'Reconnecting…'}).waitFor();
   await listingHeld.promise;
+  assert.equal(await page.locator('#topics-status').textContent(), '');
+  assert.equal(await retry.count(), 0);
   await screenshot('reconnecting');
   assert.equal(await fixture.isVisible(), true);
+  assert.equal((await fixture.boundingBox()).y, slow.top);
   assert.equal(await skeleton.isVisible(), false);
   assert.equal(await rows.getAttribute('aria-busy'), 'true');
   gate.resolve();
-  await status.waitFor({state: 'hidden'});
+  await rows.and(page.locator('[aria-busy=false]')).waitFor();
   await fixture.click();
   await chatStatus(page, 'Ready');
   await draft(page).fill('Check the connection.');
@@ -107,13 +115,23 @@ await run('topic-loading', async ({context, page, screenshot}) => {
   await reply.waitFor();
   await chatStatus(page, 'Ready');
   await draft(page).fill('Keep this unsent.');
+  const feed = page.getByRole('region', {name: 'Message history'});
+  const feedHeight = (await feed.boundingBox()).height;
   await context.setOffline(true);
-  await chatStatus(page, 'Offline. Reconnecting when back online…');
+  await chatStatus(page, 'Offline');
   await retry.waitFor();
   assert.equal(await button(page, 'Send').isEnabled(), false);
   await screenshot('offline');
   rejectChat = true;
+  firstChatAttempt = Promise.withResolvers();
+  failFirstChatAttempt = Promise.withResolvers();
   await context.setOffline(false);
+  await firstChatAttempt.promise;
+  await chatStatus(page, '');
+  assert.equal(await retry.count(), 0);
+  assert.equal((await feed.boundingBox()).height, feedHeight);
+  assert.equal(await reply.isVisible(), true);
+  failFirstChatAttempt.resolve();
   await chatStatus(page, 'Couldn’t connect to chat. Retrying…');
   assert.equal(
     dropped,
@@ -159,9 +177,9 @@ await run('topic-loading', async ({context, page, screenshot}) => {
     return route.continue();
   });
   await page.reload();
-  await status.filter({hasText: 'Reconnecting…'}).waitFor();
+  assert.equal(await status.textContent(), 'Connecting to Hermes…');
   assert.equal(await retry.count(), 0);
-  await page.clock.runFor(1001);
+  await page.clock.resume();
   await retry.waitFor();
   assert.equal(checks, 2);
   assert.equal(
@@ -193,8 +211,8 @@ await run('topic-loading', async ({context, page, screenshot}) => {
   assert.equal(await retry.count(), 0);
   await context.clearCookies();
   await drop();
-  await status.filter({hasText: 'Reconnecting…'}).waitFor();
-  await page.clock.runFor(1001);
+  await rows.and(page.locator('[aria-busy=true]')).waitFor();
+  assert.equal(await page.locator('#topics-status').textContent(), '');
   await page.waitForURL(`${origin}/login?**`);
   return {
     slowPlaceholderRows: slow.count,

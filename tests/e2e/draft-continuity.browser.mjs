@@ -595,7 +595,7 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     await button(page, 'Steer').click();
     assert.ok(await message.evaluate(el => el.readOnly));
     await context.setOffline(true);
-    await status(page, 'Offline. Reconnecting when back online…');
+    await status(page, 'Offline');
   });
   await eventually(
     () => message.evaluate(el => !el.readOnly),

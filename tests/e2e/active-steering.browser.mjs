@@ -223,7 +223,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
     'Confirmed Steer keeps the comet'
   );
   await context.setOffline(true);
-  await status(page, 'Offline. Reconnecting when back online…');
+  await status(page, 'Offline');
   assert.equal(await comet.isVisible(), false);
   await context.setOffline(false);
   await status(page, 'Receiving reply');

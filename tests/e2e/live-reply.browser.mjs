@@ -65,7 +65,7 @@ await run('live-reply', async ({context, page, screenshot}) => {
 
   await context.setOffline(true);
   await socket();
-  await status(page, 'Offline. Reconnecting when back online…');
+  await status(page, 'Offline');
   assert.equal(await comet.isVisible(), false);
   assert.equal(await assistant(first).count(), 1);
   await release(1);

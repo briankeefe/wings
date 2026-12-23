@@ -195,8 +195,17 @@
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
-#voice-screen[data-muted]:not(:has([data-interrupt])) #voice-state {
+#voice-screen[data-muted]:not([data-pending], :has([data-interrupt])) #voice-state {
   color: light-dark(oklch(42% 0.09 71), oklch(85% 0.095 80));
+}
+#voice-screen[data-pending] #voice-state {
+  color: var(--muted);
+}
+#voice-screen[data-pending] :is(#voice-cc, #voice-screen-mute):disabled {
+  opacity: 0.5;
+}
+#voice-screen[data-pending] #voice-captions {
+  visibility: hidden;
 }
 #voice-captions {
   grid-row: 4;

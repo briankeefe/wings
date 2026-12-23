@@ -243,7 +243,7 @@ await run('instant-resume', async ({context, page, screenshot}) => {
     window.retainedRow = document.querySelector('#thread article');
   });
   await context.setOffline(true);
-  await status(reopened, 'Offline. Reconnecting when back online…');
+  await status(reopened, 'Offline');
   assert.equal(await reopened.evaluate(() => retainedRow.isConnected), true);
   await context.setOffline(false);
   await status(reopened, 'Ready');
