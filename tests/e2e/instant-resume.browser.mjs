@@ -186,6 +186,14 @@ await run('instant-resume', async ({context, page, screenshot}) => {
     await tab.goto(`${origin}${path}`);
     return tab;
   };
+  const closeLaunchedChat = async tab => {
+    if (process.argv[2] !== 'phone') return;
+    // Chromium sends the same native close request for Escape and Android Back.
+    await tab.keyboard.press('Escape');
+    await tab.waitForURL(pathToTopics);
+    await garden(tab).waitFor();
+    assert.equal((await saved(tab)).id, null);
+  };
   gate = {
     binding: Promise.withResolvers(),
     transcript: Promise.withResolvers()
@@ -338,6 +346,7 @@ await run('instant-resume', async ({context, page, screenshot}) => {
     0,
     'A chat bookmark opens at latest'
   );
+  await closeLaunchedChat(direct);
   await direct.close();
 
   const peer = await open(`/${new URL(otherBookmark).hash}`);
@@ -441,6 +450,7 @@ await run('instant-resume', async ({context, page, screenshot}) => {
     -7,
     'Auth and listing release the saved place'
   );
+  await closeLaunchedChat(guarded);
   await guarded.close();
 
   const blocked = await context.newPage();
