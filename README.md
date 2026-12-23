@@ -133,9 +133,9 @@ Choose **Attach files → Photos** for the device’s image picker or **Attach f
 
 ## Voice conversations
 
-Open a topic over HTTPS (or localhost), choose **Start voice** and allow microphone access. **Hermes Voice** sends each spoken turn to the topic automatically after a pause. It uses the gateway’s [speech-to-text and text-to-speech providers](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/voice-mode.md), not the browser’s dictation service. Depending on your provider settings, recordings or reply text may leave the gateway and incur charges. The transcript stays in the topic like typed messages.
+Open a topic over HTTPS (or localhost), choose **Start voice** and allow microphone access. **Hermes Voice** starts transcribing after about 1.5 seconds of quiet, then sends the transcript to the topic automatically. If you resume speaking while transcription is pending, Hermes Voice can resend the earlier audio together with your continuation to the speech-to-text provider and send one combined message to the topic. It uses the gateway’s [speech-to-text and text-to-speech providers](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/voice-mode.md), not the browser’s dictation service. Depending on your provider settings, recordings or reply text may leave the gateway and incur charges. The transcript stays in the topic like typed messages.
 
-In the full-screen view, **CC** toggles captions. Speak over a reply or choose **Interrupt** to stop playback without cancelling the work in Hermes. **Mute** pauses microphone input, not the reply.
+In the full-screen view, **CC** toggles captions. **Interrupt** stops playback immediately; speaking over a Hermes Voice reply stops playback after it detects sustained speech. Neither cancels the work in Hermes. **Mute** pauses microphone input, not the reply.
 
 Use the down arrow or Escape to return to Chat during the call. Select the voice status in the composer to expand it again. **End** returns to your draft. Voice never sends your typed text, quote or attachments. Switching topics, hiding the tab or going offline ends the session.
 
