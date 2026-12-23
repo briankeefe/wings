@@ -221,6 +221,7 @@ body:has(dialog[open]) #reply-comet,
   #reply-comet,
   .running-mark {
     background: color-mix(in oklch, currentColor 20%, transparent);
+    animation: comet-enter 180ms ease-out;
   }
   #reply-comet::after {
     content: '';
@@ -230,23 +231,29 @@ body:has(dialog[open]) #reply-comet,
     position: absolute;
     inset-block: 0;
     left: 0;
-    width: 200%;
-    background: repeating-linear-gradient(
+    width: 100%;
+    background: linear-gradient(
       90deg,
-      transparent 0% 29%,
-      currentColor 45%,
-      color-mix(in oklch, currentColor 40%, var(--heading)) 48.5%,
-      transparent 50%
+      transparent 58%,
+      currentColor 90%,
+      color-mix(in oklch, currentColor 40%, var(--heading)) 97%,
+      transparent
     );
-    animation: reply-comet 2.2s linear -1.25s infinite;
+    animation: reply-comet 2.2s linear infinite;
+  }
+}
+@keyframes comet-enter {
+  from {
+    opacity: 0;
   }
 }
 @keyframes reply-comet {
   from {
-    transform: translateX(-50%);
+    transform: translateX(-100%);
   }
   to {
-    transform: translateX(0);
+    /* Clear the entire 42% trail before restarting at the left edge. */
+    transform: translateX(42%);
   }
 }
 @media (forced-colors: active) {
