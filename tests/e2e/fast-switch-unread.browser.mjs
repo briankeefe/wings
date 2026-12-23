@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
 import {
   button,
   createTopic,
@@ -11,6 +12,8 @@ import {
 
 await run('fast-switch-unread', async ({page, screenshot}) => {
   const phone = process.argv[2] === 'phone';
+  const baseline = process.env.CHANNELS_UNREAD_BASELINE === '1';
+  const timingEvidence = [];
   const row = name =>
     page.getByRole('button', {name: new RegExp(`^${name}\\b`)});
   const open = async name => {
@@ -23,9 +26,12 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
       method: 'POST'
     });
     assert.ok(result.ok, path);
+    if (path === 'publish') holdUnread = false;
     return result.status === 204 ? undefined : result.json();
   };
   let holdAck, sendId, session, releaseAck, listedUnread;
+  let holdUnread = false;
+  const completed = new Map();
   const reads = [];
   const unlistedReads = [];
   const prefetches = [];
@@ -51,7 +57,21 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
       const survey = frame.result?.topics?.find(
         topic => topic.title === 'Survey'
       );
-      if (survey) listedUnread = survey.unread;
+      if (frame.params?.type === 'message.complete') {
+        completed.set(frame.params.session_id, {
+          at: Date.now(),
+          final: frame.params.payload?.persisted_turn?.final_assistant_row_id
+        });
+      }
+      if (survey) {
+        if (holdUnread) {
+          survey.unread = null;
+          survey.unread_count = 0;
+          survey.unread_events = [];
+          raw = JSON.stringify(frame);
+        }
+        listedUnread = survey.unread;
+      }
       if (holdAck && frame.id === sendId) {
         holdAck = false;
         releaseAck = () => browser.send(raw);
@@ -61,6 +81,8 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   await createTopic(page, 'Other topic');
   await createTopic(page, 'Survey');
   const badge = row('Survey').locator('.unread-mark');
+  const comet = row('Survey').locator('.running-mark');
+  const count = n => badge.getByText(`${n} unread`, {exact: true});
   const reply = page.getByText('The survey reply is ready.', {exact: true});
   let prior = [];
   const settle = async count => {
@@ -90,18 +112,45 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     assert.equal(await badge.isVisible(), false);
     const projected = () => prefetches.filter(id => id === session).length;
     const transcriptRequests = projected();
+    await comet.waitFor();
+    completed.delete(session);
+    const idle = comet.waitFor({state: 'hidden'}).then(() => Date.now());
+    const painted = badge.waitFor().then(() => Date.now());
+    void painted.catch(() => {});
     const events = await settle(prior.length + 1);
-    assert.equal(await badge.isVisible(), false, 'Saved but not yet published');
-    await screenshot(`${timing}-before-publish`);
-    assert.deepEqual(await rpc('publish'), events);
-    await badge.waitFor();
-    assert.equal(await badge.locator('.unread-count').innerText(), '1');
+    const saved = Date.now();
+    const cometOff = await idle;
+    const terminal = completed.get(session);
+    assert.equal(`reply:${terminal?.final}`, events[0], 'Stock terminal names the readable row');
+    if (baseline) {
+      await delay(2000);
+      assert.equal(await badge.isVisible(), false, 'Readable but still not published');
+      await screenshot(`${timing}-before-publish`);
+      assert.deepEqual(await rpc('publish'), events);
+    }
+    const paintedAt = await painted;
+    timingEvidence.push({
+      scenario: timing,
+      terminalToCometOffMs: cometOff - terminal.at,
+      terminalToBubbleMs: paintedAt - terminal.at,
+      savedProjectionProbeToBubbleMs: paintedAt - saved
+    });
+    if (!baseline) {
+      assert.ok(paintedAt - terminal.at < 1000, 'Live badge precedes the deferred projection');
+      assert.deepEqual(await rpc('publish'), events);
+    }
+    await count(1).waitFor({state: 'attached'});
+    if (!baseline) {
+      const {width, height} = await badge.boundingBox();
+      assert.equal(width, height);
+      assert.ok(width <= 12, 'The unread mark is a small bubble');
+    }
     assert.deepEqual(reads, prior);
     await eventually(
       () => projected() > transcriptRequests,
       'Unread background history was prefetched'
     );
-    assert.equal(await badge.locator('.unread-count').innerText(), '1');
+    await count(1).waitFor({state: 'attached'});
     assert.deepEqual(reads, prior);
     await screenshot(`${timing}-after-publish`);
     await row('Survey').click();
@@ -119,6 +168,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     if (phone) await row('Survey').click();
     await status(page, 'Ready');
   }
+  if (baseline) return timingEvidence;
   const feed = page.locator('#feed');
   const assistants = page.locator('#thread article').filter({has: reply});
   const twoFrames = () =>
@@ -197,6 +247,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     );
   };
 
+  holdUnread = true;
   await send('Prepare the survey before a long follow-up.');
   const beforeFollowup = await settle(prior.length + 1);
   const seen = await seeSavedReply();
@@ -211,6 +262,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   assert.equal(await position(seen), 'above');
   await screenshot('seen-followup-after-publication');
 
+  holdUnread = true;
   const beforeSwitch = await settle(prior.length + 1);
   await seeSavedReply({scroll: true});
   await open('Other topic');
@@ -220,6 +272,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   await flashes.dispose();
   await open('Survey');
   for (const location of ['below', 'search', 'files', 'menu', 'above']) {
+    holdUnread = true;
     const offscreen = location === 'below' || location === 'above';
     await send(
       `Prepare the survey (${location}).${offscreen ? `\n${long}` : ''}`
@@ -286,10 +339,11 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   assert.deepEqual(await rpc('publish'), events);
   await page.goto(`${origin}/#/topics`);
   await badge.waitFor();
-  assert.equal(await badge.locator('.unread-count').innerText(), '1');
+  await count(1).waitFor({state: 'attached'});
   assert.deepEqual(reads, prior);
   assert.deepEqual(unlistedReads, []);
   return [
+    ...timingEvidence,
     'before and after acknowledgement: switch, settle, project, prefetch, and exact read',
     'late publication stays badge-free after a long follow-up and after switching topics',
     'a subsequent unseen reply stays unread until revealed, including above/below the viewport, Search, Files and menus',

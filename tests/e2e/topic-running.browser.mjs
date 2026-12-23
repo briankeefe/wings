@@ -16,7 +16,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
     .filter({hasText: 'Fixture Matrix topic'});
   const indicator = subject.locator('.running-mark');
   const pinned = subject.locator('.pin-mark');
-  const unread = subject.locator('.unread-count');
+  const unread = subject.locator('.unread-mark');
   const other = button(page, 'Other conversation');
   const back = () => button(page, 'Back to Topics').click();
   const actions = () => button(page, 'Topic actions').click();

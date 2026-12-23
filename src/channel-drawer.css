@@ -120,7 +120,6 @@
 }
 #topic-rows .channel-item {
   --status-inset: max(8px, env(safe-area-inset-right));
-  --unread-badge-size: 1.125rem;
   position: relative;
   padding-inline-end: calc(var(--status-inset) + 20px);
 }
@@ -131,26 +130,20 @@
   display: none;
 }
 .unread-mark {
-  display: flex;
   position: absolute;
-  inset-inline-end: var(--status-inset);
+  inset-inline-end: calc(var(--status-inset) + 4px);
   inset-block-start: 50%;
   translate: 0 -50%;
-}
-.unread-count {
-  display: grid;
-  place-items: center;
-  inline-size: var(--unread-badge-size);
-  block-size: var(--unread-badge-size);
+  inline-size: 10px;
+  block-size: 10px;
   border-radius: 50%;
   background: var(--accent);
-  color: var(--on-accent);
-  font: 700 0.6875rem/1 var(--sans);
 }
-.unread-count:empty {
-  inline-size: 8px;
-  block-size: 8px;
-  margin-inline: calc((var(--unread-badge-size) - 8px) / 2);
+@media (forced-colors: active) {
+  .unread-mark {
+    background: ButtonText;
+    forced-color-adjust: none;
+  }
 }
 #topics-status,
 #topic-filter-status,

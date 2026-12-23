@@ -17,6 +17,7 @@ import {
   readingPlace,
   renderMessages,
   revealScheduled,
+  revealUnread,
   searchPattern,
   setWorkspaceTopicName,
   watchRead
@@ -1915,11 +1916,8 @@ function controls() {
 }
 
 function updateCurrentRow() {
-  const topic = current?.topic;
-  text(
-    $('#latest-unread'),
-    visibleUnread(topic) ? `${topic.unreadCount} unread` : ''
-  );
+  const count = visibleUnreadCount(current?.topic);
+  text($('#latest-unread'), count ? `${count} unread` : '');
   for (const [id, button] of topicButtons) {
     if (current?.id === id) button.setAttribute('aria-current', 'true');
     else button.removeAttribute('aria-current');
@@ -1951,7 +1949,7 @@ function openRecentMessage(id, entry, row) {
   }
   const alreadyOpen = current?.id === id;
   stopVoice();
-  visit(id);
+  visit(id, false, false);
   current.recentJump = {target: entry.target, row};
   current.messageUnavailable = false;
   if (alreadyOpen) refreshCurrent();
@@ -2379,16 +2377,9 @@ function renderTopics() {
       !topic.running || Boolean(topicsNote);
     button.querySelector('.pin-mark').hidden = !topic.pinned;
     const badge = button.querySelector('.unread-mark');
-    const count = topic.unreadCount;
-    const unread = visibleUnread(topic);
-    badge.hidden = !unread;
-    if (unread) {
-      text(
-        badge.querySelector('.unread-count'),
-        count > 0 && count <= 9 ? String(count) : ''
-      );
-      text(badge.querySelector('.sr'), count ? `${count} unread` : 'Unread');
-    }
+    const count = visibleUnreadCount(topic);
+    badge.hidden = !count;
+    if (count) text(badge.querySelector('.sr'), `${count} unread`);
     const row = button.parentElement;
     if (row === cursor) cursor = cursor.nextElementSibling;
     else topicRows.insertBefore(row, cursor);
@@ -2583,7 +2574,14 @@ function slideToTopics(update) {
   });
 }
 
-function showRoute(id, focus = false, scheduled, saved, heldVoice = false) {
+function showRoute(
+  id,
+  focus = false,
+  scheduled,
+  saved,
+  heldVoice = false,
+  unreadLanding
+) {
   const topic = topics.get(id);
   if ((current?.id ?? null) === id) {
     if (current) {
@@ -2601,6 +2599,7 @@ function showRoute(id, focus = false, scheduled, saved, heldVoice = false) {
       if (scheduled !== undefined) {
         stopVoice();
         current.scheduled = scheduled;
+        delete current.unreadLanding;
         refreshCurrent();
       }
     }
@@ -2634,6 +2633,7 @@ function showRoute(id, focus = false, scheduled, saved, heldVoice = false) {
         scheduled,
         resumePlace: saved?.place,
         resumeFence: saved?.fence,
+        unreadLanding,
         snapshot: null,
         fresh: false,
         dirty: false,
@@ -2653,6 +2653,7 @@ function showRoute(id, focus = false, scheduled, saved, heldVoice = false) {
       account &&
       !saved &&
       scheduled === undefined &&
+      !unreadLanding &&
       entry?.preview.length &&
       entry.target === topic.historyTarget
     )
@@ -2733,7 +2734,7 @@ function applyLocation(focus = false, navigated = false) {
     showTopicSettings();
   else closeTopicSettings(focus);
 }
-function visit(id, heldVoice = false) {
+function visit(id, heldVoice = false, landOnUnread = !heldVoice) {
   if (backPending || !topics.has(id)) return;
   const fromTopicSwitch = switchingTopic;
   setTopicSwitch(false);
@@ -2752,7 +2753,21 @@ function visit(id, heldVoice = false) {
     '',
     chatHash + encodeURIComponent(id)
   );
-  showRoute(id, !heldVoice, undefined, undefined, heldVoice);
+  const topic = topics.get(id);
+  const unread =
+    landOnUnread &&
+    topic.unreadCount > 1 &&
+    topic.unreadCount === topic.unreadEvents.size
+      ? [...topic.unreadEvents].filter(event => seenReplies.get(event) !== id)
+      : [];
+  showRoute(
+    id,
+    !heldVoice,
+    undefined,
+    undefined,
+    heldVoice,
+    unread.length > 1 ? unread : undefined
+  );
   if (fromTopicSwitch) {
     if (draft.disabled) current.focusDraft = true;
     else draft.focus({preventScroll: true});
@@ -2846,17 +2861,19 @@ function setUnreadBadge(count) {
   navigator.setAppBadge?.(count).catch(() => {});
 }
 
-function visibleUnread(topic) {
-  if (!topic?.unread) return false;
-  const read = connection?.readEvents.get(topic.id);
-  return !read?.hide || read.event !== topic.unread;
+function visibleUnreadCount(topic) {
+  let count = topic?.unreadCount ?? 0;
+  if (count)
+    for (const event of topic.unreadEvents)
+      if (connection?.readEvents.get(event)?.hide) count--;
+  return count;
 }
 
 function syncUnreadBadge() {
   if (!document.hidden && 'setAppBadge' in navigator) {
     let count = 0;
     for (const topic of topics.values())
-      if (visibleUnread(topic)) count += topic.unreadCount;
+      count += visibleUnreadCount(topic);
     setUnreadBadge(count);
   }
 }
@@ -2876,7 +2893,7 @@ async function refreshTopics() {
       const resumeBeforeList = readResumeKey();
       const listing = await owner.client.listTopics();
       if (connection !== owner || owner.listDirty) continue;
-      const previousUnread = current?.topic.unread;
+      const previousUnread = current?.topic.unreadEvents;
       const previous = topics;
       topics = new Map(listing.map(topic => [String(topic.id), topic]));
       pruneResume(resumeBeforeList);
@@ -2888,7 +2905,10 @@ async function refreshTopics() {
       if (!backPending)
         applyLocation(Boolean(current && !topics.has(current.id)));
       renderTopics();
-      if (current?.topic.unread && current.topic.unread !== previousUnread)
+      if (
+        current?.topic.unreadCount &&
+        [...current.topic.unreadEvents].some(event => !previousUnread?.has(event))
+      )
         refreshCurrent();
     }
   } catch (error) {
@@ -3141,13 +3161,13 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
   controls();
 }
 
-function requestTopicRead(owner, {id, unread: event}, hide = false) {
-  const previous = owner.readEvents.get(id);
-  if (previous?.event === event && !previous.failed) return;
-  const read = {event, hide: hide && previous?.event !== event};
-  owner.readEvents.set(id, read);
+function requestTopicRead(owner, id, event, hide = false) {
+  const previous = owner.readEvents.get(event);
+  if (previous && !previous.failed) return;
+  const read = {id, hide: hide && !previous};
+  owner.readEvents.set(event, read);
   void owner.client.readTopic(id, event, owner.auth.signal).catch(() => {
-    if (connection !== owner || owner.readEvents.get(id) !== read) return;
+    if (connection !== owner || owner.readEvents.get(event) !== read) return;
     read.failed = true;
     if (!read.hide) return;
     // Fail open. Retry from a subsequent listing without hiding it again.
@@ -3158,14 +3178,13 @@ function requestTopicRead(owner, {id, unread: event}, hide = false) {
 }
 
 function reconcileReadEvents(owner) {
-  for (const [id, {event}] of owner.readEvents)
-    if (topics.get(id)?.unread !== event) owner.readEvents.delete(id);
-  for (const topic of topics.values()) {
-    // The listing identifies only the newest event of a batch. An earlier
-    // unseen reply or scheduled result must not be cleared on this proof alone.
-    if (topic.unreadCount === 1 && seenReplies.get(topic.unread) === topic.id)
-      requestTopicRead(owner, topic, true);
-  }
+  for (const [event, {id}] of owner.readEvents)
+    if (!topics.get(id)?.unreadEvents.has(event)) owner.readEvents.delete(event);
+  for (const topic of topics.values())
+    if (topic.unreadCount)
+      for (const event of topic.unreadEvents)
+        if (seenReplies.get(event) === topic.id)
+          requestTopicRead(owner, topic.id, event, true);
 }
 
 function watchTopicRead(owner, view) {
@@ -3180,14 +3199,15 @@ function watchTopicRead(owner, view) {
       view.fresh &&
       !snapshot.partial &&
       view.scheduled === undefined &&
+      !view.unreadLanding &&
       !backPending &&
       !topicsReturn &&
       !app.inert,
     wants(message) {
       if (!message?.event || message.cached || message.provisional) return false;
       const {event} = message;
-      const read = owner.readEvents.get(id);
-      if (view.topic.unread === event && (read?.event !== event || read.failed))
+      const read = owner.readEvents.get(event);
+      if (view.topic.unreadEvents.has(event) && (!read || read.failed))
         return true;
       return message.role === 'assistant' && seenReplies.get(event) !== id;
     },
@@ -3198,8 +3218,8 @@ function watchTopicRead(owner, view) {
         if (seenReplies.size > seenReplyLimit)
           seenReplies.delete(seenReplies.keys().next().value);
       }
-      const listed = topics.get(id);
-      if (listed?.unread === event) requestTopicRead(owner, listed);
+      if (topics.get(id)?.unreadEvents.has(event))
+        requestTopicRead(owner, id, event);
     }
   });
 }
@@ -3236,6 +3256,7 @@ async function readCurrent(owner) {
             !ownsRead() ||
             target.snapshot ||
             target.scheduled !== undefined ||
+            target.unreadLanding ||
             !saved.preview.length ||
             target.topic.historyTarget !== saved.target
           )
@@ -3287,6 +3308,7 @@ async function readCurrent(owner) {
           !ownsRead() ||
           !matchesListing(latest) ||
           target.scheduled !== undefined ||
+          target.unreadLanding ||
           target.snapshot ||
           target.cachedHistory ||
           marker(target.id)
@@ -3331,8 +3353,11 @@ async function readCurrent(owner) {
       reconcileDelivery(owner, target);
       target.finishSendCheck?.(owner);
     }
-    // A notification landing needs a settled snapshot before painting its target.
-    if (target.scheduled === undefined || target.fresh) {
+    // Landings wait for the complete verified transcript, not the cache or its latest context.
+    if (
+      (!target.unreadLanding && target.scheduled === undefined) ||
+      target.fresh
+    ) {
       if (history) {
         if (target.fresh)
           void disk?.then(held => {
@@ -3344,6 +3369,7 @@ async function readCurrent(owner) {
       renderTopicMessages(
         target,
         target.scheduled === undefined &&
+          !target.unreadLanding &&
           target.liveHistory &&
           (previous?.fence !== snapshot.fence ||
             previous?.subscription === snapshot.subscription),
@@ -3356,6 +3382,7 @@ async function readCurrent(owner) {
         if (
           place.target === snapshot.fence &&
           target.scheduled === undefined &&
+          !target.unreadLanding &&
           !target.recentJump
         )
           offerPlace(place);
@@ -3363,6 +3390,26 @@ async function readCurrent(owner) {
       if (target.scheduled !== undefined) {
         revealScheduled(snapshot.messages, target.scheduled);
         delete target.scheduled;
+      } else if (target.unreadLanding) {
+        const pending = new Set(
+          target.unreadLanding.filter(
+            event =>
+              target.topic.unreadEvents.has(event) &&
+              seenReplies.get(event) !== target.id
+          )
+        );
+        // Resolve all retained identities against the signed-in transcript.
+        // Transcript order, including older contexts, is authoritative.
+        const unread = snapshot.messages.filter(message =>
+          pending.has(message.event)
+        );
+        if (
+          !target.recentJump &&
+          unread.length > 1 &&
+          unread.length === pending.size
+        )
+          revealUnread(unread[0].id);
+        delete target.unreadLanding;
       }
       if (target.fresh && target.recentJump) revealRecentMessage(target);
       if (target.fresh) saveResume();
@@ -3646,8 +3693,8 @@ function paintLive(id) {
     delete view.replyFrame;
     if (
       connection !== owner ||
-      current !== view ||
-      view.scheduled !== undefined
+      view.scheduled !== undefined ||
+      view.unreadLanding
     )
       return;
     renderTopicMessages(view, view.liveHistory || Boolean(view.snapshot));
@@ -4864,6 +4911,7 @@ async function chatAction(action, voice) {
   if (action !== 'stop' && document.activeElement === send)
     draft.focus({preventScroll: true});
   if (delivery) {
+    delete view.unreadLanding;
     rememberDraftView();
     outbox.set(delivery.submissionId, delivery);
     if (!voice) drafts.delete(id);

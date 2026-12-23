@@ -228,13 +228,16 @@ class PushTest(IsolatedAsyncioTestCase):
             index.stamp += 1
             topics.refresh()
             self.assertEqual(topics.rows()[0]['unread_count'], 10)
+            self.assertEqual(topics.rows()[0]['unread_events'][0], first)
             socket = ChannelSocket(None, None, topics)
             socket.profile = path
             socket.listed.add(topic)
             await socket.dispatch('topic.read', {'session_id': topic, 'event': first})
             self.assertEqual(topics.rows()[0]['unread'], latest)
-            self.assertEqual(topics.rows()[0]['unread_count'], 10)
-            await socket.dispatch('topic.read', {'session_id': topic, 'event': latest})
+            self.assertEqual(topics.rows()[0]['unread_count'], 9)
+            await topics.mark_read(topic, first)
+            self.assertEqual(topics.rows()[0]['unread_count'], 9)
+            await topics.mark_read(topic, latest)
             topics.close()
             topics = Topics(state, None, Path(path))
             try:
@@ -250,6 +253,58 @@ class PushTest(IsolatedAsyncioTestCase):
                 self.assertEqual(topics.rows()[0]['unread_count'], 1)
             finally:
                 topics.close()
+
+    async def test_terminal_outcomes_do_not_rebadge_through_the_projection(self):
+        with TemporaryDirectory() as path, closing(
+            Topics(Path(path) / 'links.sqlite', None, Path(path))
+        ) as topics:
+            first = topics.create('First', 'one')['session_id']
+            second = topics.create('Second', 'two')['session_id']
+            sid, other = ('local-' + digit * 64 for digit in 'ab')
+            with topics.db:
+                topics.db.executemany(
+                    'INSERT INTO segments VALUES (?,?,0)', [(first, sid), (second, other)]
+                )
+            socket = ChannelSocket(None, None, topics)
+            for session, status, user, reply in (
+                (sid, 'complete', 1, 2),
+                (sid, 'interrupted', 3, 4),
+                (other, 'error', 5, 6),
+                (other, 'complete', 7, 8),
+            ):
+                socket.record_completion(
+                    session,
+                    {
+                        'type': 'message.complete',
+                        'payload': {
+                            'status': status,
+                            'text': 'Repeated display text',
+                            'persisted_turn': {
+                                'row_ids': [user, reply],
+                                'user_row_id': user,
+                                'final_assistant_row_id': reply,
+                            },
+                        },
+                    },
+                )
+            await topics.mark_read(first, 'reply:2', exact=True)
+            topics.matrix = SimpleNamespace(
+                refresh=lambda: True,
+                stamp=1,
+                rows={},
+                cron=[],
+                replies=[
+                    (sid, 'reply:2', time.time()),
+                    (sid, 'reply:4', time.time()),
+                    (other, 'reply:6', time.time()),
+                    (other, 'reply:8', time.time()),
+                ],
+            )
+            topics.refresh()
+            self.assertEqual(
+                {row['session_id']: row['unread_events'] for row in topics.rows()},
+                {first: [], second: ['reply:8']},
+            )
 
     def test_scheduled_results_advance_topic_recency_once(self):
         with TemporaryDirectory() as directory:

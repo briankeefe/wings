@@ -52,6 +52,7 @@ SUITES += (
     'weak-link-delivery',
     'background-outbox',
     'fast-switch-unread',
+    'unread-landing',
     'pwa-manifest',
     'topic-filter',
     'draft-continuity',
@@ -790,6 +791,13 @@ server.run()'''
                 env=cache_env,
                 check=True,
             )
+        if suite == 'unread-landing':
+            archive, active, missing = ('local-' + digit * 64 for digit in 'abc')
+            unread_fixture = json.loads(subprocess.check_output(
+                [python, '-B', str(HERE / 'unread-landing.seed.py'), archive, active, missing],
+                cwd=hermes,
+                env={**stock_env, 'PYTHONPATH': str(hermes)},
+            ))
         index = home / 'matrix.json'
         index.write_text(
             json.dumps(
@@ -881,6 +889,22 @@ server.run()'''
                 (profile / 'channel_directory.json').write_text(
                     '{"platforms":{"telegram":[]}}'
                 )
+            if suite == 'unread-landing':
+                with sqlite3.connect(home / 'topics.sqlite') as registry:
+                    registry.executemany(
+                        'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
+                        [(archive, 1), (active, 2)],
+                    )
+                    fallback = 'topic-' + 'f' * 32
+                    registry.execute(
+                        "INSERT INTO topics(id,title,name_source,recent,empty_target) "
+                        "VALUES (?,'Unavailable history','custom',0,?)",
+                        (fallback, 'empty-' + 'f' * 32),
+                    )
+                    registry.execute('INSERT INTO segments VALUES (?,?,1)', (fallback, missing))
+                staged = index.with_suffix('.next')
+                staged.write_text(json.dumps({**json.loads(index.read_text()), **unread_fixture}))
+                staged.replace(index)
             if suite in (
                 'internal-transcript',
                 'topic-cache',
