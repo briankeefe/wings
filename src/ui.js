@@ -1650,6 +1650,7 @@ function controls() {
   search.disabled = files.disabled =
     !topic?.snapshot || topic.snapshot.partial || topic.scheduled !== undefined;
   newTopic.disabled = !ready || backPending || Boolean(creation);
+  syncChatBack();
   const staleFresh =
     freshIntent &&
     (topic !== freshIntent.view ||
@@ -2761,8 +2762,33 @@ window.addEventListener('popstate', () => {
     slideToTopics(update);
   else update();
 });
-topicsBack.onclick = () => {
-  if (topicsReturn || backPending || !current || dismissWorkspace()) return;
+// A restored chat or bookmark has no Topics entry. Android can skip history
+// pushed before the first tap, so handle its native close request instead.
+let chatBack;
+function syncChatBack() {
+  if (
+    !compact.matches ||
+    !current ||
+    !topicSettings.hidden ||
+    history.state?.channelsTopicsParent ||
+    !window.CloseWatcher
+  ) {
+    chatBack?.destroy();
+    chatBack = undefined;
+  } else if (!chatBack) {
+    chatBack = new CloseWatcher();
+    chatBack.onclose = () => {
+      chatBack = undefined;
+      backToTopics();
+    };
+  }
+}
+function backToTopics() {
+  if (topicsReturn || backPending || !current) return;
+  if (dismissWorkspace()) {
+    syncChatBack();
+    return;
+  }
   stopVoice();
   chooseTopicsForResume();
   connection?.reading?.abort();
@@ -2780,7 +2806,8 @@ topicsBack.onclick = () => {
     showRoute(null, true);
     refreshTopics();
   });
-};
+}
+topicsBack.onclick = backToTopics;
 
 function setUnreadBadge(count) {
   navigator.setAppBadge?.(count).catch(() => {});
@@ -3787,6 +3814,7 @@ function clearAccount() {
   current?.finishSendCheck?.();
   current?.cancelSend?.();
   current = null;
+  syncChatBack();
   account = null;
   cacheScope = undefined;
   offlineLease = undefined;
@@ -5546,6 +5574,7 @@ topicsToggle.onclick = () => {
 };
 
 function placeActions() {
+  syncChatBack();
   const narrow = compact.matches;
   draft.enterKeyHint = narrow ? 'enter' : 'send';
   $('#keyboard-help').hidden = narrow;
