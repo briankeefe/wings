@@ -46,6 +46,7 @@ let optimisticRows = new Map(),
 let sendAnchor,
   sendRoom = 0;
 let offeredPlace, hiddenPlace, readWatch, positionFrame;
+let scheduledTimeFormat;
 const arrivalOffset = 20;
 
 function node(tag, className, text) {
@@ -356,6 +357,7 @@ function sameMessage(a, b) {
     a.text === b.text &&
     a.editFence === b.editFence &&
     a.event === b.event &&
+    a.timestamp === b.timestamp &&
     a.provisional === b.provisional &&
     a.optimistic === b.optimistic &&
     a.settled === b.settled &&
@@ -627,6 +629,30 @@ function insertMessageBody(article, message, before = null) {
   return reply;
 }
 
+function scheduledHeader(author, timestamp) {
+  const header = node('header', 'cron-header');
+  const label = node('span', 'cron-label');
+  label.innerHTML =
+    '<svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>';
+  label.append(node('span', '', author));
+  if (timestamp !== undefined) {
+    const date = new Date(timestamp * 1000);
+    scheduledTimeFormat ??= new Intl.DateTimeFormat(undefined, {
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+    const time = node('time', '', scheduledTimeFormat.format(date));
+    time.dateTime = date.toISOString();
+    const dot = node('span', '', '·');
+    dot.setAttribute('aria-hidden', 'true');
+    const stamp = node('span', 'cron-time');
+    stamp.append(dot, time);
+    label.append(stamp);
+  }
+  header.append(label);
+  return header;
+}
+
 function messageRow(message, id, images, existing) {
   if (message.role === 'activity') return activityRow(message);
   if (message.role === 'separator') {
@@ -652,7 +678,7 @@ function messageRow(message, id, images, existing) {
     message.optimistic && !message.settled ? 'Unconfirmed user message' : author
   );
   article.tabIndex = -1;
-  if (scheduled) article.append(node('span', 'meta', author));
+  if (scheduled) article.append(scheduledHeader(author, message.timestamp));
   const reply = insertMessageBody(article, message);
   for (const file of message.files) {
     const url = fileURL(file.url);

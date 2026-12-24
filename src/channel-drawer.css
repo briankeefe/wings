@@ -120,7 +120,6 @@
 }
 #topic-rows .channel-item {
   --status-inset: max(8px, env(safe-area-inset-right));
-  --unread-badge-size: 1.125rem;
   position: relative;
   padding-inline-end: calc(var(--status-inset) + 20px);
 }
@@ -131,26 +130,14 @@
   display: none;
 }
 .unread-mark {
-  display: flex;
   position: absolute;
-  inset-inline-end: var(--status-inset);
+  inset-inline-end: calc(var(--status-inset) + (1.125rem - 8px) / 2);
   inset-block-start: 50%;
   translate: 0 -50%;
-}
-.unread-count {
-  display: grid;
-  place-items: center;
-  inline-size: var(--unread-badge-size);
-  block-size: var(--unread-badge-size);
-  border-radius: 50%;
-  background: var(--accent);
-  color: var(--on-accent);
-  font: 700 0.6875rem/1 var(--sans);
-}
-.unread-count:empty {
   inline-size: 8px;
   block-size: 8px;
-  margin-inline: calc((var(--unread-badge-size) - 8px) / 2);
+  border-radius: 50%;
+  background: var(--accent);
 }
 #topics-status,
 #topic-filter-status,
@@ -570,12 +557,6 @@ dialog .scope-bar button:not(.primary) {
   min-width: 0;
   font: 500 1rem/1.3 var(--sans);
 }
-.channel-item .count {
-  margin: 0;
-  border-radius: 1em;
-  padding-inline: 7px;
-  color: var(--active);
-}
 .channel-item > .icon {
   display: none;
 }
@@ -792,20 +773,6 @@ button.channel-item:is(:hover, :active) {
   display: block;
   overflow-wrap: anywhere;
 }
-#app[data-page='topics'] .channel-item .count {
-  flex: none;
-  white-space: nowrap;
-  padding: 3px 7px;
-  border: 0;
-  border-radius: 5px;
-  background: var(--selected);
-  color: var(--accent);
-  font: 700 0.6875rem/1.4 var(--sans);
-  font-variant-numeric: tabular-nums;
-}
-#app[data-page='topics'] .channel-item .count::after {
-  content: ' unread';
-}
 #app[data-page='topics'] #recent-topics {
   gap: 10px;
   margin-top: 13px;
@@ -899,11 +866,6 @@ button.channel-item:is(:hover, :active) {
   }
   #app[data-page='topics'] #recent-topics {
     margin-top: 10px;
-  }
-}
-@media (max-width: 345px) {
-  #app[data-page='topics'] .channel-item .count::after {
-    content: none;
   }
 }
 @media (max-height: 260px) {

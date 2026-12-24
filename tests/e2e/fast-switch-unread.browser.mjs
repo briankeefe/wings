@@ -61,6 +61,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   await createTopic(page, 'Other topic');
   await createTopic(page, 'Survey');
   const badge = row('Survey').locator('.unread-mark');
+  const unreadSurvey = button(page, 'Survey 1 unread');
   const reply = page.getByText('The survey reply is ready.', {exact: true});
   let prior = [];
   const settle = async count => {
@@ -94,14 +95,13 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     assert.equal(await badge.isVisible(), false, 'Saved but not yet published');
     await screenshot(`${timing}-before-publish`);
     assert.deepEqual(await rpc('publish'), events);
-    await badge.waitFor();
-    assert.equal(await badge.locator('.unread-count').innerText(), '1');
+    await unreadSurvey.waitFor();
     assert.deepEqual(reads, prior);
     await eventually(
       () => projected() > transcriptRequests,
       'Unread background history was prefetched'
     );
-    assert.equal(await badge.locator('.unread-count').innerText(), '1');
+    assert.equal(await unreadSurvey.isVisible(), true);
     assert.deepEqual(reads, prior);
     await screenshot(`${timing}-after-publish`);
     await row('Survey').click();
@@ -285,8 +285,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   const events = await settle(prior.length + 1);
   assert.deepEqual(await rpc('publish'), events);
   await page.goto(`${origin}/#/topics`);
-  await badge.waitFor();
-  assert.equal(await badge.locator('.unread-count').innerText(), '1');
+  await unreadSurvey.waitFor();
   assert.deepEqual(reads, prior);
   assert.deepEqual(unlistedReads, []);
   return [

@@ -1,6 +1,8 @@
 """Seed persisted Hermes row shapes without running a background command."""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
@@ -67,12 +69,17 @@ with open_persistence(profile_scope()) as db:
             'completion_note': ['["completion","fixture-process",1]'],
         },
     )
-    db.messages.append_completion_note(
-        session,
-        '2' * 32,
-        '## Lighthouse weather\n\n**Today:** clear skies.\n\n'
-        '- Wind: 8 mph\n- Visibility: 10 miles\n\n'
-        '[Coastal forecast](https://example.org/forecast)',
-        'internal_notification',
-        {'completion_note': ['["cron","fixture-weather"]']},
-    )
+    # Set the stock note-write clock, not the browser clock or admission ID.
+    with patch(
+        'persistence.sqlite.conversation._store.detached_results.time',
+        SimpleNamespace(time=lambda: 1735049280.125),
+    ):
+        db.messages.append_completion_note(
+            session,
+            '2' * 32,
+            '## Lighthouse weather\n\n**Today:** clear skies.\n\n'
+            '- Wind: 8 mph\n- Visibility: 10 miles\n\n'
+            '[Coastal forecast](https://example.org/forecast)',
+            'internal_notification',
+            {'completion_note': ['["cron","fixture-weather"]']},
+        )
