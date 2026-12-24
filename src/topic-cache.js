@@ -222,10 +222,10 @@ function diskEntry(id, {target, segments, parts, preview}) {
   const entry = {id, target, segments, parts: [], preview: []};
   let size = serializedBytes(entry);
   for (let i = preview.length - 1; i >= 0; i--) {
-    const {id, role, text, content, truncated} = preview[i];
+    const {id, role, text, content, truncated, timestamp} = preview[i];
     if (role !== 'separator' && (!text || !savedText(text, truncated)))
       continue;
-    const row = {id, role, text, content};
+    const row = {id, role, text, content, timestamp};
     const added = serializedBytes(row) + Number(entry.preview.length > 0);
     if (size + added > diskTopicBudget) break;
     size += added;

@@ -442,9 +442,41 @@ dialog {
   color: var(--text);
   white-space: pre-wrap;
 }
-.cron-note {
+.conversation .msg.cron-note:not(:first-child) {
+  margin-block-start: 33px;
+}
+.cron-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-block-end: 19px;
+  color: var(--muted);
+  font: 500 0.8125rem/1.125rem var(--sans);
+}
+.cron-header::before,
+.cron-header::after {
+  content: '';
+  flex: 1;
   border-block-start: 1px solid var(--divider);
-  padding-block-start: 10px;
+}
+.cron-label,
+.cron-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.cron-label {
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.cron-label .icon {
+  width: 15px;
+  height: 15px;
+}
+.cron-time time {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 .result,
 .preview-body {
