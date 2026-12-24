@@ -16,11 +16,16 @@ await run('unread-read-retry', async ({page, screenshot}) => {
   const fixture = process.env.CHANNELS_TEST_FIXTURE;
   const db = new DatabaseSync(`${fixture}/topics.sqlite`);
   const {id} = db.prepare('SELECT id FROM topics WHERE thread=8').get();
-  const unread = db.prepare('SELECT seen FROM scheduled_unread WHERE topic=?');
-  const stage = db.prepare(
-    'UPDATE scheduled_unread SET event=?, stamp=?, seen=0, unread_count=3 WHERE topic=?'
+  const unread = db.prepare('SELECT seen FROM topic_unread_events WHERE topic=? AND legacy=1');
+  const stage = ['topic_unread_events', 'scheduled_unread'].map(table =>
+    db.prepare(`UPDATE ${table} SET event=?, stamp=?, seen=0, unread_count=3 WHERE topic=?${table === 'topic_unread_events' ? ' AND legacy=1' : ''}`)
   );
-  const publish = event => stage.run(event, Date.now() / 1000, id);
+  const publish = event => {
+    const stamp = Date.now() / 1000;
+    db.exec('BEGIN');
+    for (const update of stage) update.run(event, stamp, id);
+    db.exec('COMMIT');
+  };
   const row = name =>
     page.getByRole('button', {name: new RegExp(`^${name}\\b`)});
   const target = row('Fixture Matrix topic');

@@ -1049,12 +1049,6 @@ class Topics:
                 topic TEXT PRIMARY KEY, event TEXT NOT NULL, stamp REAL NOT NULL, seen INTEGER NOT NULL,
                 unread_count INTEGER NOT NULL DEFAULT 1
             );
-            CREATE TABLE IF NOT EXISTS topic_unread_events (
-                topic TEXT NOT NULL, event TEXT NOT NULL, stamp REAL NOT NULL, seen INTEGER NOT NULL,
-                PRIMARY KEY(topic,event)
-            );
-            CREATE INDEX IF NOT EXISTS pending_topic_unread
-                ON topic_unread_events(topic,stamp,event) WHERE seen=0;
         ''')
         with self.db:
             if not any(
@@ -1078,6 +1072,7 @@ class Topics:
                 WHERE id NOT IN (SELECT id FROM deleted_topics)
                   AND thread NOT IN (SELECT thread FROM deleted_topics WHERE thread IS NOT NULL)
             ''')
+            self.install_unread_bridge()
             key = self.db.execute(
                 'SELECT secret FROM image_authority WHERE singleton=1'
             ).fetchone()
@@ -1089,6 +1084,70 @@ class Topics:
         self.refresh()
         self.lock = asyncio.Lock()
         self.peers = set()
+
+    def install_unread_bridge(self):
+        # Installed in the registry transaction: only the first upgrade copies
+        # aggregates. From then on scheduled_unread is the old app's view/write path.
+        if self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topic_unread_events'"
+        ).fetchone():
+            return
+        self.db.execute('''
+            CREATE TABLE topic_unread_events (
+                topic TEXT NOT NULL, event TEXT NOT NULL, stamp REAL NOT NULL,
+                seen INTEGER NOT NULL, unread_count INTEGER NOT NULL DEFAULT 1,
+                legacy INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(topic,event)
+            )
+        ''')
+        self.db.execute('''
+            INSERT INTO topic_unread_events
+            SELECT u.topic,u.event,u.stamp,u.seen,u.unread_count,1
+            FROM scheduled_unread u JOIN topics t ON t.id=u.topic
+        ''')
+        self.db.execute('''
+            CREATE INDEX pending_topic_unread
+                ON topic_unread_events(topic,stamp,event) WHERE seen=0
+        ''')
+        self.db.execute('''
+            CREATE UNIQUE INDEX legacy_topic_unread ON topic_unread_events(topic) WHERE legacy=1
+        ''')
+        self.db.execute('''
+            CREATE TRIGGER unread_skip_known BEFORE INSERT ON scheduled_unread
+            WHEN NEW.seen=0 AND EXISTS (
+                SELECT 1 FROM topic_unread_events
+                WHERE topic=NEW.topic AND (event=NEW.event
+                    OR legacy=1 AND (stamp,event)>=(NEW.stamp,NEW.event))
+            )
+            BEGIN SELECT RAISE(IGNORE); END
+        ''')
+        for action, change in (
+            ('INSERT', ''),
+            ('UPDATE OF event', 'AND NEW.event!=OLD.event'),
+        ):
+            self.db.execute(f'''
+                CREATE TRIGGER unread_capture_{action.split()[0].lower()}
+                AFTER {action} ON scheduled_unread
+                WHEN NEW.seen=0 {change}
+                BEGIN
+                    INSERT INTO topic_unread_events(topic,event,stamp,seen)
+                    VALUES(NEW.topic,NEW.event,NEW.stamp,0)
+                    ON CONFLICT(topic,event) DO NOTHING;
+                END
+            ''')
+        self.db.execute('''
+            CREATE TRIGGER unread_capture_read AFTER UPDATE OF seen ON scheduled_unread
+            WHEN OLD.seen=0 AND NEW.seen=1 AND OLD.event=NEW.event
+            BEGIN
+                UPDATE topic_unread_events SET seen=1 WHERE topic=NEW.topic AND seen=0;
+            END
+        ''')
+        self.db.execute('''
+            CREATE TRIGGER unread_capture_delete AFTER DELETE ON topics
+            BEGIN
+                DELETE FROM topic_unread_events WHERE topic=OLD.id;
+                DELETE FROM scheduled_unread WHERE topic=OLD.id;
+            END
+        ''')
 
     def refresh(self):
         index = self.matrix
@@ -1109,6 +1168,7 @@ class Topics:
                         for thread, (title, source) in index.rows.items()
                     ),
                 )
+                changed = set()
                 for sid, event, stamp in (*index.cron, *index.replies):
                     root = self.store_unread(sid, event, stamp)
                     if root:
@@ -1117,7 +1177,10 @@ class Topics:
                                 'UPDATE topics SET recent=? WHERE id=? AND recent<?',
                                 (stamp, root, stamp),
                             )
-                        self.unread_changes.add(root)
+                        changed.add(root)
+                for root in changed:
+                    self.mirror_unread(root)
+                self.unread_changes.update(changed)
             self.imported_stamp = index.stamp
         return True
 
@@ -1126,26 +1189,46 @@ class Topics:
             '''
             INSERT INTO topic_unread_events(topic,event,stamp,seen)
             SELECT t.id, ?, ?, ? FROM topics t
-            LEFT JOIN scheduled_unread old ON old.topic=t.id
+            LEFT JOIN topic_unread_events old ON old.topic=t.id AND old.legacy=1
             WHERE t.id=coalesce((SELECT topic FROM segments WHERE segment=?),?)
-                AND (old.topic IS NULL OR (?,?)>(old.stamp,old.event) AND ?!=old.event)
+                AND (old.topic IS NULL OR (?,?)>(old.stamp,old.event))
             ON CONFLICT(topic,event) DO UPDATE SET seen=1
                 WHERE excluded.seen=1 AND topic_unread_events.seen=0
+                    AND topic_unread_events.legacy=0
             RETURNING topic
             ''',
-            (event, stamp, seen, sid, sid, stamp, event, event),
+            (event, stamp, seen, sid, sid, stamp, event),
         ).fetchone()
         return row[0] if row else None
+
+    def mirror_unread(self, root):
+        latest = self.db.execute('''
+            SELECT event,stamp,SUM(unread_count) OVER ()
+            FROM topic_unread_events WHERE topic=? AND seen=0
+            ORDER BY stamp DESC,event DESC LIMIT 1
+        ''', (root,)).fetchone()
+        if latest is None:
+            self.db.execute(
+                'UPDATE scheduled_unread SET seen=1 WHERE topic=? AND seen=0', (root,)
+            )
+            return
+        # A new shadow row starts seen so the old writer's insert trigger does
+        # not mistake the mirror for a new projection. Both writes are atomic.
+        self.db.execute('''
+            INSERT INTO scheduled_unread(topic,event,stamp,unread_count,seen)
+            VALUES(?,?,?,?,1) ON CONFLICT(topic) DO NOTHING
+        ''', (root, *latest))
+        self.db.execute('''
+            UPDATE scheduled_unread SET event=?,stamp=?,unread_count=?,seen=0 WHERE topic=?
+        ''', (*latest, root))
 
     def unread_events(self):
         # A legacy aggregate retains only its latest identity. Treat it as a
         # single batch for acknowledgement without guessing its predecessors.
         groups = {}
         for root, event, count, _ in self.db.execute('''
-            SELECT topic,event,1,stamp FROM topic_unread_events WHERE seen=0
-            UNION ALL
-            SELECT topic,event,unread_count,stamp FROM scheduled_unread WHERE seen=0
-            ORDER BY 1,4,2
+            SELECT topic,event,unread_count,stamp FROM topic_unread_events
+            WHERE seen=0 ORDER BY topic,stamp,event
         '''):
             groups.setdefault(root, []).append((event, count))
         return groups
@@ -1186,8 +1269,7 @@ class Topics:
     def unread_count(self):
         self.refresh()
         return self.db.execute('''
-            SELECT (SELECT COUNT(*) FROM topic_unread_events WHERE seen=0)
-                 + (SELECT COALESCE(SUM(unread_count),0) FROM scheduled_unread WHERE seen=0)
+            SELECT COALESCE(SUM(unread_count),0) FROM topic_unread_events WHERE seen=0
         ''').fetchone()[0]
 
     async def mark_read(self, root, event, *, exact=False):
@@ -1202,19 +1284,12 @@ class Topics:
                     'UPDATE topic_unread_events SET seen=1 WHERE topic=? AND event=? AND seen=0',
                     (root, event),
                 ).rowcount
-                updated += self.db.execute(
-                    'UPDATE scheduled_unread SET seen=1 WHERE topic=? AND event=? AND seen=0',
-                    (root, event),
-                ).rowcount
             else:
                 latest = self.db.execute(
                     '''
-                    SELECT event,stamp FROM topic_unread_events WHERE topic=? AND seen=0
-                    UNION ALL
-                    SELECT event,stamp FROM scheduled_unread WHERE topic=? AND seen=0
-                    ORDER BY stamp DESC,event DESC LIMIT 1
+                    SELECT event FROM scheduled_unread WHERE topic=? AND seen=0
                     ''',
-                    (root, root),
+                    (root,),
                 ).fetchone()
                 if not latest or latest[0] != event:
                     return
@@ -1222,10 +1297,8 @@ class Topics:
                     'UPDATE topic_unread_events SET seen=1 WHERE topic=? AND seen=0',
                     (root,),
                 ).rowcount
-                updated += self.db.execute(
-                    'UPDATE scheduled_unread SET seen=1 WHERE topic=? AND seen=0',
-                    (root,),
-                ).rowcount
+            if updated:
+                self.mirror_unread(root)
         if updated:
             await self.changed(root, read_ack=True)
 
@@ -1268,8 +1341,6 @@ class Topics:
                     'topic_instructions',
                     'topic_models',
                     'topic_emoji',
-                    'scheduled_unread',
-                    'topic_unread_events',
                     'image_guidance_submissions',
                     'topic_instruction_submissions',
                 ):
@@ -1428,6 +1499,8 @@ class ChannelSocket:
                             sid, f'reply:{row}', stamp, seen=True
                         )
                         changed = removed or changed
+                if changed:
+                    self.topics.mirror_unread(changed)
             return changed
         final = proof.get('final_assistant_row_id')
         user = proof.get('user_row_id')
@@ -1444,7 +1517,10 @@ class ChannelSocket:
             )
         ):
             with self.topics.db:
-                return self.topics.store_unread(sid, f'reply:{final}', stamp)
+                changed = self.topics.store_unread(sid, f'reply:{final}', stamp)
+                if changed:
+                    self.topics.mirror_unread(changed)
+                return changed
 
     async def call(self, method, params):
         self.seq += 1

@@ -3805,6 +3805,7 @@ function paintLive(id) {
     delete view.replyFrame;
     if (
       connection !== owner ||
+      current !== view ||
       view.scheduled !== undefined ||
       view.unreadLanding
     )

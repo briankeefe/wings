@@ -46,6 +46,8 @@ The [versioned publisher](../scripts/matrix_publisher.py) waits 15 seconds after
 
 An older unread batch keeps its count and latest row identity after an upgrade. Seeing its exact latest row clears that batch only; separately tracked events remain unread until viewed or explicitly acknowledged.
 
+The original `scheduled_unread` table remains compatible with the previous release. Wings mirrors the pending count and latest identity there; SQLite records the previous release's projected events, aggregate reads and topic deletions in the exact-event ledger. Rolling forward again preserves those writes without copying the aggregate a second time. The previous release still acknowledges its visible latest row as a batch. A current client connected to the previous proxy falls back to that same behavior until the proxy is upgraded.
+
 The app-only rollout does not repin `ExecStartPost`. After the verified app release is staged, take `.release.lock`, save the effective `50-channels-release.conf`, and retain the old helper, projector, and pinned Docker image for rollback. Verify no stale `wings-matrix-projection` container is holding the worker name. Before starting the versioned daemon, run the new publisher with `--once` and a disposable private `--store`, using the same installed immutable Docker image ID, and check only schema, freshness, and projected counts. The legacy helper does not take the output lock; never overlap it with the new helper against the serving index.
 
 Replace only the publisher helper in the existing `ExecStartPost` shell wrapper, preserving its background launch, projector pin, and other commands. At the observed Poseidon pin, that invocation is:

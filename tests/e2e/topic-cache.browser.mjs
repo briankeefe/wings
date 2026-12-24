@@ -225,7 +225,9 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.equal(await page.getByText('Old transcript').count(), 0);
   assert.equal(await legacyEntry(), undefined, 'Upgrade purges the legacy key');
   assert.ok(storageAccess.includes('removeItem'));
-  const unread = () => topic().getByText('1', {exact: true});
+  const unread = () =>
+    page.getByRole('button', {name: /Fixture Matrix topic.*\b1 unread\b/})
+      .locator('.unread-mark');
   await unread().waitFor();
   assert.ok(
     background.every(frame =>
@@ -331,7 +333,8 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   registry.exec("UPDATE topics SET recent=unixepoch('now')+1 WHERE thread=8");
   registry
     .prepare(
-      `UPDATE scheduled_unread SET event=?, stamp=unixepoch('now')+1, seen=0
+      `UPDATE scheduled_unread SET event=?, stamp=unixepoch('now')+1,
+       unread_count=CASE WHEN seen=1 THEN 1 ELSE unread_count+1 END, seen=0
        WHERE topic=(SELECT id FROM topics WHERE thread=8)`
     )
     .run(`reply:${appendedRow}`);
