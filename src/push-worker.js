@@ -198,8 +198,10 @@ function offlineReader() {
                 entry?.id === topic.id &&
                 entry.target === topic.target &&
                 Array.isArray(entry.preview)
-              )
+              ) {
                 result.preview = entry.preview;
+                result.toolActivity = entry.toolActivity;
+              }
             };
           };
         } catch {
@@ -209,6 +211,44 @@ function offlineReader() {
         }
       };
     });
+  }
+  // The fallback cannot load the online renderer. Render only the saved
+  // display schema, with native disclosure and no network-backed actions.
+  function toolActivity({id, groups}) {
+    if (
+      typeof id !== 'string' ||
+      !/^activity:local-[a-f0-9]{64}:(?:[1-9][0-9]*|tail)$/.test(id) ||
+      !Array.isArray(groups) ||
+      !groups.length ||
+      !groups.every(
+        group =>
+          typeof group?.label === 'string' &&
+          /^[A-Za-z0-9][A-Za-z0-9 ]{0,63}$/.test(group.label) &&
+          Number.isSafeInteger(group.count) &&
+          group.count > 0 &&
+          typeof group.unrecorded === 'boolean'
+      )
+    )
+      return;
+    const total = groups.reduce((sum, group) => sum + group.count, 0);
+    if (!Number.isSafeInteger(total)) return;
+    const details = document.createElement('details');
+    details.className = 'tool-trace';
+    const summary = document.createElement('summary');
+    const count = document.createElement('span');
+    count.className = 'tool-count';
+    count.textContent = `${total} ${total === 1 ? 'call' : 'calls'}`;
+    summary.append('Tool activity', ' · ', count);
+    const list = document.createElement('ol');
+    list.setAttribute('role', 'list');
+    for (const {label, count, unrecorded} of groups) {
+      const item = document.createElement('li');
+      item.textContent = count > 1 ? `${label} ×${count} ` : `${label} `;
+      if (unrecorded) item.append('No result recorded');
+      list.append(item);
+    }
+    details.append(summary, list);
+    return details;
   }
 
   async function render(focus = false) {
@@ -251,7 +291,22 @@ function offlineReader() {
     } else {
       heading.textContent = topic.name;
       let place;
+      const anchors = new Set(preview.map(row => row?.id));
+      anchors.add(null);
+      const byAnchor = new Map();
+      const seen = new Set();
+      if (Array.isArray(result.toolActivity))
+        for (const row of result.toolActivity) {
+          if (!row || !anchors.has(row.before) || seen.has(row.id)) continue;
+          const details = toolActivity(row);
+          if (!details) continue;
+          if (!byAnchor.has(row.before)) byAnchor.set(row.before, []);
+          byAnchor.get(row.before).push(details);
+          seen.add(row.id);
+        }
       for (const row of preview) {
+        for (const details of byAnchor.get(row?.id) ?? [])
+          transcript.append(details);
         const message = document.createElement(
           row?.role === 'separator' ? 'p' : 'article'
         );
@@ -279,6 +334,8 @@ function offlineReader() {
         }
         transcript.append(message);
       }
+      for (const details of byAnchor.get(null) ?? [])
+        transcript.append(details);
       section.hidden = false;
       transcript.scrollTop =
         place && Number.isFinite(hint.place.offset)
@@ -351,6 +408,9 @@ function offlinePage() {
   }
   .saved-separator,.saved-cron {font: .875rem/1.4 system-ui;color:var(--muted)}
   .saved-separator {text-align:center}
+  #saved-transcript .tool-trace {width:fit-content;color:var(--muted);font:.8125rem/1.4 system-ui}
+  .tool-trace summary {align-content:center;min-height:44px;cursor:pointer}
+  .tool-trace ol {list-style:none;margin:0;padding-inline-start:1rem}
   #offline-notes {padding-bottom:1rem}
   #offline-notes p:empty {display:none}
   textarea {box-sizing:border-box;width:100%;resize:vertical;padding:.6rem;border:1px solid var(--muted);border-radius:6px;background:var(--panel)}

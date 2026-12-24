@@ -1,6 +1,7 @@
 import {
   HermesClient,
   requestId,
+  summarizeTools,
   IMAGE_TYPES,
   IMAGE_LIMIT,
   IMAGE_BYTES,
@@ -3697,6 +3698,19 @@ function renderTopicMessages(target, live, settlingCache, sent) {
     acknowledgedSteers.delete(id);
   }
   target.toolLabel = '';
+  const running = execution(target)?.running;
+  const toolActivity = (preview, live) => {
+    const activity = {
+      role: 'activity',
+      id: `tools:${preview.id}`,
+      live,
+      ...(live
+        ? {calls: preview.calls}
+        : {groups: summarizeTools(preview.calls)})
+    };
+    if (live) target.toolLabel = liveToolLabel(activity);
+    return activity;
+  };
   for (const preview of turns.values()) {
     const user = messages.findIndex(
       (row, i) =>
@@ -3706,6 +3720,15 @@ function renderTopicMessages(target, live, settlingCache, sent) {
           (preview.submissionId && row.submissionId === preview.submissionId))
     );
     if (user < 0) continue;
+    const activityId = `activity:${fence}:${preview.user ?? messages[user].id}`;
+    const savedActivity = messages.findIndex(
+      (row, i) => i > user && row.id === activityId
+    );
+    if (savedActivity >= 0)
+      writable()[savedActivity] = {
+        ...messages[savedActivity],
+        streamId: `tools:${preview.id}`
+      };
     const final = preview.final
       ? messages.findIndex(
           row => row.id === preview.final && row.role === 'assistant'
@@ -3743,17 +3766,13 @@ function renderTopicMessages(target, live, settlingCache, sent) {
     }
     const prose = preview.parts.slice(segment).filter(Boolean).join('\n\n');
     const rows = [];
-    if (preview.calls.length) {
-      const activity = {
-        role: 'activity',
-        id: `tools:${preview.id}`,
-        live:
-          !preview.closed && !stopping && Boolean(execution(target)?.running),
-        calls: preview.calls
-      };
-      rows.push(activity);
-      target.toolLabel = liveToolLabel(activity);
-    }
+    const toolRunning = running && preview.id === turn?.id;
+    if (
+      savedActivity < 0 &&
+      preview.calls.length &&
+      (preview.closed || toolRunning)
+    )
+      rows.push(toolActivity(preview, !preview.closed && !stopping));
     if (prose)
       rows.push({
         id: preview.id,
@@ -3764,6 +3783,17 @@ function renderTopicMessages(target, live, settlingCache, sent) {
       });
     if (rows.length) writable().splice(end, 0, ...rows);
   }
+  // A mounted, authenticated reply can run tools before its input reaches history.
+  if (
+    running &&
+    !stopping &&
+    target.scheduled === undefined &&
+    !target.unreadLanding &&
+    !turn?.closed &&
+    turn?.calls.length &&
+    !target.toolLabel
+  )
+    writable().push(toolActivity(turn, true));
   target.terminalGap = Boolean(
     turn?.closed &&
     !target.fresh &&

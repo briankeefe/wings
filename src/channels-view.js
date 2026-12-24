@@ -1,3 +1,4 @@
+import {labelsForTool} from './hermes-client.js';
 import {
   actionableReply,
   renderReplyMarkdown,
@@ -235,59 +236,13 @@ function replyProse(html, cached) {
   return prose;
 }
 
-const toolLabels = {
-  web_search: ['Searching the web', 'Web search'],
-  web_extract: ['Opening a web page', 'Open web page'],
-  read_file: ['Reading a file', 'Read file'],
-  search_files: ['Searching files', 'Search files'],
-  write_file: ['Writing a file', 'Write file'],
-  terminal: ['Running a command', 'Run command'],
-  image_generate: ['Generating an image', 'Generate image'],
-  video_generate: ['Generating a video', 'Generate video'],
-  vision_analyze: ['Analyzing an image', 'Analyze image'],
-  video_analyze: ['Analyzing a video', 'Analyze video'],
-  browser_navigate: ['Opening a page in the browser', 'Open page in browser'],
-  browser_click: ['Clicking in the browser', 'Click in browser'],
-  browser_type: ['Typing in the browser', 'Type in browser'],
-  patch: ['Editing a file', 'Edit file'],
-  execute_code: ['Running code', 'Run code'],
-  text_to_speech: ['Generating speech', 'Generate speech'],
-  session_search: ['Searching past conversations', 'Search past conversations'],
-  skill_view: ['Reading a skill', 'Read skill'],
-  skills_list: ['Listing skills', 'List skills'],
-  skill_manage: ['Updating a skill', 'Update skill'],
-  delegate_task: ['Delegating a task', 'Delegate task'],
-  cronjob_manage: ['Managing scheduled tasks', 'Manage scheduled tasks'],
-  clarify: ['Asking for clarification', 'Ask for clarification'],
-  memory: ['Managing memory', 'Manage memory'],
-  todo_list: ['Updating the task list', 'Update task list'],
-  tool_call: ['Using a tool', 'Use tool'],
-  tool_search: ['Finding tools', 'Find tools'],
-  tool_describe: ['Checking tool details', 'Check tool details']
-};
-function labelsForTool(name) {
-  if (Object.hasOwn(toolLabels, name)) return toolLabels[name];
-  const words = /^[\w.-]{1,100}$/.test(name)
-    ? name
-        .replace(/^mcp[_.-]+/i, '')
-        .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-        .replace(/[_.-]+/g, ' ')
-        .trim()
-        .toLowerCase()
-    : '';
-  if (words === 'tool' || words.length > 64 || !/[a-z]{2}/.test(words))
-    return ['Using a tool', 'Use tool'];
-  const title = words[0].toUpperCase() + words.slice(1);
-  return [`Using ${title}`, title];
-}
 export function liveToolLabel(message) {
   const call = message?.live && message.calls.at(-1);
   return call ? `${labelsForTool(call.name)[0]}…` : '';
 }
 function activityRow(message) {
-  const {calls, live} = message;
-  if (live) {
+  if (message.live) {
+    const {calls} = message;
     const status = node('p', 'tool-trace tool-live');
     status.setAttribute('aria-hidden', 'true');
     const label = liveToolLabel(message);
@@ -303,29 +258,17 @@ function activityRow(message) {
     } else status.textContent = label;
     return status;
   }
+  const {groups} = message;
+  const count = groups.reduce((total, group) => total + group.count, 0);
   const trace = node('details', 'tool-trace');
   const summary = node('summary');
   summary.append(
     node('span', 'tool-title', 'Tool activity'),
-    node(
-      'span',
-      'tool-count',
-      `${calls.length} ${calls.length === 1 ? 'call' : 'calls'}`
-    )
+    node('span', 'tool-count', `${count} ${count === 1 ? 'call' : 'calls'}`)
   );
   const list = node('ol');
   list.setAttribute('role', 'list');
-  for (let i = 0; i < calls.length; ) {
-    const start = i;
-    const call = calls[i++];
-    const unrecorded = call.state === 'unrecorded';
-    while (
-      calls[i]?.name === call.name &&
-      (calls[i].state === 'unrecorded') === unrecorded
-    )
-      i++;
-    const count = i - start;
-    const [, label] = labelsForTool(call.name);
+  for (const {label, count, unrecorded} of groups) {
     const item = node(
       'li',
       '',
@@ -342,14 +285,25 @@ function sameMessage(a, b) {
   if (a.role === 'separator' || b.role === 'separator')
     return a.role === b.role && a.content === b.content;
   if (a.role === 'activity' || b.role === 'activity') {
+    if (a.role !== b.role || a.live !== b.live) return false;
+    if (a.live)
+      return (
+        a.calls.length === b.calls.length &&
+        a.calls.every(
+          (call, i) =>
+            call.name === b.calls[i].name && call.state === b.calls[i].state
+        )
+      );
     return (
-      a.role === b.role &&
-      a.live === b.live &&
-      a.calls.length === b.calls.length &&
-      a.calls.every(
-        (call, i) =>
-          call.name === b.calls[i].name && call.state === b.calls[i].state
-      )
+      a.groups.length === b.groups.length &&
+      a.groups.every(({label, count, unrecorded}, i) => {
+        const other = b.groups[i];
+        return (
+          label === other.label &&
+          count === other.count &&
+          unrecorded === other.unrecorded
+        );
+      })
     );
   }
   return (
@@ -655,7 +609,11 @@ function scheduledHeader(author, timestamp) {
 }
 
 function messageRow(message, id, images, existing) {
-  if (message.role === 'activity') return activityRow(message);
+  if (message.role === 'activity') {
+    const activity = activityRow(message);
+    if (!message.live) activity.dataset.id = id;
+    return activity;
+  }
   if (message.role === 'separator') {
     const boundary = node('div', 'context-separator', message.content);
     boundary.dataset.id = id;
@@ -1334,6 +1292,8 @@ export function renderMessages(
       old.message.submissionId === message.submissionId &&
       sameMessage(old.message, message)
     ) {
+      if (old !== prior && message.role === 'activity')
+        old.element.dataset.id = id;
       next.set(id, old);
     } else {
       let element;
@@ -1372,6 +1332,8 @@ export function renderMessages(
           };
         });
         element = messageRow(message, id, images);
+        if (element.matches('details.tool-trace') && old?.element.open)
+          element.open = true;
         next.set(id, {message, element, images});
       }
       if (

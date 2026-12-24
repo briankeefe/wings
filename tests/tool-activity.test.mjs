@@ -85,7 +85,12 @@ test('shows live tools, then the exact settled history without exposing argument
         'session.events.since': {
           events: events.filter(event => event.seq > params.last_sequence)
         },
-        'session.transcript': {session_id: sid, rows},
+        'session.transcript': {
+          session_id: sid,
+          rows: params.cursor ? [] : rows,
+          next_cursor: params.order === 'oldest' ? 'stable-prefix' : undefined,
+          reset: false
+        },
         'prompt.receipt': {
           admission_id: admission,
           ref: {profile_id: profile, session_id: sid},
@@ -100,14 +105,18 @@ test('shows live tools, then the exact settled history without exposing argument
                 role: 'assistant',
                 tool_calls: [
                   {
-                    id: 'call',
+                    id: 'private-call-id',
                     function: {name: 'web_search', arguments: 'private query'}
+                  },
+                  {
+                    id: 'unrecorded-private-call-id',
+                    function: {name: 'web_search'}
                   }
                 ]
               },
               {
                 role: 'tool',
-                tool_call_id: 'call',
+                tool_call_id: 'private-call-id',
                 content: '{"error":"private result"}'
               }
             ]
@@ -140,7 +149,7 @@ test('shows live tools, then the exact settled history without exposing argument
   running = true;
   emit('message.start', {});
   emit('tool.start', {
-    tool_id: 'call',
+    tool_id: 'private-call-id',
     name: 'web_search',
     args: {query: 'private query'}
   });
@@ -153,7 +162,7 @@ test('shows live tools, then the exact settled history without exposing argument
     {
       row_kind: 'message',
       role: 'tool',
-      tool_call_id: 'call',
+      tool_call_id: 'private-call-id',
       name: 'web_search'
     },
     message('assistant', 3, 'Could not check.')
@@ -170,18 +179,27 @@ test('shows live tools, then the exact settled history without exposing argument
     execution_generation: 1
   });
   assert.equal(client.execution(root, sid).busy, false);
-  const verify = async () => {
-    const {messages} = await client.openTopic(root);
+  const verify = async entry => {
+    const {messages, history} = await client.openTopic(root, {entry});
     assert.deepEqual(
       messages.map(row => row.role),
       ['user', 'activity', 'assistant']
     );
     assert.equal(messages[1].live, false);
-    assert.deepEqual(messages[1].calls, [
-      {name: 'web_search', state: 'failed'}
+    assert.deepEqual(messages[1].groups, [
+      {label: 'Web search', count: 1, unrecorded: false},
+      {label: 'Web search', count: 1, unrecorded: true}
     ]);
+    assert.deepEqual(history.preview[1].groups, messages[1].groups);
+    assert.doesNotMatch(
+      JSON.stringify(history),
+      /private-call-id|private query|private result|web_search/
+    );
+    return history;
   };
-  await verify();
+  const cached = await verify();
+  assert.equal(cached.parts[0].cursor, 'stable-prefix');
+  await verify(cached);
   client.close();
   client = new HermesClient({});
   await client.connect();

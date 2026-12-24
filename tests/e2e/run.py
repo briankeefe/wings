@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import random
 import re
 import secrets
 import shlex
@@ -70,8 +71,8 @@ def ports():
         return a.getsockname()[1], b.getsockname()[1]
 
 
-def run_check(hermes, python, suite, device, artifacts):
-    browser_suite = suite
+def run_check(hermes, python, suite, device, artifacts, previous_app=None):
+    browser_suite = 'tool-cache-compat' if previous_app else suite
     suite = {
         'instant-resume': 'topic-cache',
         'offline-reading': 'persistent-topic-cache',
@@ -533,6 +534,17 @@ for path, colors in zip(sys.argv[1:], (
                     and 'Directive-only timing fixture' in last_user
                 ):
                     reply = 'MEDIA:/private/fixture-send-diagnostics.png'
+                plain_followup = (
+                    suite == 'tool-labels' and 'Plain follow-up' in last_user
+                )
+                if plain_followup:
+                    reply = 'No tools this time.'
+                budget_note = suite == 'tool-labels' and re.search(
+                    r'Cache budget (one|two)$', last_user.rstrip()
+                )
+                if budget_note:
+                    body = random.Random(0).randbytes(36 * 1024).hex()
+                    reply = f'{budget_note[0]} saved.\n\n{body}'
                 base = {'id': 'fixture-reply', 'created': 1, 'model': 'fixture-model'}
                 message = {'role': 'assistant', 'content': reply}
                 finish_reason = 'stop'
@@ -621,7 +633,7 @@ for path, colors in zip(sys.argv[1:], (
                         elif not release_tool.wait(25):
                             self.send_error(504, 'Browser did not release the parent')
                             return
-                if suite == 'tool-labels':
+                if suite == 'tool-labels' and not plain_followup and not budget_note:
                     if request['messages'][-1]['role'] == 'user':
                         names = (
                             ['vision_analyze']
@@ -894,12 +906,27 @@ server.run()'''
             [python, '-B', '-m', 'hermes_cli.main', 'gateway', 'run', '--no-supervise'],
             hermes,
         )
+        proxy_script = ROOT / 'src/proxy.py'
+        if previous_app:
+            # Keep auth, stock, state and origin fixed while swapping actual app assets.
+            served = home / 'served'
+            served.mkdir()
+            active_assets = home / 'active-assets'
+            active_assets.symlink_to(previous_app / 'src', target_is_directory=True)
+            for item in proxy_script.parent.iterdir():
+                if item.is_file() and item.suffix != '.py':
+                    (served / item.name).symlink_to(active_assets / item.name)
+            shutil.copyfile(proxy_script, served / proxy_script.name)
+            for item in proxy_script.parent.glob('*.py'):
+                if item != proxy_script:
+                    (served / item.name).symlink_to(item)
+            proxy_script = served / proxy_script.name
         proxy = start(
             'proxy',
             [
                 python,
                 '-IB',
-                str(ROOT / 'src/proxy.py'),
+                str(proxy_script),
                 '--port',
                 str(proxy_port),
                 '--upstream-port',
@@ -1032,6 +1059,12 @@ server.run()'''
                 'CHANNELS_TEST_MODEL': model_origin,
                 'CHANNELS_TEST_ARTIFACTS': str(artifacts),
             }
+            if previous_app:
+                browser_env.update(
+                    CHANNELS_PREVIOUS_ASSETS=str(previous_app / 'src'),
+                    CHANNELS_CURRENT_ASSETS=str(ROOT / 'src'),
+                    CHANNELS_ACTIVE_ASSETS=str(active_assets),
+                )
             if suite in ('topic-delete', 'internal-transcript'):
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
             if suite in ('topic-cache', 'persistent-topic-cache'):
@@ -1067,12 +1100,23 @@ def main():
     parser.add_argument('--suite', choices=('all', *SUITES), default='all')
     parser.add_argument('--device', choices=('all', 'phone', 'desktop'), default='all')
     parser.add_argument(
+        '--previous-app',
+        type=Path,
+        help='For tool-labels only: serve both versions from the same disposable origin',
+    )
+    parser.add_argument(
         '--artifacts',
         type=Path,
         required=True,
         help='new directory for browser receipts and screenshots',
     )
     args = parser.parse_args()
+    previous_app = args.previous_app and args.previous_app.resolve()
+    if previous_app and (
+        args.suite != 'tool-labels'
+        or not (previous_app / 'src/push-worker.js').is_file()
+    ):
+        parser.error('--previous-app needs a Wings checkout and --suite tool-labels')
     hermes = args.hermes.resolve()
     python = hermes / '.venv/bin/python'
     revision = subprocess.check_output(
@@ -1095,7 +1139,7 @@ def main():
     artifacts.mkdir(parents=True, exist_ok=False)
     for suite in SUITES if args.suite == 'all' else (args.suite,):
         for device in ('phone', 'desktop') if args.device == 'all' else (args.device,):
-            run_check(hermes, python, suite, device, artifacts)
+            run_check(hermes, python, suite, device, artifacts, previous_app)
 
 
 if __name__ == '__main__':

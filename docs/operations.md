@@ -150,12 +150,13 @@ Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local sessi
 
 ### Recent topic history
 
-Wings automatically stores up to 60 recent saved text messages per registered
-topic in this browser's IndexedDB. Closing the app does not clear them. On a
-connected launch, Wings checks sign-in, origin, account, Hermes profile, the
-authorized topic list, and the topic's exact binding before showing saved
-text. While history is being verified, the preview cannot load media, run
-message actions, or mark an unread reply as read.
+Wings automatically stores up to 60 recent saved text messages and their
+settled tool summaries per registered topic in this browser's IndexedDB.
+Closing the app does not clear them. On a connected launch, Wings checks
+sign-in, origin, account, Hermes profile, the authorized topic list, and
+the topic's exact binding before showing saved history. While history is
+being verified, the preview cannot load media, run message actions, or
+mark an unread reply as read.
 
 IndexedDB retains up to 128 KiB of serialized UTF-8 data per topic and 8 MiB
 total, capped at 256 topic records. It trims the oldest text in a topic first
@@ -173,7 +174,14 @@ effort and the next authorized scope discards the fenced records. Account or
 profile changes discard the former scope; revoked topics, deletion, and
 history binding changes discard their entries. Wings removes the former
 localStorage transcript without reading it on upgrade. IndexedDB stores no
-media, tool payloads, hidden instructions, or unsaved outgoing messages.
+media, tool payloads or raw call IDs, hidden instructions, or unsaved outgoing
+messages. Saved tool activity contains only grouped readable labels, call
+counts, and whether a result was recorded.
+Summaries are an optional field beside the original v1 preview rows. An older
+app can still read the saved text and use offline reading after a rollback.
+If it rewrites a preview without summaries, a newer app restores them on the
+next successful online verification. Summaries share the existing byte limit;
+if a summary alone would crowd out all text, keep the text.
 
 The separate hot memory cache still holds up to eight topics, 300 projected rows
 and 256 KiB per topic, with a 2 MiB total budget. If a complete text-only segment
@@ -197,8 +205,8 @@ sign-out or permission change can’t revoke access while it is disconnected.
 
 Only a network failure on a navigation to `/` or `/index.html` without a query
 string can open the offline page. HTTP errors and sign-in pages are not
-replaced. The page reuses the existing text cache, with names and exact
-bindings for cached topics authorized by the last successful verification.
+replaced. The page reuses the existing text and tool summaries, with names and
+exact bindings for cached topics authorized by the last successful verification.
 Open **Saved conversations**, a chat bookmark, or the last saved topic on a
 bare launch. If that topic or its binding is no longer saved, Wings shows
 the available topics instead. The reader cannot send, fetch more history,
