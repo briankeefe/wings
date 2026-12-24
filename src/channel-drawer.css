@@ -12,6 +12,11 @@
   scrollbar-width: thin;
   padding-block-end: max(20px, env(safe-area-inset-bottom));
 }
+/* Keep focused rows below the sticky tools without scrolling a tool into
+   its own reserved area when the browser reveals the input or selection. */
+#topics:not(:has(#topic-list-tools :focus)) {
+  scroll-padding-block-start: var(--topic-tools-height, 0px);
+}
 .topic-row,
 .deleted-topic {
   display: flex;
@@ -26,16 +31,16 @@
   color: var(--accent);
   box-shadow: none;
 }
-#topic-filter {
+#topic-list-tools {
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
+  overflow-anchor: none;
+}
+#topic-filter {
   padding: 8px max(12px, env(safe-area-inset-right)) 8px
     max(12px, env(safe-area-inset-left));
   background: var(--panel);
-}
-#topics:has(#topic-filter:not([hidden])) {
-  scroll-padding-block-start: 62px;
 }
 .topic-filter-field {
   display: flex;
@@ -106,6 +111,64 @@
 #new-topic {
   width: 44px;
   color: var(--link);
+}
+#new-topic[aria-label='Cancel new topic'] {
+  color: var(--muted);
+}
+#topic-form .channel-item {
+  padding-block: 0;
+}
+#topic-list-tools #topic-form {
+  background: color-mix(in srgb, var(--field) 94%, var(--accent));
+  border-block-end: 1px solid var(--divider);
+}
+#topic-list-tools #topic-form .channel-item {
+  padding-inline-end: 4px;
+}
+#topic-form .channel-item [data-channel-icon],
+#topic-list-tools #topic-submit {
+  color: var(--accent);
+}
+#topic-form :is(#topic-cancel, #topic-submit):focus-visible,
+#topic-name:focus-visible {
+  outline-offset: -2px;
+}
+#topic-list-tools #topic-cancel,
+#topic-list-tools #topic-submit span,
+#topic-task #topic-submit .icon,
+#topic-task #topic-form [data-channel-icon] {
+  display: none;
+}
+#topic-name {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding-inline: 4px;
+  margin-inline-start: -4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--heading);
+  caret-color: var(--accent);
+  font: 550 0.875rem/1.25 var(--sans);
+}
+#topic-name::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+#topic-error {
+  padding: 0 16px 8px;
+  color: var(--muted);
+  font: 0.875rem/1.4 var(--sans);
+}
+#topic-error:empty {
+  display: none;
+}
+#topic-creation-notice:not(.sr) {
+  padding: 8px 16px;
+  background: var(--panel);
+  color: var(--muted);
+  font: 0.875rem/1.4 var(--sans);
 }
 .channel-item {
   display: flex;
@@ -220,13 +283,13 @@
 body:has(dialog:modal) {
   overflow: hidden;
 }
-.compact-task,
+#topic-task,
 #recent-archive,
 #image-preview {
   padding: 0;
   overscroll-behavior: contain;
 }
-:is(.compact-task, #recent-archive, #image-preview)::backdrop {
+:is(#recent-archive, #image-preview)::backdrop {
   background: rgb(8 9 9/0.68);
 }
 .scope-bar {
@@ -241,8 +304,7 @@ body:has(dialog:modal) {
 .scope-bar > :first-child {
   justify-self: start;
 }
-.scope-bar > span,
-.task-eyebrow {
+.scope-bar > span {
   font: 11px/1.5 var(--mono);
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -260,111 +322,48 @@ dialog .scope-bar button:not(.primary) {
   font-weight: 400;
   line-height: 1;
 }
-.task-eyebrow {
-  display: flex;
-  gap: 9px;
-  align-items: center;
-  color: var(--accent);
-}
-.task-eyebrow::before {
-  content: '';
-  width: 22px;
-  border-top: 1px solid currentColor;
-}
-.compact-task {
-  --edge: max(12px, env(safe-area-inset-bottom));
-  --task-padding: clamp(16px, 5vw, 24px);
+#topic-task {
   position: fixed;
-  inset: var(--task-top, 0px) max(12px, env(safe-area-inset-right))
-    calc(100% - var(--task-top, 0px) - var(--task-height, 100dvh))
-    max(12px, env(safe-area-inset-left));
-  width: min(
-    25rem,
-    calc(
-      100% -
-        max(24px, env(safe-area-inset-left) + env(safe-area-inset-right) + 24px)
-    )
+  inset: auto 0 var(--topic-sheet-bottom, 0px);
+  width: 100%;
+  max-width: none;
+  max-height: var(--topic-sheet-height, 100dvh);
+  margin: 0;
+  padding-block-end: max(
+    0px,
+    calc(env(safe-area-inset-bottom) - var(--topic-sheet-bottom, 0px))
   );
-  height: fit-content;
-  max-height: calc(
-    var(--task-height, 100dvh) - max(12px, env(safe-area-inset-top)) -
-      var(--edge)
-  );
-  margin: auto;
-  border-radius: 12px;
-  overflow: hidden;
-  background: var(--panel);
+  border: 0;
+  border-block-start: 1px solid var(--control-border);
+  border-radius: 16px 16px 0 0;
+  background: var(--menu);
 }
-.compact-task[open] {
-  display: flex;
-  flex-direction: column;
+#topic-task::backdrop {
+  background: var(--sheet-scrim, rgb(8 9 9 / 0.62));
 }
-.compact-task > :is(.scope-bar, .dialog-actions) {
-  flex: none;
+#topic-task .channel-item {
+  gap: 8px;
+  padding: 12px max(12px, env(safe-area-inset-right)) 12px
+    max(6px, env(safe-area-inset-left));
 }
-#topic-task[data-kind='create'] {
-  width: min(
-    30rem,
-    calc(
-      100% - max(12px, env(safe-area-inset-left)) -
-        max(12px, env(safe-area-inset-right))
-    )
-  );
-  background: var(--canvas);
+#topic-task #topic-name {
+  font-size: 1rem;
 }
-.task-content {
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: var(--task-padding) var(--task-padding) 8px;
+#topic-task #topic-cancel {
+  padding: 0;
+  border-radius: 8px;
+  color: var(--muted);
 }
-.compact-task h2 {
-  font-size: 2rem;
-  letter-spacing: -0.03em;
-  margin: 10px 0;
-}
-.task-note {
-  font: normal 1rem/1.55 var(--sans);
-}
-#create-fields {
-  margin-top: 20px;
-  padding-top: 14px;
-  border-top: 1px solid var(--divider);
-}
-#topic-task label {
-  margin: 0 0 6px;
-  color: var(--heading);
+#topic-task #topic-submit {
+  padding-inline: 16px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--send);
+  color: var(--on-send);
   font-weight: 650;
 }
-#topic-task label:not(:first-child) {
-  margin-top: 16px;
-}
-#topic-name {
-  width: 100%;
-  min-height: 46px;
-  padding: 8px 12px;
-  background: var(--field);
-  border: 1px solid var(--control-border);
-  border-radius: 6px;
-}
-.compact-task .dialog-actions {
-  justify-content: flex-end;
-  padding: 8px var(--task-padding) var(--task-padding);
-}
-.compact-task .dialog-actions button,
-.deleted-topic button {
-  padding: 0 14px;
-  border-radius: 6px;
-  font: 650 0.9rem/1.3 var(--sans);
-}
-.compact-task .dialog-actions button:not(.primary),
-#recent-archive [data-restore] {
-  border: 1px solid var(--control-border);
-  color: var(--heading);
-}
-#topic-task[data-kind='delete'] #topic-submit {
-  border-color: var(--destructive);
-  color: var(--destructive);
+#topic-task #topic-submit:hover:not(:disabled) {
+  background: var(--accent-hover);
 }
 #topic-task #topic-submit:disabled,
 #reset-start:disabled {
@@ -372,20 +371,20 @@ dialog .scope-bar button:not(.primary) {
   color: var(--muted);
   opacity: 1;
 }
-#topic-error {
-  color: var(--error);
+#topic-task #topic-submit:disabled {
+  border-color: var(--divider);
 }
-#topic-error:empty,
+.deleted-topic button {
+  padding: 0 14px;
+  border-radius: 6px;
+  font: 650 0.9rem/1.3 var(--sans);
+}
+#recent-archive [data-restore] {
+  border: 1px solid var(--control-border);
+  color: var(--heading);
+}
 #archive-status:empty {
   display: none;
-}
-#topic-task [aria-invalid='true'] {
-  border-color: var(--destructive);
-}
-@media (max-width: 740px) {
-  #topic-task[data-kind='create'] {
-    margin-bottom: var(--edge);
-  }
 }
 
 #recent-archive,
@@ -794,39 +793,18 @@ button.channel-item:is(:hover, :active) {
   color: var(--text);
 }
 
-/* Tasks reached from the Topics index; leave Channel settings' delete prompt alone. */
-#topic-task:is([data-kind='create'], [data-kind='restore'])::backdrop {
-  background: color-mix(in srgb, var(--canvas) 65%, #0009);
-}
-:is(
-    #topic-task[data-kind='create'],
-    #topic-task[data-kind='restore'],
-    #recent-archive
-  )
-  :is(.scope-bar > span, .task-eyebrow) {
+#recent-archive .scope-bar > span {
   font: 700 0.6875rem/1.4 var(--sans);
   letter-spacing: 0.12em;
 }
-#topic-task:is([data-kind='create'], [data-kind='restore']) h2,
 #archive-title {
   font-weight: 500;
   letter-spacing: -0.04em;
 }
-#topic-task:is([data-kind='create'], [data-kind='restore']) h2 {
-  font-size: 2.25rem;
-}
-#topic-task:is([data-kind='create'], [data-kind='restore']) #topic-task-note,
 #recent-archive .archive-measure > p {
   font-size: 0.875rem;
   line-height: 1.5;
   color: var(--muted);
-}
-#topic-task:is([data-kind='create'], [data-kind='restore']) .task-content {
-  padding-top: 18px;
-}
-#create-fields {
-  margin-top: 16px;
-  padding-top: 12px;
 }
 #recent-archive .archive-measure {
   max-width: 41rem;

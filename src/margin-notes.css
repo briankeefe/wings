@@ -76,8 +76,7 @@
   :is(
     #app,
     #settings-toast,
-    #topic-task[data-kind='create'],
-    #topic-task[data-kind='restore'],
+    #topic-task,
     #recent-archive,
     #options:has(> :is(#app-settings, #settings-home):not([hidden]))
   ) {
@@ -121,15 +120,14 @@
 }
 :root:is([data-palette='clay'], [data-palette='electric'])
   #topic-rows:not(:empty),
-:root:is([data-palette='clay'], [data-palette='electric'])
-  :is(#topic-task, #reset-confirm) {
+:root:is([data-palette='clay'], [data-palette='electric']) #reset-confirm {
   background: var(--menu);
 }
 :root:is([data-palette='clay'], [data-palette='electric']) #app-save:disabled {
   background: var(--hover);
 }
 :root[data-palette='clay']
-  :is(#options, .compact-task, #recent-archive, #image-preview)::backdrop {
+  :is(#options, #recent-archive, #image-preview)::backdrop {
   background: var(--sheet-scrim);
 }
 /* Inherited aliases have already resolved against the root palette. */
@@ -141,7 +139,7 @@
 }
 #app,
 #settings-home,
-#topic-task:is([data-kind='create'], [data-kind='restore']),
+#topic-task,
 #recent-archive {
   --sans: Commissioner, system-ui, sans-serif;
   --serif: Newsreader, Georgia, serif;
