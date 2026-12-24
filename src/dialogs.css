@@ -236,7 +236,7 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
     border-color: Highlight;
   }
 }
-#scheduled-jobs summary {
+:is(#scheduled-jobs, #send-diagnostics) summary {
   cursor: pointer;
   min-height: 44px;
   align-content: center;
@@ -263,6 +263,53 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
   margin: 3px 0;
   font-size: 0.875rem;
   color: var(--muted);
+}
+#send-diagnostics p {
+  margin: 0 0 12px;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+#send-diagnostics table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-block-end: 12px;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+#send-diagnostics :is(th, td) {
+  padding-block: 8px;
+  padding-inline-end: 8px;
+  border-bottom: 1px solid var(--divider);
+  text-align: start;
+}
+#send-diagnostics td {
+  white-space: nowrap;
+}
+#send-diagnostics th[scope='row'] {
+  font-weight: 400;
+}
+#send-diagnostics ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+#send-diagnostics li {
+  border-top: 1px solid var(--divider);
+}
+#send-diagnostics dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  margin: 0 0 12px;
+  font-size: 0.875rem;
+}
+#send-diagnostics dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+#send-diagnostics button {
+  min-height: 44px;
+  margin-block: 8px;
 }
 #topic-instruction-text {
   display: block;

@@ -48,6 +48,7 @@ ASSETS = {
     'ui.js',
     'channels-view.js',
     'hermes-client.js',
+    'send-diagnostics.js',
     'topic-cache.js',
     'recent-history-worker.js',
     'photo.js',

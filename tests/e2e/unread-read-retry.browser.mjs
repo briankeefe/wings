@@ -12,7 +12,7 @@ import {
   status
 } from './browser.mjs';
 
-await run('unread-read-retry', async ({page}) => {
+await run('unread-read-retry', async ({page, screenshot}) => {
   const fixture = process.env.CHANNELS_TEST_FIXTURE;
   const db = new DatabaseSync(`${fixture}/topics.sqlite`);
   const {id} = db.prepare('SELECT id FROM topics WHERE thread=8').get();
@@ -52,16 +52,17 @@ await run('unread-read-retry', async ({page}) => {
         assert.equal(params.session_id, id);
         reads.push(params.event);
         if (capture?.event === params.event) {
-          capture.resolve((accept = false) =>
-            accept ? server.send(raw) :
-            browser.send(
-              JSON.stringify({
-                jsonrpc: '2.0',
-                id: request,
-                error: {code: -32000, message: 'Read refused'}
-              })
-            )
-          );
+          capture.resolve((accept = false) => {
+            if (accept) server.send(raw);
+            else
+              browser.send(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: request,
+                  error: {code: -32000, message: 'Read refused'}
+                })
+              );
+          });
           capture = undefined;
           return;
         }
@@ -215,18 +216,20 @@ await run('unread-read-retry', async ({page}) => {
   const indexPath = `${fixture}/matrix.json`;
   const index = JSON.parse(readFileSync(indexPath, 'utf8'));
   index.generated_at = Date.now() / 1000;
-  index.replies = [[process.env.CHANNELS_CACHE_SESSION, fresh, index.generated_at + 1]];
+  index.replies = [[process.env.CHANNELS_CACHE_SESSION, fresh, index.generated_at]];
   writeFileSync(`${indexPath}.next`, JSON.stringify(index));
   renameSync(`${indexPath}.next`, indexPath);
   const count = n => page.locator('#latest-unread', {hasText: `${n} unread`})
     .waitFor({state: 'attached'});
   await count(4);
   assert.equal(reads.includes(fresh), false);
+  await screenshot('before-exact-legacy-ack');
   acceptLegacy(true);
   await count(1);
   assert.equal(unread.get(id).seen, 1);
   assert.equal(listed, fresh);
   assert.equal(reads.includes(fresh), false);
+  await screenshot('after-exact-legacy-ack');
   await button(page, 'Jump to latest 1 unread').click();
   await cleared();
   assert.equal(reads.at(-1), fresh);

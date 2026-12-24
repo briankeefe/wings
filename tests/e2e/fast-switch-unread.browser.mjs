@@ -21,9 +21,12 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     await row(name).click();
     await status(page, 'Ready');
   };
+  let modelCase = 0;
+  const prepare = text => draft(page).fill(`Survey fixture ${++modelCase}\n${text}`);
   const rpc = async path => {
     const result = await fetch(`${process.env.CHANNELS_TEST_MODEL}/${path}`, {
-      method: 'POST'
+      method: 'POST',
+      body: path === 'release-reply' ? String(modelCase) : undefined
     });
     assert.ok(result.ok, path);
     if (path === 'publish') holdUnread = false;
@@ -103,7 +106,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   };
   for (const timing of ['before-ack', 'after-ack']) {
     holdAck = timing === 'before-ack';
-    await draft(page).fill(`Prepare the survey (${timing}).`);
+    await prepare(`Prepare the survey (${timing}).`);
     await button(page, 'Send').click();
     if (timing === 'before-ack')
       await eventually(
@@ -191,7 +194,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     return 'in view';
   };
   const send = async text => {
-    await draft(page).fill(text);
+    await prepare(text);
     await button(page, 'Send').click();
     await status(page, 'Receiving reply');
   };
@@ -292,13 +295,16 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   await send('Prepare a survey while history stalls.');
   holdHistory = true;
   const delayed = await settle(prior.length + 1);
-  await eventually(() => listedUnread === delayed[0] && heldHistory.length,
-    'The unread event arrived while the transcript was still blocked');
+  await eventually(
+    () => listedUnread === delayed[0] && heldHistory.length,
+    'The unread event arrived while the transcript was still blocked'
+  );
   const available = Date.now();
   await page.locator('#latest-unread', {hasText: '1 unread'}).waitFor({
     state: 'attached'
   });
-  assert.ok(Date.now() - available < 2000, 'Foreground deferral is bounded');
+  const blockedTranscriptToBubbleMs = Date.now() - available;
+  assert.ok(blockedTranscriptToBubbleMs < 2000, 'Foreground deferral is bounded');
   assert.deepEqual(reads, prior, 'No exact read while verification is blocked');
   await feed.evaluate(el => (el.scrollTop = 0));
   holdHistory = false;
@@ -306,8 +312,10 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   await status(page, 'Ready');
   await button(page, 'Jump to latest 1 unread').click();
   prior = delayed.reverse();
-  await eventually(() => reads.length === prior.length && !listedUnread,
-    'Revealing the held reply acknowledges its exact row');
+  await eventually(
+    () => reads.length === prior.length && !listedUnread,
+    'Revealing the held reply acknowledges its exact row'
+  );
   assert.deepEqual(reads, prior);
   for (const location of ['below', 'search', 'files', 'menu', 'above']) {
     holdUnread = true;
@@ -381,6 +389,8 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   assert.deepEqual(unlistedReads, []);
   return [
     ...timingEvidence,
+    {blockedTranscriptToBubbleMs},
+    'Foreground reply does not flash; unavailable transcript releases the unread indicator',
     'before and after acknowledgement: switch, settle, project, prefetch, and exact read',
     'late publication stays badge-free after a long follow-up and after switching topics',
     'a subsequent unseen reply stays unread until revealed, including above/below the viewport, Search, Files and menus',

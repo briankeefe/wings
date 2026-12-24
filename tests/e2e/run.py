@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -58,6 +59,7 @@ SUITES += (
     'topic-filter',
     'draft-continuity',
     'topic-instructions',
+    'send-diagnostics',
 )
 
 
@@ -131,6 +133,7 @@ for path, colors in zip(sys.argv[1:], (
         release = Event()
         release_tool = Event()
         release_reply = Event()
+        survey_replies = {}
         late_started = Event()
         process_gate = home / 'process.fifo'
         process_writer = None
@@ -178,6 +181,12 @@ for path, colors in zip(sys.argv[1:], (
                     return
                 if suite == 'background-work' and self.path == '/release-process':
                     release_process()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if suite == 'fast-switch-unread' and self.path == '/release-reply':
+                    case = self.rfile.read(int(self.headers['Content-Length'])).decode()
+                    survey_replies.setdefault(case, Event()).set()
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -501,11 +510,29 @@ for path, colors in zip(sys.argv[1:], (
                 if suite == 'live-reply' and 'Seed reading history' in last_user:
                     reply = 'Reading history.\n\n' + 'An older note.\n' * 75
                 if suite == 'fast-switch-unread':
-                    if not release_reply.wait(30):
+                    case = re.search(r'Survey fixture ([0-9]+)\b', last_user)
+                    if case is None:
+                        self.send_error(400, 'Missing survey fixture case')
+                        return
+                    if not survey_replies.setdefault(case[1], Event()).wait(30):
                         self.send_error(504, 'Browser did not release the reply')
                         return
-                    release_reply.clear()
                     reply = 'The survey reply is ready.'
+                if (
+                    suite == 'send-diagnostics'
+                    and 'Hold diagnostic reply:' in last_user
+                ):
+                    if not release_reply.wait(25):
+                        self.send_error(
+                            504, 'Browser did not release the diagnostic reply'
+                        )
+                        return
+                    release_reply.clear()
+                if (
+                    suite == 'send-diagnostics'
+                    and 'Directive-only timing fixture' in last_user
+                ):
+                    reply = 'MEDIA:/private/fixture-send-diagnostics.png'
                 base = {'id': 'fixture-reply', 'created': 1, 'model': 'fixture-model'}
                 message = {'role': 'assistant', 'content': reply}
                 finish_reason = 'stop'

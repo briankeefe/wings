@@ -377,11 +377,13 @@ export class HermesClient {
   #onChange;
   #onReply;
   #onDisconnect;
+  #diagnosticView;
 
-  constructor({onChange, onReply, onDisconnect}) {
+  constructor({onChange, onReply, onDisconnect, diagnosticView}) {
     this.#onChange = onChange;
     this.#onReply = onReply;
     this.#onDisconnect = onDisconnect;
+    this.#diagnosticView = diagnosticView;
   }
 
   get profile() {
@@ -571,6 +573,8 @@ export class HermesClient {
       call.reject(error);
     }
     link.calls.clear();
+    for (const {timing} of link.diagnosticSends?.values() ?? [])
+      timing.renderView = undefined;
     for (const topic of this.#topics.values())
       if (topic.mount?.link === link) topic.mount = undefined;
     link.socket?.close();
@@ -595,7 +599,7 @@ export class HermesClient {
     return link;
   }
 
-  #call(link, method, params = {}, signal) {
+  #call(link, method, params = {}, signal, diagnostic) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.#link !== link || link.socket?.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Hermes disconnected.'));
@@ -618,6 +622,21 @@ export class HermesClient {
       link.calls.set(id, {resolve, reject, cleanup});
       try {
         link.socket.send(JSON.stringify({jsonrpc: '2.0', id, method, params}));
+        if (diagnostic) {
+          diagnostic.timing.mark('dispatch');
+          (link.diagnosticTopics ??= new WeakSet()).add(diagnostic.topic);
+          link.diagnosticCalls ??= new Map();
+          link.diagnosticSends ??= new Map();
+          // The UI can stop awaiting an RPC once exact delivery is proved.
+          // Observe a late response by its RPC ID without keeping the call alive.
+          for (const [map, key] of [
+            [link.diagnosticCalls, id],
+            [link.diagnosticSends, params.submission_id]
+          ]) {
+            if (map.size === 100) map.delete(map.keys().next().value);
+            map.set(key, diagnostic);
+          }
+        }
       } catch (error) {
         cleanup();
         reject(error);
@@ -666,6 +685,17 @@ export class HermesClient {
         if (mount.events) mount.events.push(event);
         else {
           const change = this.#observe(topic, event);
+          if (link.diagnosticTopics?.has(topic)) {
+            if (topic.mount !== mount) {
+              // A replay gap cannot establish when the first text arrived.
+              link.diagnosticTopics.delete(topic);
+              for (const diagnostic of link.diagnosticSends.values())
+                if (diagnostic.topic === topic) {
+                  diagnostic.gap = true;
+                  diagnostic.timing.renderView = undefined;
+                }
+            } else this.#diagnoseEvent(link, topic, event, change);
+          }
           if (change === 'reply') this.#onReply?.(topic.root);
           else if (change) this.#change(link, id);
         }
@@ -673,6 +703,24 @@ export class HermesClient {
       return;
     }
     if (frame.method !== undefined) return;
+    const diagnostic = link.diagnosticCalls?.get(frame.id);
+    if (diagnostic) {
+      link.diagnosticCalls.delete(frame.id);
+      const {topic, timing} = diagnostic;
+      const receipt = frame.result;
+      if (frame.error) {
+        timing.mark('response');
+        timing.finish('submit-error');
+      } else if (
+        ADMISSION_ID.test(receipt?.admission_id ?? '') &&
+        receipt.ref?.session_id === topic.target &&
+        receipt.ref?.profile_id === this.#profile
+      ) {
+        timing.mark('response');
+        if (topic.reply?.admission === receipt.admission_id)
+          this.#attributeReply(topic.reply, diagnostic);
+      }
+    }
     const call = link.calls.get(frame.id);
     if (!call) return;
     call.cleanup();
@@ -688,6 +736,49 @@ export class HermesClient {
       ].includes(error.reason);
       call.reject(error);
     } else call.resolve(frame.result);
+  }
+
+  #attributeReply(reply, {timing, gap}) {
+    if (gap || !reply.diagnostic) return;
+    const {first, view, outcome} = reply.diagnostic;
+    if (first !== undefined && !timing.observed) {
+      timing.observed = true;
+      timing.renderView = view;
+      timing.mark('first', first);
+    }
+    if (outcome) timing.finish(outcome);
+  }
+
+  #diagnoseEvent(link, topic, event, change) {
+    const reply = topic.reply;
+    if (!reply) return;
+    const terminal = change === true && event.type === 'message.complete';
+    if (change === 'reply' || terminal) {
+      const sample = (reply.diagnostic ??= {});
+      if (
+        sample.first === undefined &&
+        !reply.muted &&
+        !reply.stopped &&
+        (terminal
+          ? event.payload?.status === 'complete' && reply.completedText
+          : previewText(reply.parts[event.payload.segment]))
+      ) {
+        sample.first = performance.now();
+        sample.view = this.#diagnosticView?.(topic.root);
+      }
+      if (terminal)
+        sample.outcome =
+          event.payload?.status === 'interrupted'
+            ? 'interrupted'
+            : event.payload?.status === 'error'
+              ? 'reply-error'
+              : sample.first !== undefined
+                ? 'replied'
+                : 'no-output';
+    } else if (event.type !== 'session.info') return;
+    const id = topic.admissions.get(reply.admission)?.submissionId;
+    const diagnostic = link.diagnosticSends.get(id);
+    if (diagnostic?.topic === topic) this.#attributeReply(reply, diagnostic);
   }
 
   #change(link, id) {
@@ -1742,7 +1833,7 @@ export class HermesClient {
     submissionId,
     fence,
     attachments,
-    {guard, ack, voice, onInitialize, onSubmit}
+    {guard, ack, voice, timing, onInitialize, onSubmit}
   ) {
     let link, topic, uploads;
     try {
@@ -1811,7 +1902,8 @@ export class HermesClient {
               : {}),
           ...uploads
         },
-        ack
+        ack,
+        timing && {topic, timing}
       );
     } catch (error) {
       if (
