@@ -109,6 +109,11 @@ function isCronNote(row) {
     }
   });
 }
+function cronTimestamp({timestamp}) {
+  // Stock emits Unix seconds; keep values representable by Date.
+  if (Number.isFinite(timestamp) && timestamp > 0 && timestamp <= 8.64e12)
+    return timestamp;
+}
 function isInternalInput(row) {
   return (
     row.display_kind === 'internal_notification' ||
@@ -138,13 +143,14 @@ function cacheRow(row) {
     return null;
   const {completion_note, completion_admission, delegation_id, submission_id} =
     display_metadata ?? {};
+  const scheduled = isCronNote(row);
   return {
     row_kind,
     role,
     row_id,
     display_kind,
     display_metadata: {
-      completion_note: isCronNote(row)
+      completion_note: scheduled
         ? ['["cron"]']
         : Array.isArray(completion_note)
           ? []
@@ -154,11 +160,12 @@ function cacheRow(row) {
       submission_id
     },
     truncated,
+    timestamp: scheduled ? cronTimestamp(row) : undefined,
     silent: role === 'assistant' ? row.text.trim() === '[SILENT]' : undefined,
     text:
       role === 'assistant'
         ? assistantText(row.text)
-        : isInternalInput(row) && !isCronNote(row)
+        : isInternalInput(row) && !scheduled
           ? ''
           : row.text,
     channel_images: row.channel_images,
@@ -174,12 +181,13 @@ function historyPreview(messages) {
     i >= 0 && count < recentTopicMessages;
     i--
   ) {
-    const {id, role, text, content, submissionId, truncated} = messages[i];
+    const {id, role, text, content, submissionId, truncated, timestamp} =
+      messages[i];
     if (role !== 'separator') {
       if (role !== 'user' && role !== 'assistant' && role !== 'cron') continue;
       count++;
     }
-    preview.push({id, role, text, content, submissionId, truncated});
+    preview.push({id, role, text, content, submissionId, truncated, timestamp});
   }
   return preview.reverse();
 }
@@ -1590,8 +1598,10 @@ export class HermesClient {
           files: [],
           truncated: row.truncated
         };
-        if (role === 'cron')
+        if (role === 'cron') {
           message.event = row.display_metadata?.completion_admission;
+          message.timestamp = cronTimestamp(row);
+        }
         if (role === 'assistant') message.event = `reply:${row.row_id}`;
         if (role === 'user') {
           message.submissionId = row.display_metadata?.submission_id;

@@ -305,21 +305,12 @@
   letter-spacing: -0.035em;
   color: var(--heading);
 }
-.reply-copy :is(h1, h2, h3, h4, h5, h6):not(:is(h1, h2):first-child) {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-block: 1.7em 0.75em;
+.reply-copy :is(h1, h2, h3, h4, h5, h6):not(:where(:is(h1, h2):first-child)) {
+  margin-block: 19px 6px;
   font: 650 0.75rem/1.4 var(--mono);
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--link);
-}
-.reply-copy :is(h1, h2, h3, h4, h5, h6):not(:is(h1, h2):first-child)::after {
-  content: '';
-  flex: 1;
-  min-width: 12px;
-  border-block-start: 1px solid var(--divider);
 }
 .reply-copy > :first-child {
   margin-block-start: 0;
@@ -351,7 +342,8 @@
 }
 .reply-copy hr {
   border: 0;
-  border-block-start: 1px solid var(--divider);
+  block-size: 0.85em;
+  margin-block: 0;
 }
 .reply-copy code {
   font: 400 0.82em var(--mono);
@@ -753,6 +745,9 @@
   }
   .conversation .msg + .msg {
     margin-top: 15px;
+  }
+  .cron-header {
+    gap: 10px;
   }
   .conversation .msg p,
   .reply-copy {

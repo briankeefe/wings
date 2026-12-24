@@ -75,6 +75,26 @@ await run('internal-transcript', async ({page, screenshot}) => {
     'Substantive recovery replies still support Copy and Reply'
   );
   const scheduled = feed.getByRole('article', {name: 'Scheduled result'});
+  const persistedTime = original.at(-1).timestamp * 1000;
+  const checkTime = async () => {
+    const time = scheduled.locator('time');
+    assert.equal(
+      await time.getAttribute('datetime'),
+      new Date(persistedTime).toISOString()
+    );
+    assert.equal(
+      await time.textContent(),
+      await page.evaluate(
+        stamp =>
+          new Date(stamp).toLocaleTimeString(undefined, {
+            hour: 'numeric',
+            minute: '2-digit'
+          }),
+        persistedTime
+      )
+    );
+  };
+  await checkTime();
   assert.equal(
     await scheduled.getByRole('heading').innerText(),
     'Lighthouse weather'
@@ -130,6 +150,7 @@ await run('internal-transcript', async ({page, screenshot}) => {
   await disconnect();
   await eventually(() => replays > 0, 'Reconnect requested stock event replay');
   await status(page, 'Ready');
+  await checkTime();
   assert.deepEqual(
     await articles
       .locator(':scope > p, :scope > .reply-copy')

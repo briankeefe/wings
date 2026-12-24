@@ -57,7 +57,7 @@ Use `--suite pwa-manifest` to verify that Chromium sends the signed-in
 stock Hermes session cookie when fetching the Wings install manifest and parses
 it as a standalone app on phone and desktop.
 
-Use `--suite internal-transcript` to check persisted Hermes automation and recovery inputs, turn-scoped silence, scheduled results, in-topic search, and reconnect on both layouts. The fixture seeds synthetic transcript rows through stock Hermes persistence without running a background command. It also verifies that a real message quoting recovery wording stays visible even when Hermes infers a recovery display kind from the quote.
+Use `--suite internal-transcript` to check persisted Hermes automation and recovery inputs, turn-scoped silence, scheduled Markdown and its persisted local time, in-topic search, and reconnect on both layouts. The fixture seeds synthetic transcript rows through stock Hermes persistence without running a background command. It also verifies that a real message quoting recovery wording stays visible even when Hermes infers a recovery display kind from the quote.
 
 Use `--suite live-reply` to gate three real model chunks and completion independently on stock Hermes. It checks Markdown safety, reconnect replay, topic isolation, Stop, sent-message anchoring, and manual scrolling on both layouts. The Chat header comet stays active as text streams, goes quiet during disconnect or Stop, and returns on reconnect only if the topic is still replying.
 
