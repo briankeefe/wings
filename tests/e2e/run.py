@@ -533,6 +533,8 @@ for path, colors in zip(sys.argv[1:], (
                     and 'Directive-only timing fixture' in last_user
                 ):
                     reply = 'MEDIA:/private/fixture-send-diagnostics.png'
+                if suite == 'tool-labels' and last_user == 'Plain follow-up':
+                    reply = 'No tools this time.'
                 base = {'id': 'fixture-reply', 'created': 1, 'model': 'fixture-model'}
                 message = {'role': 'assistant', 'content': reply}
                 finish_reason = 'stop'
@@ -621,7 +623,7 @@ for path, colors in zip(sys.argv[1:], (
                         elif not release_tool.wait(25):
                             self.send_error(504, 'Browser did not release the parent')
                             return
-                if suite == 'tool-labels':
+                if suite == 'tool-labels' and last_user != 'Plain follow-up':
                     if request['messages'][-1]['role'] == 'user':
                         names = (
                             ['vision_analyze']

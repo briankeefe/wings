@@ -210,6 +210,43 @@ function offlineReader() {
       };
     });
   }
+  // The fallback cannot load the online renderer. Render only the saved
+  // display schema, with native disclosure and no network-backed actions.
+  function toolActivity(row) {
+    const {groups} = row;
+    if (
+      row.live !== false ||
+      !Array.isArray(groups) ||
+      !groups.length ||
+      !groups.every(
+        group =>
+          typeof group?.label === 'string' &&
+          /^[A-Za-z0-9 ]{1,64}$/.test(group.label) &&
+          Number.isSafeInteger(group.count) &&
+          group.count > 0 &&
+          typeof group.unrecorded === 'boolean'
+      )
+    )
+      return;
+    const details = document.createElement('details');
+    details.className = 'tool-trace';
+    const summary = document.createElement('summary');
+    const count = document.createElement('span');
+    const total = groups.reduce((sum, group) => sum + group.count, 0);
+    count.className = 'tool-count';
+    count.textContent = `${total} ${total === 1 ? 'call' : 'calls'}`;
+    summary.append('Tool activity', ' · ', count);
+    const list = document.createElement('ol');
+    list.setAttribute('role', 'list');
+    for (const {label, count, unrecorded} of groups) {
+      const item = document.createElement('li');
+      item.textContent = count > 1 ? `${label} ×${count} ` : `${label} `;
+      if (unrecorded) item.append('No result recorded');
+      list.append(item);
+    }
+    details.append(summary, list);
+    return details;
+  }
 
   async function render(focus = false) {
     reset();
@@ -252,6 +289,11 @@ function offlineReader() {
       heading.textContent = topic.name;
       let place;
       for (const row of preview) {
+        if (row?.role === 'activity') {
+          const details = toolActivity(row);
+          if (details) transcript.append(details);
+          continue;
+        }
         const message = document.createElement(
           row?.role === 'separator' ? 'p' : 'article'
         );
@@ -351,6 +393,9 @@ function offlinePage() {
   }
   .saved-separator,.saved-cron {font: .875rem/1.4 system-ui;color:var(--muted)}
   .saved-separator {text-align:center}
+  #saved-transcript .tool-trace {width:fit-content;color:var(--muted);font:.8125rem/1.4 system-ui}
+  .tool-trace summary {align-content:center;min-height:44px;cursor:pointer}
+  .tool-trace ol {list-style:none;margin:0;padding-inline-start:1rem}
   #offline-notes {padding-bottom:1rem}
   #offline-notes p:empty {display:none}
   textarea {box-sizing:border-box;width:100%;resize:vertical;padding:.6rem;border:1px solid var(--muted);border-radius:6px;background:var(--panel)}

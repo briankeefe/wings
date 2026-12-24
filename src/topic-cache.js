@@ -31,7 +31,11 @@ export function rememberTopicHistory(scope, id, history) {
     entry.preview = entry.preview.slice();
     size = JSON.stringify(entry).length;
     while (entry.preview.length && size > topicBudget) {
-      entry.preview.shift();
+      if (
+        entry.preview.shift().role === 'activity' &&
+        entry.preview[0]?.role === 'assistant'
+      )
+        entry.preview.shift();
       size = JSON.stringify(entry).length;
     }
   }
@@ -218,25 +222,62 @@ function savedText(text, truncated) {
 
 const serializedBytes = value => encoder.encode(JSON.stringify(value)).length;
 
+function savedActivity(row) {
+  return (
+    row?.role === 'activity' &&
+    row.live === false &&
+    typeof row.id === 'string' &&
+    /^activity:local-[a-f0-9]{64}:(?:[1-9][0-9]*|tail)$/.test(row.id) &&
+    Array.isArray(row.groups) &&
+    row.groups.length > 0 &&
+    row.groups.every(
+      group =>
+        typeof group?.label === 'string' &&
+        /^[A-Za-z0-9 ]{1,64}$/.test(group.label) &&
+        Number.isSafeInteger(group.count) &&
+        group.count > 0 &&
+        typeof group.unrecorded === 'boolean'
+    )
+  );
+}
+
 function diskEntry(id, {target, segments, parts, preview}) {
   const entry = {id, target, segments, parts: [], preview: []};
   let size = serializedBytes(entry);
   for (let i = preview.length - 1; i >= 0; i--) {
-    const {id, role, text, content, truncated, timestamp} = preview[i];
-    if (role !== 'separator' && (!text || !savedText(text, truncated)))
+    const source = preview[i];
+    const {id, role, text, content, truncated, timestamp} = source;
+    if (
+      role === 'activity'
+        ? !savedActivity(source)
+        : role !== 'separator' && (!text || !savedText(text, truncated))
+    )
       continue;
-    const row = {id, role, text, content, timestamp};
-    const added = serializedBytes(row) + Number(entry.preview.length > 0);
+    const row =
+      role === 'activity' ? source : {id, role, text, content, timestamp};
+    // A size-trimmed suffix must not keep text while dropping its activity.
+    const activity =
+      role === 'assistant' && savedActivity(preview[i - 1])
+        ? preview[i - 1]
+        : null;
+    const added =
+      serializedBytes(row) +
+      Number(entry.preview.length > 0) +
+      (activity ? serializedBytes(activity) + 1 : 0);
     if (size + added > diskTopicBudget) break;
     size += added;
     entry.preview.push(row);
+    if (activity) {
+      entry.preview.push(activity);
+      i--;
+    }
   }
   entry.preview.reverse();
-  if (!entry.preview.some(row => row.role !== 'separator')) return;
+  if (!entry.preview.some(row => row.text)) return;
 
   // A cursor may only reuse a complete prefix represented in this window.
-  // Reference the text rather than storing it twice. Other prefixes need the
-  // stock projection for media, tool activity, and hidden turn boundaries.
+  // Tool summaries are for painting, not enough to reconstruct a stock prefix.
+  // Reference only complete text rows rather than storing them twice.
   const offsets = new Map(entry.preview.map((row, offset) => [row.id, offset]));
   entry.parts = parts.map(part => {
     if (!part) return null;
@@ -246,6 +287,7 @@ function diskEntry(id, {target, segments, parts, preview}) {
       const shown = entry.preview[offset];
       if (
         !shown ||
+        row.row_kind !== 'message' ||
         shown.role !== row.role ||
         shown.text !== row.text ||
         (row.display_kind && row.display_kind !== 'steer') ||
@@ -287,6 +329,9 @@ function restoreParts(entry) {
           };
         })
       }
+  );
+  entry.preview = entry.preview.filter(
+    row => row?.role !== 'activity' || savedActivity(row)
   );
   return entry;
 }

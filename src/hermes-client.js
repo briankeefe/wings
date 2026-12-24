@@ -50,8 +50,66 @@ const plainPrompt = value =>
   !/^(?:\/|\[|>|Topic instructions:|Replying to an earlier assistant message:)|@|\r|\n--- Attached Context ---/i.test(
     value
   );
-// Keep tool identity for grouping. The view decides which IDs can be displayed.
+// Keep raw tool names only long enough to compare adjacent call identities.
 const toolName = value => (present(value) ? value : 'tool');
+const toolLabels = {
+  web_search: ['Searching the web', 'Web search'],
+  web_extract: ['Opening a web page', 'Open web page'],
+  read_file: ['Reading a file', 'Read file'],
+  search_files: ['Searching files', 'Search files'],
+  write_file: ['Writing a file', 'Write file'],
+  terminal: ['Running a command', 'Run command'],
+  image_generate: ['Generating an image', 'Generate image'],
+  video_generate: ['Generating a video', 'Generate video'],
+  vision_analyze: ['Analyzing an image', 'Analyze image'],
+  video_analyze: ['Analyzing a video', 'Analyze video'],
+  browser_navigate: ['Opening a page in the browser', 'Open page in browser'],
+  browser_click: ['Clicking in the browser', 'Click in browser'],
+  browser_type: ['Typing in the browser', 'Type in browser'],
+  patch: ['Editing a file', 'Edit file'],
+  execute_code: ['Running code', 'Run code'],
+  text_to_speech: ['Generating speech', 'Generate speech'],
+  session_search: ['Searching past conversations', 'Search past conversations'],
+  skill_view: ['Reading a skill', 'Read skill'],
+  skills_list: ['Listing skills', 'List skills'],
+  skill_manage: ['Updating a skill', 'Update skill'],
+  delegate_task: ['Delegating a task', 'Delegate task'],
+  cronjob_manage: ['Managing scheduled tasks', 'Manage scheduled tasks'],
+  clarify: ['Asking for clarification', 'Ask for clarification'],
+  memory: ['Managing memory', 'Manage memory'],
+  todo_list: ['Updating the task list', 'Update task list'],
+  tool_call: ['Using a tool', 'Use tool'],
+  tool_search: ['Finding tools', 'Find tools'],
+  tool_describe: ['Checking tool details', 'Check tool details']
+};
+export function labelsForTool(name) {
+  if (Object.hasOwn(toolLabels, name)) return toolLabels[name];
+  const words = /^[\w.-]{1,100}$/.test(name)
+    ? name
+        .replace(/^mcp[_.-]+/i, '')
+        .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/[_.-]+/g, ' ')
+        .trim()
+        .toLowerCase()
+    : '';
+  if (words === 'tool' || words.length > 64 || !/[a-z]{2}/.test(words))
+    return ['Using a tool', 'Use tool'];
+  const title = words[0].toUpperCase() + words.slice(1);
+  return [`Using ${title}`, title];
+}
+export function summarizeTools(calls) {
+  const groups = [];
+  let previous;
+  for (const {name, state} of calls) {
+    const unrecorded = state === 'unrecorded';
+    if (previous === name && groups.at(-1).unrecorded === unrecorded)
+      groups.at(-1).count++;
+    else groups.push({label: labelsForTool(name)[1], count: 1, unrecorded});
+    previous = name;
+  }
+  return groups;
+}
 function toolFailed(result) {
   if (typeof result === 'string') {
     try {
@@ -122,19 +180,23 @@ function isInternalInput(row) {
   );
 }
 
+// Stock represents completion notes as user rows, but they do not start turns.
+const startsTurn = row =>
+  row.row_kind === 'message' &&
+  row.role === 'user' &&
+  rowId(row.row_id) &&
+  typeof row.text === 'string' &&
+  !Array.isArray(row.display_metadata?.completion_note) &&
+  !(
+    row.display_kind === 'async_delegation_complete' &&
+    present(row.display_metadata?.delegation_id)
+  );
+
 // Store only the display projection used below, not raw tool output or inputs.
 function cacheRow(row) {
   if (row.row_kind !== 'message') return null;
   const {row_kind, role, row_id, display_kind, display_metadata, truncated} =
     row;
-  if (role === 'tool')
-    return {
-      row_kind,
-      role,
-      tool_call_id: row.tool_call_id,
-      name: row.name,
-      failed: toolFailed(row.content)
-    };
   if (
     (role !== 'user' && role !== 'assistant') ||
     !rowId(row_id) ||
@@ -161,7 +223,10 @@ function cacheRow(row) {
     },
     truncated,
     timestamp: scheduled ? cronTimestamp(row) : undefined,
-    silent: role === 'assistant' ? row.text.trim() === '[SILENT]' : undefined,
+    silent:
+      role === 'assistant'
+        ? (row.silent ?? row.text.trim() === '[SILENT]')
+        : undefined,
     text:
       role === 'assistant'
         ? assistantText(row.text)
@@ -176,17 +241,18 @@ function cacheRow(row) {
 function historyPreview(messages) {
   const preview = [];
   let count = 0;
-  for (
-    let i = messages.length - 1;
-    i >= 0 && count < recentTopicMessages;
-    i--
-  ) {
-    const {id, role, text, content, submissionId, truncated, timestamp} =
-      messages[i];
-    if (role !== 'separator') {
-      if (role !== 'user' && role !== 'assistant' && role !== 'cron') continue;
-      count++;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = messages[i];
+    const {id, role, groups} = row;
+    if (role === 'activity') {
+      if (count === recentTopicMessages && preview.at(-1)?.role !== 'assistant')
+        break;
+      preview.push({id, role, live: false, groups});
+      continue;
     }
+    if (count === recentTopicMessages) break;
+    if (role !== 'separator') count++;
+    const {text, content, submissionId, truncated, timestamp} = row;
     preview.push({id, role, text, content, submissionId, truncated, timestamp});
   }
   return preview.reverse();
@@ -1343,7 +1409,7 @@ export class HermesClient {
         : null;
     if (!canRead()) return;
     let pages = history?.pages;
-    if (!history?.part) {
+    if (!history?.cursor) {
       const page = await this.#call(link, 'session.transcript', {
         session_id: target,
         order: 'latest',
@@ -1364,18 +1430,20 @@ export class HermesClient {
       pages.some(rows => rows.some(row => row.display_kind === 'auto_continue'))
     )
       return null;
-    const {messages} = await this.#messages(
+    const {messages, part} = await this.#messages(
       link,
       {tools: new Map(), admissions: []},
       target,
       false,
-      pages
+      pages,
+      undefined,
+      history
     );
     if (!canRead()) return;
     const parts = segments.map((_, i) =>
       matches ? (saved.parts?.[i] ?? null) : null
     );
-    parts[index] = history?.part ?? null;
+    parts[index] = part;
     if (index) {
       // Warming checks the active segment only. Keep the previously verified
       // archive preview for this exact binding, without fetching older segments.
@@ -1442,19 +1510,19 @@ export class HermesClient {
               signal
             )
           : null;
-      const part = history?.part;
-      if (part) {
-        if (part.rows.length <= remaining) parts[index] = part;
-        remaining = Math.max(0, remaining - part.rows.length);
-      }
-      const {messages} = await this.#messages(
+      const {messages, part} = await this.#messages(
         link,
         mounted,
         segment,
         current,
         history?.pages,
-        signal
+        signal,
+        history
       );
+      if (part) {
+        if (part.size <= remaining) parts[index] = part;
+        remaining = Math.max(0, remaining - part.size);
+      }
       signal?.throwIfAborted();
       if (index)
         messages.unshift({
@@ -1504,8 +1572,9 @@ export class HermesClient {
         ? held.cursor
         : undefined;
     let pages = cursor ? [held.rows] : [];
-    let size = pages[0]?.length ?? 0;
+    let size = cursor ? (held.size ?? held.rows.length) : 0;
     let first = true;
+    let toolTail = cursor && held.rows.at(-1)?.row_kind === 'tool-summary';
     for (;;) {
       if (canRead && !canRead()) return null;
       let page;
@@ -1536,26 +1605,33 @@ export class HermesClient {
         if (!first) return null;
         pages = [];
         size = 0;
+        toolTail = false;
       }
       first = false;
       if (!page.rows.length) {
-        const part =
+        const cacheable =
           size <= topicCacheRows &&
           !pages.some(rows =>
             rows.some(row => row.display_kind === 'auto_continue')
-          )
-            ? {
-                cursor: page.next_cursor,
-                rows: pages.flatMap(rows =>
-                  rows === held?.rows
-                    ? rows
-                    : rows.map(cacheRow).filter(Boolean)
-                )
-              }
-            : null;
-        return {pages, part};
+          );
+        return {
+          pages,
+          size,
+          prefix: held?.rows,
+          cursor: cacheable ? page.next_cursor : undefined
+        };
       }
       if (!page.reset && page.next_cursor === cursor) return null;
+      if (toolTail) {
+        // Display summaries cannot be joined to more raw results for that turn.
+        for (const row of page.rows) {
+          if (startsTurn(row)) {
+            toolTail = false;
+            break;
+          }
+          if (row.role === 'tool') return null;
+        }
+      }
       pages.push(page.rows);
       size += page.rows.length;
       cursor = page.next_cursor;
@@ -1585,44 +1661,49 @@ export class HermesClient {
     return pages.reverse();
   }
 
-  async #messages(link, topic, session_id, current, pages, signal) {
+  async #messages(link, topic, session_id, current, pages, signal, history) {
     signal?.throwIfAborted();
     pages ??= await this.#latestMessages(link, session_id, signal);
     const rows = new Map();
     const messages = [];
     const traces = new Map();
-    let tools = new Map(),
+    const cachedRows = history?.cursor ? [] : null;
+    let cacheable = Boolean(cachedRows);
+    const tools = new Map();
+    let savedGroups,
       recoveryRows,
       turn,
       internalTurn = false,
       answer;
     const flushTools = () => {
-      if (tools.size) {
+      if (tools.size || savedGroups) {
         const trace = {
+          row_kind: 'tool-summary',
           role: 'activity',
           id: `activity:${session_id}:${turn ?? 'tail'}`,
-          calls: [...tools.values()],
+          groups: savedGroups ?? summarizeTools(tools.values()),
           live: false
         };
+        cachedRows?.push(trace);
         traces.set(turn, trace);
         if (answer !== undefined) messages.splice(answer, 0, trace);
         else messages.push(trace);
       }
-      tools = new Map();
+      tools.clear();
+      savedGroups = undefined;
       answer = undefined;
     };
     for (const page of pages) {
       for (const row of page) {
+        if (page === history?.prefix && row.row_kind === 'tool-summary') {
+          savedGroups = row.groups;
+          continue;
+        }
         if (row.row_kind !== 'message') continue;
         if (row.role === 'tool' && present(row.tool_call_id)) {
-          const call = topic.tools.get(row.tool_call_id);
           tools.set(row.tool_call_id, {
             name: toolName(row.name),
-            state:
-              call?.state === 'failed' ||
-              (row.failed ?? toolFailed(row.content))
-                ? 'failed'
-                : 'finished'
+            state: 'finished'
           });
           continue;
         }
@@ -1636,19 +1717,16 @@ export class HermesClient {
         const role = row.role === 'user' && isCronNote(row) ? 'cron' : row.role;
         const text = role === 'assistant' ? assistantText(row.text) : row.text;
         if (row.role === 'user') {
-          // Stock Hermes stores automation inputs as user rows. A completion
-          // note is inserted between turns; it has no assistant reply.
-          const internal = role === 'user' && isInternalInput(row);
-          const note =
-            role === 'cron' ||
-            Array.isArray(row.display_metadata?.completion_note) ||
-            (row.display_kind === 'async_delegation_complete' &&
-              present(row.display_metadata?.delegation_id));
-          internalTurn = internal && !note;
-          if (role === 'user' && !note) {
+          const boundary = startsTurn(row);
+          internalTurn = isInternalInput(row) && boundary;
+          if (boundary) {
             flushTools();
             turn = row.row_id;
           }
+        }
+        if (cachedRows)
+          cachedRows.push(page === history.prefix ? row : cacheRow(row));
+        if (row.role === 'user') {
           // The display RPC also infers auto_continue from a legacy text prefix.
           // Only the raw kind on the same persisted row proves it was synthetic.
           if (role === 'user' && row.display_kind === 'auto_continue') {
@@ -1672,7 +1750,10 @@ export class HermesClient {
                   recoveryRows.add(raw.row_id);
             }
           }
-          if (internal || recoveryRows?.has(row.row_id)) {
+          if (
+            (role === 'user' && isInternalInput(row)) ||
+            recoveryRows?.has(row.row_id)
+          ) {
             // Keep the row anchor for receipts on substantive replies.
             rows.set(row.row_id, {row});
             continue;
@@ -1745,14 +1826,18 @@ export class HermesClient {
         reply.message.replyFor = entry.submissionId;
       if (proof.calls.length) {
         const trace = traces.get(proof.user);
-        if (trace) trace.calls = proof.calls;
-        else
+        const groups = summarizeTools(proof.calls);
+        if (trace) trace.groups = groups;
+        else {
+          // A receipt-only trace has no representative in the cursor prefix.
+          cacheable = false;
           messages.splice(messages.indexOf(reply.message), 0, {
             role: 'activity',
             id: `activity:${session_id}:${proof.user}`,
-            calls: proof.calls,
+            groups,
             live: false
           });
+        }
       }
     };
     // Read ahead on the same authenticated socket, but apply in admission
@@ -1770,7 +1855,12 @@ export class HermesClient {
       receipts.push([entry, pending]);
     }
     for (const receipt of receipts) await applyReceipt(receipt);
-    return {messages};
+    return {
+      messages,
+      part: cacheable
+        ? {cursor: history.cursor, rows: cachedRows, size: history.size}
+        : null
+    };
   }
 
   async #proof(link, session_id, admission_id, entry, signal) {
