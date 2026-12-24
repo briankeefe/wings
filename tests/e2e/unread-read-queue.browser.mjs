@@ -42,6 +42,7 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
       prefix
     );
   const reads = [];
+  const listings = new Map();
   let sockets = 0;
   const wire = (tab, alternateProfile = false) =>
     tab.routeWebSocket('**/api/ws?*', browser => {
@@ -66,6 +67,8 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
       });
       stock.onMessage(raw => {
         const frame = JSON.parse(raw);
+        if (Array.isArray(frame.result?.topics))
+          listings.set(socket, (listings.get(socket) ?? 0) + 1);
         if (
           alternateProfile &&
           describe === frame.id &&
@@ -151,6 +154,43 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   await screenshot('after-held');
 
   const elsewhere = page.url();
+  const hasLock = async key =>
+    (await navigator.locks.query()).held.some(lock => lock.name === key);
+  // The fixture still holds the request. With the socket open, the lock is
+  // released only after the actual client deadline, not a synthetic RPC error.
+  assert.equal(await page.evaluate(hasLock, saved), true);
+  const badgeStart = (await badges(page)).length;
+  await page.waitForFunction(
+    async key =>
+      !(await navigator.locks.query()).held.some(lock => lock.name === key),
+    saved,
+    {timeout: 14000}
+  );
+  const afterDeadline = listings.get(first.socket);
+  const samplesAtDeadline = (await badges(page)).length;
+  await eventually(
+    async () =>
+      listings.get(first.socket) > afterDeadline &&
+      (await badges(page)).length > samplesAtDeadline,
+    'Normal Topics relisted on the same socket after the read deadline'
+  );
+  assert.equal(
+    sockets,
+    first.socket,
+    'The deadline did not restart the socket'
+  );
+  assert.equal(reads.length, 1, 'No same-socket retry after a local deadline');
+  assert.deepEqual(
+    await receipts(page),
+    [saved],
+    'The timed-out receipt stayed queued'
+  );
+  assert.equal(page.url(), elsewhere);
+  assert.equal(await count(page), 0, 'No Topics dot after the deadline');
+  assert.ok((await badges(page)).slice(badgeStart).every(n => n === 0));
+  assert.equal(seen(latest), 0, 'Stock did not commit the held read');
+  await screenshot('after-timeout');
+
   first.drop();
   const reconnect = await attempt(1, latest);
   assert.notEqual(reconnect.socket, first.socket);
@@ -233,9 +273,9 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   );
   await unread(peer, 1);
   assert.equal(seen(fresh), 0);
-  assert.equal(
-    reads.some(read => read.event === fresh),
-    false
+  assert.deepEqual(
+    reads.map(read => read.event),
+    [latest, latest, latest]
   );
   await peer.close();
 
@@ -328,6 +368,8 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   return {
     before: previous ? 'legacy count 3 while exact write held' : null,
     after: 'count 0 while exact write held; stock unread unchanged',
+    timeout:
+      'real 10-second deadline before stock commit; normal relist on the same socket, no retry, durable receipt retained, no re-badge',
     reconnect:
       'new socket and page reload replay off-topic, no app badge flash',
     exact: 'legacy batch retired, separately listed unseen event still unread',

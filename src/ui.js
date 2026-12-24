@@ -3377,12 +3377,11 @@ async function drainTopicReads(owner) {
           // that proves it was committed is still in flight.
           if (active()) await refreshTopics();
         } catch (error) {
-          // The socket can already be closing before its disconnect event.
-          if (typeof error.code !== 'number' && error.name !== 'TimeoutError')
+          // Browser timeouts and disconnects leave the receipt queued for
+          // the next connection. Only a JSON-RPC refusal fails open.
+          if (error instanceof DOMException || typeof error.code !== 'number')
             return;
           if (!active() || retry || pendingReads.get(key) !== read) return;
-          // Disconnected owners leave their receipt queued. A refusal while
-          // still connected fails open, with one normal listing recheck.
           forgetPendingRead(key, read);
           if (refusedReads.size >= pendingReadLimit)
             refusedReads.delete(refusedReads.keys().next().value);
