@@ -2382,13 +2382,8 @@ function renderTopics() {
     const count = topic.unreadCount;
     const unread = visibleUnread(topic);
     badge.hidden = !unread;
-    if (unread) {
-      text(
-        badge.querySelector('.unread-count'),
-        count > 0 && count <= 9 ? String(count) : ''
-      );
+    if (unread)
       text(badge.querySelector('.sr'), count ? `${count} unread` : 'Unread');
-    }
     const row = button.parentElement;
     if (row === cursor) cursor = cursor.nextElementSibling;
     else topicRows.insertBefore(row, cursor);

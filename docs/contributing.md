@@ -130,7 +130,7 @@ outbox slots without opening or acknowledging those topics.
 
 Use `--suite topic-filter` to check local topic and recent-message matches on phone and desktop. It checks pin order and unread status, zero requests while filtering, offline names, clear and Escape restoration, draft isolation, fit at 320 CSS px, and jumping only after the exact result is verified, including a second client starting fresh.
 
-For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve trailing space for unread; the reply progress track uses no layout space.
+For changes to the Topics sidebar, compare a long title’s position and width with and without the unread dot. Both layouts reserve trailing space for the dot; the reply progress track uses no layout space. Check that low and high counts use the same dot, assistive technology still gets the count, and opening the exact unread reply clears the dot.
 
 On Linux x86-64, if Playwright downloads Chromium but stalls extracting it, unpack the pinned [Chrome Headless Shell archive](https://cdn.playwright.dev/builds/cft/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip) with `unzip -o <archive> -d "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217"` and rerun the Python command.
 

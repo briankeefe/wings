@@ -111,19 +111,11 @@ small,
   font: 11px/16px var(--mono);
   color: var(--muted);
 }
-.count,
 .meta,
 .status,
 .section-label {
   font: 12px/1.5 var(--mono);
   color: var(--muted);
-}
-.count {
-  margin-inline-start: auto;
-  padding: 0 5px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  color: var(--heading);
 }
 .screen {
   --measure: min(640px, calc(100% - 64px));
