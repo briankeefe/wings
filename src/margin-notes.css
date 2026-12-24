@@ -125,10 +125,6 @@
   :is(#topic-task, #reset-confirm) {
   background: var(--menu);
 }
-:root:is([data-palette='clay'], [data-palette='electric'])
-  #app[data-page='topics']
-  .channel-item
-  .count,
 :root:is([data-palette='clay'], [data-palette='electric']) #app-save:disabled {
   background: var(--hover);
 }

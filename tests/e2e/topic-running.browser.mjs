@@ -16,7 +16,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
     .filter({hasText: 'Fixture Matrix topic'});
   const indicator = subject.locator('.running-mark');
   const pinned = subject.locator('.pin-mark');
-  const unread = subject.locator('.unread-count');
+  const unread = subject.locator('.unread-mark');
   const other = button(page, 'Other conversation');
   const back = () => button(page, 'Back to Topics').click();
   const actions = () => button(page, 'Topic actions').click();
@@ -44,6 +44,8 @@ await run('topic-running', async ({context, page, screenshot}) => {
     .filter({hasText: 'Other conversation'});
   const second = secondRow.locator('.running-mark');
   await unread.waitFor();
+  const {width: dotWidth, height: dotHeight} = await unread.boundingBox();
+  assert.deepEqual([dotWidth, dotHeight], [8, 8], 'Unread uses the small dot');
   const titleSpan = async row => {
     const {x, width} = await row.locator('.topic-copy').boundingBox();
     return {x, width};
