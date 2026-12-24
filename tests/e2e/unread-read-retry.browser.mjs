@@ -120,9 +120,12 @@ await run('unread-read-retry', async ({page, screenshot}) => {
   await open(target);
   await draft(page).fill('Unsent fixture draft');
   const refuse = await initial();
-  await page.locator('#latest-unread', {hasText: '3 unread'}).waitFor({
-    state: 'attached'
-  });
+  assert.equal(await page.locator('#latest-unread').textContent(), '');
+  assert.equal(
+    unread.get(id).seen,
+    0,
+    'The local clear did not wait for commit'
+  );
   await relisted();
   assert.deepEqual(reads, [latest], 'No duplicate pending read');
   refuse();
@@ -226,9 +229,14 @@ await run('unread-read-retry', async ({page, screenshot}) => {
   renameSync(`${indexPath}.next`, indexPath);
   const count = n => page.locator('#latest-unread', {hasText: `${n} unread`})
     .waitFor({state: 'attached'});
-  await count(4);
+  await count(1);
+  assert.equal(
+    unread.get(id).seen,
+    0,
+    'Only the pending legacy batch was hidden'
+  );
   assert.equal(reads.includes(fresh), false);
-  await screenshot('before-exact-legacy-ack');
+  await screenshot('pending-legacy-with-new-unread');
   acceptLegacy(true);
   await count(1);
   assert.equal(unread.get(id).seen, 1);
@@ -241,7 +249,7 @@ await run('unread-read-retry', async ({page, screenshot}) => {
   db.close();
   return [
     'three-count registry upgraded and acknowledged without guessed predecessors',
-    'in-flight legacy acknowledgement did not clear a newer exact event',
+    'local legacy clear and its eventual acknowledgement left a newer exact event unread',
     'same-socket exact retry',
     'one relist retry on persistent refusal',
     'no read in Search, offscreen, switched away, or before the replacement is revealed'
