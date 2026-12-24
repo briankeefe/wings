@@ -88,6 +88,8 @@ Use `--suite topic-instructions` to check that stock Hermes receives topic guida
 
 Use `--suite tool-labels` for live and expanded vision and MCP labels, matching accessible status, and separate groups for tool IDs that produce the same readable label. It holds stock verification during live settlement, a warm switch, a signed-in page restart, and a staged archive load. It checks the trusted offline reader, unchanged warm cursor traffic, a turn without tools, and that the cached summaries contain no raw tool details.
 
+To check forward and rollback compatibility, add `--previous-app /path/to/previous/wings` to the `tool-labels` runner. Both actual asset versions use one disposable signed-in origin, including service-worker updates, IndexedDB, legacy cursor offsets, and trusted offline reading. The check runs old → new → old → new and tests byte accounting with a transcript over the disk limit.
+
 Use `--suite topic-delete` (Node 22.13+ for built-in SQLite) to check cancel, a real registry write failure and retry, old bookmarks, and reprojected imports on both layouts. The disposable Hermes fixture verifies that the deleted topic’s session, transcript, and uploaded image survive.
 
 Use `--suite topic-cache` to measure first-open transcript requests and bytes,

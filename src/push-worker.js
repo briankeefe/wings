@@ -198,8 +198,10 @@ function offlineReader() {
                 entry?.id === topic.id &&
                 entry.target === topic.target &&
                 Array.isArray(entry.preview)
-              )
+              ) {
                 result.preview = entry.preview;
+                result.toolActivity = entry.toolActivity;
+              }
             };
           };
         } catch {
@@ -212,27 +214,28 @@ function offlineReader() {
   }
   // The fallback cannot load the online renderer. Render only the saved
   // display schema, with native disclosure and no network-backed actions.
-  function toolActivity(row) {
-    const {groups} = row;
+  function toolActivity({id, groups}) {
     if (
-      row.live !== false ||
+      typeof id !== 'string' ||
+      !/^activity:local-[a-f0-9]{64}:(?:[1-9][0-9]*|tail)$/.test(id) ||
       !Array.isArray(groups) ||
       !groups.length ||
       !groups.every(
         group =>
           typeof group?.label === 'string' &&
-          /^[A-Za-z0-9 ]{1,64}$/.test(group.label) &&
+          /^[A-Za-z0-9][A-Za-z0-9 ]{0,63}$/.test(group.label) &&
           Number.isSafeInteger(group.count) &&
           group.count > 0 &&
           typeof group.unrecorded === 'boolean'
       )
     )
       return;
+    const total = groups.reduce((sum, group) => sum + group.count, 0);
+    if (!Number.isSafeInteger(total)) return;
     const details = document.createElement('details');
     details.className = 'tool-trace';
     const summary = document.createElement('summary');
     const count = document.createElement('span');
-    const total = groups.reduce((sum, group) => sum + group.count, 0);
     count.className = 'tool-count';
     count.textContent = `${total} ${total === 1 ? 'call' : 'calls'}`;
     summary.append('Tool activity', ' · ', count);
@@ -288,12 +291,22 @@ function offlineReader() {
     } else {
       heading.textContent = topic.name;
       let place;
-      for (const row of preview) {
-        if (row?.role === 'activity') {
+      const anchors = new Set(preview.map(row => row?.id));
+      anchors.add(null);
+      const byAnchor = new Map();
+      const seen = new Set();
+      if (Array.isArray(result.toolActivity))
+        for (const row of result.toolActivity) {
+          if (!row || !anchors.has(row.before) || seen.has(row.id)) continue;
           const details = toolActivity(row);
-          if (details) transcript.append(details);
-          continue;
+          if (!details) continue;
+          if (!byAnchor.has(row.before)) byAnchor.set(row.before, []);
+          byAnchor.get(row.before).push(details);
+          seen.add(row.id);
         }
+      for (const row of preview) {
+        for (const details of byAnchor.get(row?.id) ?? [])
+          transcript.append(details);
         const message = document.createElement(
           row?.role === 'separator' ? 'p' : 'article'
         );
@@ -321,6 +334,8 @@ function offlineReader() {
         }
         transcript.append(message);
       }
+      for (const details of byAnchor.get(null) ?? [])
+        transcript.append(details);
       section.hidden = false;
       transcript.scrollTop =
         place && Number.isFinite(hint.place.offset)

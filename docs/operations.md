@@ -177,6 +177,11 @@ localStorage transcript without reading it on upgrade. IndexedDB stores no
 media, tool payloads or raw call IDs, hidden instructions, or unsaved outgoing
 messages. Saved tool activity contains only grouped readable labels, call
 counts, and whether a result was recorded.
+Summaries are an optional field beside the original v1 preview rows. An older
+app can still read the saved text and use offline reading after a rollback.
+If it rewrites a preview without summaries, a newer app restores them on the
+next successful online verification. Summaries share the existing byte limit;
+if a summary alone would crowd out all text, keep the text.
 
 The separate hot memory cache still holds up to eight topics, 300 projected rows
 and 256 KiB per topic, with a 2 MiB total budget. If a complete text-only segment

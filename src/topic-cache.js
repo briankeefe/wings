@@ -222,58 +222,96 @@ function savedText(text, truncated) {
 
 const serializedBytes = value => encoder.encode(JSON.stringify(value)).length;
 
-function savedActivity(row) {
+function validActivity({id, groups}) {
   return (
-    row?.role === 'activity' &&
-    row.live === false &&
-    typeof row.id === 'string' &&
-    /^activity:local-[a-f0-9]{64}:(?:[1-9][0-9]*|tail)$/.test(row.id) &&
-    Array.isArray(row.groups) &&
-    row.groups.length > 0 &&
-    row.groups.every(
+    typeof id === 'string' &&
+    /^activity:local-[a-f0-9]{64}:(?:[1-9][0-9]*|tail)$/.test(id) &&
+    Array.isArray(groups) &&
+    groups.length > 0 &&
+    groups.every(
       group =>
         typeof group?.label === 'string' &&
-        /^[A-Za-z0-9 ]{1,64}$/.test(group.label) &&
+        /^[A-Za-z0-9][A-Za-z0-9 ]{0,63}$/.test(group.label) &&
         Number.isSafeInteger(group.count) &&
         group.count > 0 &&
         typeof group.unrecorded === 'boolean'
+    ) &&
+    Number.isSafeInteger(
+      groups.reduce((total, group) => total + group.count, 0)
     )
   );
+}
+
+const displayGroups = groups =>
+  groups.map(({label, count, unrecorded}) => ({label, count, unrecorded}));
+
+function diskActivity(row, before) {
+  if (row?.role !== 'activity' || row.live !== false || !validActivity(row))
+    return;
+  return {
+    before,
+    id: row.id,
+    groups: displayGroups(row.groups)
+  };
 }
 
 function diskEntry(id, {target, segments, parts, preview}) {
   const entry = {id, target, segments, parts: [], preview: []};
   let size = serializedBytes(entry);
+  let activitySize = 0;
+  let hasText = false;
+  const toolActivity = [];
+  const recordSize = record =>
+    record
+      ? serializedBytes(record) +
+        (toolActivity.length ? 1 : ',"toolActivity":[]'.length)
+      : 0;
+  const addActivity = (record, bytes) => {
+    if (!bytes || size + activitySize + bytes > diskTopicBudget) return;
+    activitySize += bytes;
+    toolActivity.push(record);
+  };
   for (let i = preview.length - 1; i >= 0; i--) {
     const source = preview[i];
     const {id, role, text, content, truncated, timestamp} = source;
+    if (role === 'activity') {
+      const record = diskActivity(source, entry.preview.at(-1)?.id ?? null);
+      addActivity(record, recordSize(record));
+      continue;
+    }
     if (
-      role === 'activity'
-        ? !savedActivity(source)
-        : role !== 'separator' && (!text || !savedText(text, truncated))
+      role !== 'separator' &&
+      (!['user', 'assistant', 'cron'].includes(role) ||
+        !text ||
+        !savedText(text, truncated))
     )
       continue;
-    const row =
-      role === 'activity' ? source : {id, role, text, content, timestamp};
-    // A size-trimmed suffix must not keep text while dropping its activity.
-    const activity =
-      role === 'assistant' && savedActivity(preview[i - 1])
-        ? preview[i - 1]
-        : null;
-    const added =
-      serializedBytes(row) +
-      Number(entry.preview.length > 0) +
-      (activity ? serializedBytes(activity) + 1 : 0);
-    if (size + added > diskTopicBudget) break;
+    const row = {id, role, text, content, timestamp};
+    const added = serializedBytes(row) + Number(entry.preview.length > 0);
+    if (size + activitySize + added > diskTopicBudget && !hasText) {
+      // A large tool-only tail must not crowd out all offline text.
+      toolActivity.length = 0;
+      activitySize = 0;
+    }
+    if (size + activitySize + added > diskTopicBudget) break;
+    const record =
+      role === 'assistant' ? diskActivity(preview[i - 1], id) : undefined;
+    const bytes = recordSize(record);
+    if (size + activitySize + added + bytes > diskTopicBudget && hasText) break;
     size += added;
     entry.preview.push(row);
-    if (activity) {
-      entry.preview.push(activity);
+    if (text) hasText = true;
+    if (record) {
+      // For a single oversized pair, keep text rather than losing the topic.
+      addActivity(record, bytes);
       i--;
     }
   }
+  if (!hasText) return;
   entry.preview.reverse();
-  if (!entry.preview.some(row => row.text)) return;
+  // v1 clients must see only the original preview row types and offsets.
+  if (toolActivity.length) entry.toolActivity = toolActivity.reverse();
+  size += activitySize;
 
   // A cursor may only reuse a complete prefix represented in this window.
   // Tool summaries are for painting, not enough to reconstruct a stock prefix.
@@ -330,9 +368,37 @@ function restoreParts(entry) {
         })
       }
   );
-  entry.preview = entry.preview.filter(
-    row => row?.role !== 'activity' || savedActivity(row)
-  );
+  if (Array.isArray(entry.toolActivity)) {
+    const anchors = new Set(entry.preview.map(row => row.id));
+    anchors.add(null);
+    const byAnchor = new Map();
+    const seen = new Set();
+    for (const summary of entry.toolActivity) {
+      if (
+        !summary ||
+        !anchors.has(summary.before) ||
+        seen.has(summary.id) ||
+        !validActivity(summary)
+      )
+        continue;
+      const {before, id, groups} = summary;
+      if (!byAnchor.has(before)) byAnchor.set(before, []);
+      byAnchor.get(before).push({
+        role: 'activity',
+        id,
+        live: false,
+        groups: displayGroups(groups)
+      });
+      seen.add(id);
+    }
+    const preview = [];
+    for (const row of entry.preview) {
+      for (const activity of byAnchor.get(row.id) ?? []) preview.push(activity);
+      preview.push(row);
+    }
+    entry.preview = preview.concat(byAnchor.get(null) ?? []);
+    delete entry.toolActivity;
+  }
   return entry;
 }
 
