@@ -2890,6 +2890,19 @@ async function refreshTopics() {
       renderTopics();
       if (current?.topic.unread && current.topic.unread !== previousUnread)
         refreshCurrent();
+      else if (current?.fresh) {
+        const read = owner.readEvents.get(current.id);
+        if (
+          read?.failed &&
+          !read.rechecked &&
+          read.event === current.topic.unread
+        ) {
+          // A refusal can arrive after the last layout change. Recheck once,
+          // through the same foreground viewport gate, on the normal listing.
+          read.rechecked = true;
+          watchTopicRead(owner, current);
+        }
+      }
     }
   } catch (error) {
     if (connection === owner) {
@@ -3142,9 +3155,14 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
 }
 
 function requestTopicRead(owner, {id, unread: event}, hide = false) {
-  const previous = owner.readEvents.get(id);
-  if (previous?.event === event && !previous.failed) return;
-  const read = {event, hide: hide && previous?.event !== event};
+  let previous = owner.readEvents.get(id);
+  if (previous?.event !== event) previous = undefined;
+  if (previous && (!previous.failed || (hide && previous.rechecked))) return;
+  const read = {
+    event,
+    hide: hide && !previous,
+    rechecked: Boolean(previous && (previous.rechecked || hide))
+  };
   owner.readEvents.set(id, read);
   void owner.client.readTopic(id, event, owner.auth.signal).catch(() => {
     if (connection !== owner || owner.readEvents.get(id) !== read) return;

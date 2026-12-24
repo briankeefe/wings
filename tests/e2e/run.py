@@ -52,6 +52,7 @@ SUITES += (
     'weak-link-delivery',
     'background-outbox',
     'fast-switch-unread',
+    'unread-read-retry',
     'pwa-manifest',
     'topic-filter',
     'draft-continuity',
@@ -71,6 +72,7 @@ def run_check(hermes, python, suite, device, artifacts):
     suite = {
         'instant-resume': 'topic-cache',
         'offline-reading': 'persistent-topic-cache',
+        'unread-read-retry': 'topic-cache',
     }.get(suite, suite)
     with TemporaryDirectory(prefix='channels-e2e-') as directory, ExitStack() as stack:
         home = Path(directory)

@@ -122,6 +122,8 @@ checks tab isolation and attachment omission, and counts actual Send frames.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and control when the real metadata projection is published. A verified reply seen before publication must not flash an unread badge after a follow-up or topic switch. A reply first rendered offscreen, in Search or Files, or behind a menu stays unread until revealed. Neither prefetch nor repeated projection should mark or count an event twice.
 
+Use `--suite unread-read-retry` to refuse a held exact read after the viewport settles on phone and desktop. The normal listing retries it once without reconnecting. Search, scrolling or switching away cannot trigger a read, and a newer unseen reply and a persistently refused event keep their badges.
+
 Use `--suite background-outbox` to switch away from twelve separate deliberate
 Sends before stock receives them. The exact background completions free the
 outbox slots without opening or acknowledging those topics.
