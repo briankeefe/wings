@@ -130,6 +130,8 @@ Use `--suite fast-switch-unread` to hold stock replies, switch before and after 
 
 Use `--suite unread-read-retry` to refuse a held exact read after the viewport settles on phone and desktop. The normal listing retries it once without reconnecting. Search, scrolling or switching away cannot trigger a read, and a newer unseen reply and a persistently refused event keep their badges.
 
+Use `--suite unread-read-queue` on phone and desktop to hold the exact read before committing it, cut its socket, and reload off-topic while it is still pending. It also checks exact legacy and newer event counts, storage failure, tab and identity boundaries, and sign-out. Add `--previous-app /path/to/unchanged/wings` for matched before/after captures with the same stock fixture, origin, and held write.
+
 Use `--suite background-outbox` to switch away from twelve separate deliberate
 Sends before stock receives them. The exact background completions free the
 outbox slots without opening or acknowledging those topics.

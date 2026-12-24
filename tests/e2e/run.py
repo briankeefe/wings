@@ -56,6 +56,7 @@ SUITES += (
     'fast-switch-unread',
     'unread-landing',
     'unread-read-retry',
+    'unread-read-queue',
     'pwa-manifest',
     'topic-filter',
     'topic-create',
@@ -73,11 +74,14 @@ def ports():
 
 
 def run_check(hermes, python, suite, device, artifacts, previous_app=None):
-    browser_suite = 'tool-cache-compat' if previous_app else suite
+    browser_suite = (
+        'tool-cache-compat' if previous_app and suite == 'tool-labels' else suite
+    )
     suite = {
         'instant-resume': 'topic-cache',
         'offline-reading': 'persistent-topic-cache',
         'unread-read-retry': 'topic-cache',
+        'unread-read-queue': 'topic-cache',
     }.get(suite, suite)
     with TemporaryDirectory(prefix='channels-e2e-') as directory, ExitStack() as stack:
         home = Path(directory)
@@ -855,7 +859,8 @@ server.run()'''
                 }
             )
         )
-        if browser_suite == 'unread-read-retry':
+        legacy_unread = browser_suite in ('unread-read-retry', 'unread-read-queue')
+        if legacy_unread:
             # Start the new proxy on the previous registry schema, not on
             # a row injected after migration has already run.
             legacy_topic = 'topic-' + '8' * 32
@@ -998,7 +1003,7 @@ server.run()'''
                         'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
                         (session_id, time.time()),
                     )
-                    if suite == 'topic-cache' and browser_suite != 'unread-read-retry':
+                    if suite == 'topic-cache' and not legacy_unread:
                         registry.execute(
                             'INSERT INTO scheduled_unread(topic,event,stamp,seen) '
                             'SELECT id,?,?,0 FROM topics WHERE thread=8',
@@ -1104,7 +1109,7 @@ def main():
     parser.add_argument(
         '--previous-app',
         type=Path,
-        help='For tool-labels only: serve both versions from the same disposable origin',
+        help='For tool-labels or unread-read-queue: serve both versions from one disposable origin',
     )
     parser.add_argument(
         '--artifacts',
@@ -1115,10 +1120,12 @@ def main():
     args = parser.parse_args()
     previous_app = args.previous_app and args.previous_app.resolve()
     if previous_app and (
-        args.suite != 'tool-labels'
+        args.suite not in ('tool-labels', 'unread-read-queue')
         or not (previous_app / 'src/push-worker.js').is_file()
     ):
-        parser.error('--previous-app needs a Wings checkout and --suite tool-labels')
+        parser.error(
+            '--previous-app needs a Wings checkout and --suite tool-labels or unread-read-queue'
+        )
     hermes = args.hermes.resolve()
     python = hermes / '.venv/bin/python'
     revision = subprocess.check_output(

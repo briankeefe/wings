@@ -50,6 +50,7 @@ ASSETS = {
     'hermes-client.js',
     'send-diagnostics.js',
     'topic-cache.js',
+    'topic-read-queue.js',
     'recent-history-worker.js',
     'photo.js',
     'voice.js',
