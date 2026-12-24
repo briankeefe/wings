@@ -49,7 +49,7 @@ For changes to the Chat reply comet, run `native-timeline` on phone and desktop.
 
 For changes to Topics reply progress, run `--suite topic-running` on phone and desktop. It checks the 2px top-edge track, synchronized horizontal motion across independently running rows, and a steady line in reduced motion and forced colors. It also checks stable title, unread and pin positions, isolation, reconnect, completion, and Stop.
 
-For unread changes, run `fast-switch-unread` and `unread-landing` on phone and desktop. They measure the saved-completion handoff without publishing the fallback index, verify deferred projection and exact read acknowledgement, and check mixed unread history across contexts, explicit navigation, and draft and scroll continuity.
+For unread changes, run `fast-switch-unread`, `unread-read-retry` and `unread-landing` on phone and desktop. They measure the saved-completion handoff without publishing the fallback index, verify deferred publication and per-event read retry, open a pre-upgrade registry with a three-count batch, and exercise mixed contexts, explicit navigation, draft and scroll continuity.
 
 For voice changes, also run `node --test tests/voice.test.mjs` and `PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_voice_proxy.py` with the stock Python environment. Exercise **Start voice** over HTTPS or localhost with microphone permission and working speech providers in a disposable profile. Check one submission per utterance, interruption during playback, mute, permission denial, and leaving Chat while transcription is pending. Keep an unsent draft in the topic and verify it survives. Check that an API key alone never offers GPT-Live. A local WebRTC peer can exercise the subscription wire format; it cannot establish an account’s voice entitlement or verify provider audio quality.
 
@@ -59,7 +59,7 @@ Use `--suite pwa-manifest` to verify that Chromium sends the signed-in
 stock Hermes session cookie when fetching the Wings install manifest and parses
 it as a standalone app on phone and desktop.
 
-Use `--suite internal-transcript` to check persisted Hermes automation and recovery inputs, turn-scoped silence, scheduled results, in-topic search, and reconnect on both layouts. The fixture seeds synthetic transcript rows through stock Hermes persistence without running a background command. It also verifies that a real message quoting recovery wording stays visible even when Hermes infers a recovery display kind from the quote.
+Use `--suite internal-transcript` to check persisted Hermes automation and recovery inputs, turn-scoped silence, scheduled Markdown and its persisted local time, in-topic search, and reconnect on both layouts. The fixture seeds synthetic transcript rows through stock Hermes persistence without running a background command. It also verifies that a real message quoting recovery wording stays visible even when Hermes infers a recovery display kind from the quote.
 
 Use `--suite live-reply` to gate three real model chunks and completion independently on stock Hermes. It checks Markdown safety, reconnect replay, topic isolation, Stop, sent-message anchoring, and manual scrolling on both layouts. The Chat header comet stays active as text streams, goes quiet during disconnect or Stop, and returns on reconnect only if the topic is still replying.
 
@@ -124,13 +124,15 @@ checks tab isolation and attachment omission, and counts actual Send frames.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and control when the real metadata projection is published. A verified reply seen before publication must not flash an unread badge after a follow-up or topic switch. A reply first rendered offscreen, in Search or Files, or behind a menu stays unread until revealed. Neither prefetch nor repeated projection should mark or count an event twice.
 
+Use `--suite unread-read-retry` to refuse a held exact read after the viewport settles on phone and desktop. The normal listing retries it once without reconnecting. Search, scrolling or switching away cannot trigger a read, and a newer unseen reply and a persistently refused event keep their badges.
+
 Use `--suite background-outbox` to switch away from twelve separate deliberate
 Sends before stock receives them. The exact background completions free the
 outbox slots without opening or acknowledging those topics.
 
 Use `--suite topic-filter` to check local topic and recent-message matches on phone and desktop. It checks pin order and unread status, zero requests while filtering, offline names, clear and Escape restoration, draft isolation, fit at 320 CSS px, and jumping only after the exact result is verified, including a second client starting fresh.
 
-For changes to the Topics sidebar, compare a long title’s position and width as unread changes between none, a number, and a dot. Both layouts reserve trailing space for unread; the reply progress track uses no layout space.
+For changes to the Topics sidebar, compare a long title’s position and width with and without the unread dot. Both layouts reserve trailing space for the dot; the reply progress track uses no layout space. Check that low and high counts use the same dot, assistive technology still gets the count, and opening the exact unread reply clears the dot.
 
 On Linux x86-64, if Playwright downloads Chromium but stalls extracting it, unpack the pinned [Chrome Headless Shell archive](https://cdn.playwright.dev/builds/cft/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip) with `unzip -o <archive> -d "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217"` and rerun the Python command.
 

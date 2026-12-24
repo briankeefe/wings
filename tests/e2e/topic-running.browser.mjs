@@ -44,6 +44,8 @@ await run('topic-running', async ({context, page, screenshot}) => {
     .filter({hasText: 'Other conversation'});
   const second = secondRow.locator('.running-mark');
   await unread.waitFor();
+  const {width: dotWidth, height: dotHeight} = await unread.boundingBox();
+  assert.deepEqual([dotWidth, dotHeight], [8, 8], 'Unread uses the small dot');
   const titleSpan = async row => {
     const {x, width} = await row.locator('.topic-copy').boundingBox();
     return {x, width};

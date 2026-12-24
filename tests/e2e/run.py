@@ -53,6 +53,7 @@ SUITES += (
     'background-outbox',
     'fast-switch-unread',
     'unread-landing',
+    'unread-read-retry',
     'pwa-manifest',
     'topic-filter',
     'draft-continuity',
@@ -72,6 +73,7 @@ def run_check(hermes, python, suite, device, artifacts):
     suite = {
         'instant-resume': 'topic-cache',
         'offline-reading': 'persistent-topic-cache',
+        'unread-read-retry': 'topic-cache',
     }.get(suite, suite)
     with TemporaryDirectory(prefix='channels-e2e-') as directory, ExitStack() as stack:
         home = Path(directory)
@@ -813,6 +815,32 @@ server.run()'''
                 }
             )
         )
+        if browser_suite == 'unread-read-retry':
+            # Start the new proxy on the previous registry schema, not on
+            # a row injected after migration has already run.
+            legacy_topic = 'topic-' + '8' * 32
+            with sqlite3.connect(home / 'topics.sqlite') as registry:
+                registry.executescript('''
+                    CREATE TABLE topics (
+                        id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL,
+                        name_source TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                        recent REAL NOT NULL, empty_target TEXT NOT NULL,
+                        thread INTEGER UNIQUE, create_request TEXT UNIQUE
+                    );
+                    CREATE TABLE scheduled_unread (
+                        topic TEXT PRIMARY KEY, event TEXT NOT NULL,
+                        stamp REAL NOT NULL, seen INTEGER NOT NULL,
+                        unread_count INTEGER NOT NULL DEFAULT 1
+                    );
+                ''')
+                registry.execute(
+                    "INSERT INTO topics VALUES (?,'Fixture Matrix topic','directory',0,0,?,8,NULL)",
+                    (legacy_topic, 'empty-' + '8' * 32),
+                )
+                registry.execute(
+                    'INSERT INTO scheduled_unread VALUES (?,?,?,0,3)',
+                    (legacy_topic, 'reply:230', time.time()),
+                )
         logs = []
 
         def start(name, command, cwd):
@@ -915,7 +943,7 @@ server.run()'''
                         'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
                         (session_id, time.time()),
                     )
-                    if suite == 'topic-cache':
+                    if suite == 'topic-cache' and browser_suite != 'unread-read-retry':
                         registry.execute(
                             'INSERT INTO scheduled_unread(topic,event,stamp,seen) '
                             'SELECT id,?,?,0 FROM topics WHERE thread=8',

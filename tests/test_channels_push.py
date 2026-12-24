@@ -254,6 +254,39 @@ class PushTest(IsolatedAsyncioTestCase):
             finally:
                 topics.close()
 
+    async def test_legacy_batch_survives_restart_and_only_acks_its_anchor(self):
+        with TemporaryDirectory() as path:
+            profile = Path(path)
+            state = profile / 'links.sqlite'
+            session = 'local-' + 'a' * 64
+            newer = 'b' * 32
+            with closing(Topics(state, None, profile)) as topics, topics.db:
+                root = topics.create('Archive', 'archive')['session_id']
+                topics.db.execute('INSERT INTO segments VALUES (?,?,0)', (root, session))
+                topics.db.execute(
+                    'INSERT INTO scheduled_unread VALUES (?,?,?,0,3)',
+                    (root, 'reply:3', 3),
+                )
+                topics.store_unread(session, newer, 4)
+            for _ in range(2):
+                with closing(Topics(state, None, profile)) as topics:
+                    row = topics.rows()[0]
+                    self.assertEqual(row['unread_legacy'], 'reply:3')
+                    self.assertEqual(row['unread_events'], ['reply:3', newer])
+                    self.assertEqual(topics.unread_count(), 4)
+                    await topics.mark_read(root, 'reply:2', exact=True)
+                    self.assertEqual(topics.unread_count(), 4)
+            with closing(Topics(state, None, profile)) as topics:
+                await topics.mark_read(root, 'reply:3', exact=True)
+                self.assertEqual(topics.unread_count(), 1)
+                self.assertEqual(topics.rows()[0]['unread_events'], [newer])
+            with closing(Topics(state, None, profile)) as topics:
+                self.assertEqual(topics.unread_count(), 1)
+                await topics.mark_read(root, 'reply:3', exact=True)
+                self.assertEqual(topics.unread_count(), 1)
+                await topics.mark_read(root, newer, exact=True)
+                self.assertEqual(topics.unread_count(), 0)
+
     async def test_terminal_outcomes_do_not_rebadge_through_the_projection(self):
         with TemporaryDirectory() as path, closing(
             Topics(Path(path) / 'links.sqlite', None, Path(path))

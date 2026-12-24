@@ -31,6 +31,8 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   };
   let holdAck, sendId, session, releaseAck, listedUnread;
   let holdUnread = false;
+  let holdHistory = false;
+  const heldHistory = [];
   const completed = new Map();
   const reads = [];
   const unlistedReads = [];
@@ -48,8 +50,13 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
         reads.push(event);
         if (event !== listedUnread) unlistedReads.push(event);
       }
-      if (frame.method === 'session.transcript')
+      if (frame.method === 'session.transcript') {
         prefetches.push(frame.params.session_id);
+        if (holdHistory && frame.params.session_id === session) {
+          heldHistory.push(() => stock.send(raw));
+          return;
+        }
+      }
       stock.send(raw);
     });
     stock.onMessage(raw => {
@@ -82,7 +89,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   await createTopic(page, 'Survey');
   const badge = row('Survey').locator('.unread-mark');
   const comet = row('Survey').locator('.running-mark');
-  const count = n => badge.getByText(`${n} unread`, {exact: true});
+  const unreadSurvey = button(page, 'Survey 1 unread');
   const reply = page.getByText('The survey reply is ready.', {exact: true});
   let prior = [];
   const settle = async count => {
@@ -139,18 +146,13 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
       assert.ok(paintedAt - terminal.at < 1000, 'Live badge precedes the deferred projection');
       assert.deepEqual(await rpc('publish'), events);
     }
-    await count(1).waitFor({state: 'attached'});
-    if (!baseline) {
-      const {width, height} = await badge.boundingBox();
-      assert.equal(width, height);
-      assert.ok(width <= 12, 'The unread mark is a small bubble');
-    }
+    await unreadSurvey.waitFor();
     assert.deepEqual(reads, prior);
     await eventually(
       () => projected() > transcriptRequests,
       'Unread background history was prefetched'
     );
-    await count(1).waitFor({state: 'attached'});
+    assert.equal(await unreadSurvey.isVisible(), true);
     assert.deepEqual(reads, prior);
     await screenshot(`${timing}-after-publish`);
     await row('Survey').click();
@@ -247,6 +249,21 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
     );
   };
 
+  await send('Prepare the survey while I am watching.');
+  const foreground = await settle(prior.length + 1);
+  await seeSavedReply();
+  prior = foreground.reverse();
+  await eventually(
+    () => reads.length === prior.length && !listedUnread,
+    'The live, visible reply is acknowledged'
+  );
+  assert.deepEqual(reads, prior);
+  assert.equal(
+    await flashes.evaluate(state => state.shown),
+    false,
+    'A reply shown in foreground never flashes the unread indicator'
+  );
+
   holdUnread = true;
   await send('Prepare the survey before a long follow-up.');
   const beforeFollowup = await settle(prior.length + 1);
@@ -271,6 +288,27 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   await flashes.evaluate(state => state.observer.disconnect());
   await flashes.dispose();
   await open('Survey');
+
+  await send('Prepare a survey while history stalls.');
+  holdHistory = true;
+  const delayed = await settle(prior.length + 1);
+  await eventually(() => listedUnread === delayed[0] && heldHistory.length,
+    'The unread event arrived while the transcript was still blocked');
+  const available = Date.now();
+  await page.locator('#latest-unread', {hasText: '1 unread'}).waitFor({
+    state: 'attached'
+  });
+  assert.ok(Date.now() - available < 2000, 'Foreground deferral is bounded');
+  assert.deepEqual(reads, prior, 'No exact read while verification is blocked');
+  await feed.evaluate(el => (el.scrollTop = 0));
+  holdHistory = false;
+  for (const release of heldHistory.splice(0)) release();
+  await status(page, 'Ready');
+  await button(page, 'Jump to latest 1 unread').click();
+  prior = delayed.reverse();
+  await eventually(() => reads.length === prior.length && !listedUnread,
+    'Revealing the held reply acknowledges its exact row');
+  assert.deepEqual(reads, prior);
   for (const location of ['below', 'search', 'files', 'menu', 'above']) {
     holdUnread = true;
     const offscreen = location === 'below' || location === 'above';
@@ -338,8 +376,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   const events = await settle(prior.length + 1);
   assert.deepEqual(await rpc('publish'), events);
   await page.goto(`${origin}/#/topics`);
-  await badge.waitFor();
-  await count(1).waitFor({state: 'attached'});
+  await unreadSurvey.waitFor();
   assert.deepEqual(reads, prior);
   assert.deepEqual(unlistedReads, []);
   return [

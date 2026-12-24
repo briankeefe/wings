@@ -973,7 +973,8 @@ def unread_summary(events):
     return dict(
         unread=events[-1][0] if events else None,
         unread_count=sum(count for _, count in events),
-        unread_events=[event for event, count in events if count == 1],
+        unread_events=[event for event, _ in events],
+        unread_legacy=next((event for event, count in events if count > 1), None),
     )
 
 
@@ -1136,8 +1137,8 @@ class Topics:
         return row[0] if row else None
 
     def unread_events(self):
-        # Keep the old aggregate as a migration watermark. Only a singleton has
-        # a fully known identity; a notification action can still clear a legacy batch.
+        # A legacy aggregate retains only its latest identity. Treat it as a
+        # single batch for acknowledgement without guessing its predecessors.
         groups = {}
         for root, event, count, _ in self.db.execute('''
             SELECT topic,event,1,stamp FROM topic_unread_events WHERE seen=0
@@ -1201,8 +1202,7 @@ class Topics:
                     (root, event),
                 ).rowcount
                 updated += self.db.execute(
-                    'UPDATE scheduled_unread SET seen=1 WHERE topic=? AND event=? '
-                    'AND seen=0 AND unread_count=1',
+                    'UPDATE scheduled_unread SET seen=1 WHERE topic=? AND event=? AND seen=0',
                     (root, event),
                 ).rowcount
             else:

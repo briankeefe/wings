@@ -46,6 +46,7 @@ await run('native-timeline', async ({context, page, screenshot}) => {
         scheduledLanding && frame.result.rows.find(row => row.text === first);
       if (scheduled) {
         scheduled.display_kind = 'internal_notification';
+        delete scheduled.timestamp;
         scheduled.display_metadata = {
           completion_note: ['["cron","timeline"]'],
           completion_admission: scheduledEvent
@@ -1082,6 +1083,11 @@ await run('native-timeline', async ({context, page, screenshot}) => {
   await page.goto(`${bookmark}/scheduled/${scheduledEvent}`);
   await status(page, 'Ready');
   const scheduled = page.getByRole('article', {name: 'Scheduled result'});
+  assert.equal(
+    await scheduled.locator('header').textContent(),
+    'Scheduled result',
+    'A scheduled notification without a timestamp has no time or dot'
+  );
   assert.ok(
     Math.abs(
       (await scheduled.boundingBox()).y - (await feed.boundingBox()).y

@@ -47,6 +47,7 @@ let sendAnchor,
   sendRoom = 0;
 let unreadAnchor;
 let offeredPlace, hiddenPlace, readWatch, positionFrame;
+let scheduledTimeFormat;
 const arrivalOffset = 20;
 
 function node(tag, className, text) {
@@ -357,6 +358,7 @@ function sameMessage(a, b) {
     a.text === b.text &&
     a.editFence === b.editFence &&
     a.event === b.event &&
+    a.timestamp === b.timestamp &&
     a.provisional === b.provisional &&
     a.optimistic === b.optimistic &&
     a.settled === b.settled &&
@@ -628,6 +630,30 @@ function insertMessageBody(article, message, before = null) {
   return reply;
 }
 
+function scheduledHeader(author, timestamp) {
+  const header = node('header', 'cron-header');
+  const label = node('span', 'cron-label');
+  label.innerHTML =
+    '<svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>';
+  label.append(node('span', '', author));
+  if (timestamp !== undefined) {
+    const date = new Date(timestamp * 1000);
+    scheduledTimeFormat ??= new Intl.DateTimeFormat(undefined, {
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+    const time = node('time', '', scheduledTimeFormat.format(date));
+    time.dateTime = date.toISOString();
+    const dot = node('span', '', '·');
+    dot.setAttribute('aria-hidden', 'true');
+    const stamp = node('span', 'cron-time');
+    stamp.append(dot, time);
+    label.append(stamp);
+  }
+  header.append(label);
+  return header;
+}
+
 function messageRow(message, id, images, existing) {
   if (message.role === 'activity') return activityRow(message);
   if (message.role === 'separator') {
@@ -653,7 +679,7 @@ function messageRow(message, id, images, existing) {
     message.optimistic && !message.settled ? 'Unconfirmed user message' : author
   );
   article.tabIndex = -1;
-  if (scheduled) article.append(node('span', 'meta', author));
+  if (scheduled) article.append(scheduledHeader(author, message.timestamp));
   const reply = insertMessageBody(article, message);
   for (const file of message.files) {
     const url = fileURL(file.url);
@@ -810,9 +836,10 @@ jumpLatest.onclick = () => {
   feed.focus({preventScroll: true});
 };
 
-export function watchRead(watch) {
+export function watchRead(watch, retry) {
   readWatch = watch;
-  schedulePosition();
+  if (retry) checkVisibleRows(retry);
+  else schedulePosition();
 }
 function schedulePosition() {
   positionFrame ??= requestAnimationFrame(updatePosition);
@@ -832,6 +859,9 @@ function updatePosition() {
     offerPlace();
   const hideLatest = Boolean(offeredPlace) || bottomGap() < 36;
   if (jumpLatest.hidden !== hideLatest) jumpLatest.hidden = hideLatest;
+  checkVisibleRows();
+}
+function checkVisibleRows(retry) {
   if (
     !readWatch?.active() ||
     page ||
@@ -840,9 +870,7 @@ function updatePosition() {
     document.querySelector('dialog[open], :popover-open')
   )
     return;
-  checkVisibleRows();
-}
-function checkVisibleRows() {
+  if (bottomPosition !== undefined && bottomGap() > 1 && !movedUp()) return;
   // Clip to both the feed and the visible screen (including a mobile keyboard).
   const clip = feed.getBoundingClientRect();
   const viewport = window.visualViewport;
@@ -871,7 +899,8 @@ function checkVisibleRows() {
     row = row.nextElementSibling
   ) {
     const message = rows.get(row.dataset.id)?.message;
-    if (!readWatch.wants(message)) continue;
+    if ((retry && !retry.has(message?.event)) || !readWatch.wants(message))
+      continue;
     const rect = row.getBoundingClientRect();
     const visibleTop = Math.max(top, rect.top);
     const visibleBottom = Math.min(bottom, rect.bottom);

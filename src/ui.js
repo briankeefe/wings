@@ -412,6 +412,8 @@ function saveResume() {
 
 feed.addEventListener('scroll', () => {
   if (document.hidden || !current?.snapshot) return;
+  if (current.foregroundUnread && readingPlace())
+    finishForegroundUnread(current);
   resumeSaveTimer ??= setTimeout(saveResume, 150);
 });
 
@@ -2338,6 +2340,7 @@ topicsPane.addEventListener('scroll', () => {
 window.addEventListener('blur', () => {
   topicContacts.clear();
   cancelTopicVoice();
+  finishForegroundUnread(current);
 });
 
 function renderTopics() {
@@ -2378,8 +2381,10 @@ function renderTopics() {
     button.querySelector('.pin-mark').hidden = !topic.pinned;
     const badge = button.querySelector('.unread-mark');
     const count = visibleUnreadCount(topic);
-    badge.hidden = !count;
-    if (count) text(badge.querySelector('.sr'), `${count} unread`);
+    const unread = count || (!topic.unreadCount && topic.unread);
+    badge.hidden = !unread;
+    if (unread)
+      text(badge.querySelector('.sr'), count ? `${count} unread` : 'Unread');
     const row = button.parentElement;
     if (row === cursor) cursor = cursor.nextElementSibling;
     else topicRows.insertBefore(row, cursor);
@@ -2626,6 +2631,7 @@ function showRoute(
   clearTimeout(current?.historyCheck);
   current?.deliveryCheck?.abort();
   current?.cancelSend?.();
+  finishForegroundUnread(current);
   current = topic
     ? {
         id,
@@ -2861,11 +2867,23 @@ function setUnreadBadge(count) {
   navigator.setAppBadge?.(count).catch(() => {});
 }
 
+function finishForegroundUnread(view) {
+  if (!view?.foregroundUnread) return;
+  clearTimeout(view.foregroundUnread.timer);
+  delete view.foregroundUnread;
+  syncUnreadBadge();
+  renderTopics();
+}
+
 function visibleUnreadCount(topic) {
   let count = topic?.unreadCount ?? 0;
   if (count)
     for (const event of topic.unreadEvents)
-      if (connection?.readEvents.get(event)?.hide) count--;
+      if (
+        connection?.readEvents.get(event)?.hide ||
+        (current?.id === topic.id && current.foregroundUnread?.events.has(event))
+      )
+        count--;
   return count;
 }
 
@@ -2896,6 +2914,42 @@ async function refreshTopics() {
       const previousUnread = current?.topic.unreadEvents;
       const previous = topics;
       topics = new Map(listing.map(topic => [String(topic.id), topic]));
+      const view = current;
+      const next = topics.get(view?.id);
+      const arrivals = [];
+      if (next?.unreadCount)
+        for (const event of next.unreadEvents)
+          if (!previousUnread?.has(event)) arrivals.push(event);
+      // Stock can publish unread before the foreground transcript mounts the
+      // same row. Defer only these new replies until the viewport can decide.
+      if (
+        arrivals.length &&
+        view?.snapshot &&
+        !view.snapshot.partial &&
+        !view.unreadLanding &&
+        view.scheduled === undefined &&
+        !backPending &&
+        !topicsReturn &&
+        !app.inert &&
+        workspace.hidden &&
+        topicSettings.hidden &&
+        !document.hidden &&
+        document.hasFocus() &&
+        !document.querySelector('dialog[open], :popover-open') &&
+        !readingPlace()
+      )
+        for (const event of arrivals)
+          if (
+            event.startsWith('reply:') &&
+            event !== next.legacyUnread &&
+            !view.snapshot.messages.some(message => message.event === event)
+          ) {
+            view.foregroundUnread ??= {
+              events: new Set(),
+              timer: setTimeout(() => finishForegroundUnread(view), 750)
+            };
+            view.foregroundUnread.events.add(event);
+          }
       pruneResume(resumeBeforeList);
       reconcileReadEvents(owner);
       syncUnreadBadge();
@@ -2905,11 +2959,19 @@ async function refreshTopics() {
       if (!backPending)
         applyLocation(Boolean(current && !topics.has(current.id)));
       renderTopics();
-      if (
-        current?.topic.unreadCount &&
-        [...current.topic.unreadEvents].some(event => !previousUnread?.has(event))
-      )
-        refreshCurrent();
+      if (current === view && arrivals.length) refreshCurrent();
+      else if (current?.fresh && current.topic.unreadCount) {
+        let retry;
+        for (const event of current.topic.unreadEvents) {
+          const read = owner.readEvents.get(event);
+          if (read?.failed && !read.rechecked) {
+            read.rechecked = true;
+            (retry ??= new Set()).add(event);
+          }
+        }
+        // Keep the normal viewport gate and recheck each failed event only once.
+        if (retry) watchTopicRead(owner, current, retry);
+      }
     }
   } catch (error) {
     if (connection === owner) {
@@ -3163,8 +3225,12 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
 
 function requestTopicRead(owner, id, event, hide = false) {
   const previous = owner.readEvents.get(event);
-  if (previous && !previous.failed) return;
-  const read = {id, hide: hide && !previous};
+  if (previous && (!previous.failed || (hide && previous.rechecked))) return;
+  const read = {
+    id,
+    hide: hide && !previous,
+    rechecked: Boolean(previous && (previous.rechecked || hide))
+  };
   owner.readEvents.set(event, read);
   void owner.client.readTopic(id, event, owner.auth.signal).catch(() => {
     if (connection !== owner || owner.readEvents.get(event) !== read) return;
@@ -3183,11 +3249,11 @@ function reconcileReadEvents(owner) {
   for (const topic of topics.values())
     if (topic.unreadCount)
       for (const event of topic.unreadEvents)
-        if (seenReplies.get(event) === topic.id)
+        if (event !== topic.legacyUnread && seenReplies.get(event) === topic.id)
           requestTopicRead(owner, topic.id, event, true);
 }
 
-function watchTopicRead(owner, view) {
+function watchTopicRead(owner, view, retry) {
   const {id, snapshot} = view;
   watchRead({
     active: () =>
@@ -3219,9 +3285,9 @@ function watchTopicRead(owner, view) {
           seenReplies.delete(seenReplies.keys().next().value);
       }
       if (topics.get(id)?.unreadEvents.has(event))
-        requestTopicRead(owner, id, event);
+        requestTopicRead(owner, id, event, view.foregroundUnread?.events.has(event));
     }
-  });
+  }, retry);
 }
 
 async function readCurrent(owner) {
@@ -3414,7 +3480,13 @@ async function readCurrent(owner) {
       if (target.fresh && target.recentJump) revealRecentMessage(target);
       if (target.fresh) saveResume();
     }
-    if (target.fresh) watchTopicRead(owner, target);
+    if (target.fresh) {
+      if (target.foregroundUnread) {
+        watchTopicRead(owner, target, target.foregroundUnread.events);
+        finishForegroundUnread(target);
+      }
+      watchTopicRead(owner, target);
+    }
   } catch (error) {
     if (!ownsRead()) return;
     read.abort();
@@ -3432,6 +3504,7 @@ async function readCurrent(owner) {
       invalidateTopicHistory(target);
     target.fresh = false;
     target.readFailed = !target.dirty;
+    if (target.readFailed) finishForegroundUnread(target);
     if (target.readFailed) delete target.recentJump;
     if (target.readFailed && target.snapshot) target.snapshot.running = false;
   } finally {
@@ -3827,6 +3900,7 @@ function closeConnection() {
     current.fresh = false;
     current.liveHistory = false;
     delete current.recentJump;
+    finishForegroundUnread(current);
   }
   clearTimeout(owner?.warmTimer);
   owner?.auth.abort();
@@ -4164,6 +4238,7 @@ document.addEventListener('visibilitychange', () => {
     refreshTopics();
     refreshCurrent();
   } else {
+    finishForegroundUnread(current);
     stopVoice();
     controls();
     saveResume();
