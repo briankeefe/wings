@@ -228,13 +228,16 @@ class PushTest(IsolatedAsyncioTestCase):
             index.stamp += 1
             topics.refresh()
             self.assertEqual(topics.rows()[0]['unread_count'], 10)
+            self.assertEqual(topics.rows()[0]['unread_events'][0], first)
             socket = ChannelSocket(None, None, topics)
             socket.profile = path
             socket.listed.add(topic)
             await socket.dispatch('topic.read', {'session_id': topic, 'event': first})
             self.assertEqual(topics.rows()[0]['unread'], latest)
-            self.assertEqual(topics.rows()[0]['unread_count'], 10)
-            await socket.dispatch('topic.read', {'session_id': topic, 'event': latest})
+            self.assertEqual(topics.rows()[0]['unread_count'], 9)
+            await topics.mark_read(topic, first)
+            self.assertEqual(topics.rows()[0]['unread_count'], 9)
+            await topics.mark_read(topic, latest)
             topics.close()
             topics = Topics(state, None, Path(path))
             try:
@@ -250,6 +253,133 @@ class PushTest(IsolatedAsyncioTestCase):
                 self.assertEqual(topics.rows()[0]['unread_count'], 1)
             finally:
                 topics.close()
+
+    async def test_legacy_batch_survives_restart_and_only_acks_its_anchor(self):
+        with TemporaryDirectory() as path:
+            profile = Path(path)
+            state = profile / 'links.sqlite'
+            session = 'local-' + 'a' * 64
+            newer = 'b' * 32
+            with closing(Topics(state, None, profile)) as topics, topics.db:
+                root = topics.create('Archive', 'archive')['session_id']
+                topics.db.execute('INSERT INTO segments VALUES (?,?,0)', (root, session))
+                topics.db.execute(
+                    'INSERT INTO topic_unread_events VALUES (?,?,?,0,3,1)',
+                    (root, 'reply:3', 3),
+                )
+                topics.store_unread(session, newer, 4)
+                topics.mirror_unread(root)
+            for _ in range(2):
+                with closing(Topics(state, None, profile)) as topics:
+                    row = topics.rows()[0]
+                    self.assertEqual(row['unread_legacy'], 'reply:3')
+                    self.assertEqual(row['unread_events'], ['reply:3', newer])
+                    self.assertEqual(topics.unread_count(), 4)
+                    await topics.mark_read(root, 'reply:2', exact=True)
+                    self.assertEqual(topics.unread_count(), 4)
+            with closing(Topics(state, None, profile)) as topics:
+                await topics.mark_read(root, 'reply:3', exact=True)
+                self.assertEqual(topics.unread_count(), 1)
+                self.assertEqual(topics.rows()[0]['unread_events'], [newer])
+            with closing(Topics(state, None, profile)) as topics:
+                self.assertEqual(topics.unread_count(), 1)
+                await topics.mark_read(root, 'reply:3', exact=True)
+                self.assertEqual(topics.unread_count(), 1)
+                await topics.mark_read(root, newer, exact=True)
+                self.assertEqual(topics.unread_count(), 0)
+
+    async def test_previous_writer_preserves_exact_reads_and_unread_on_reopen(self):
+        with TemporaryDirectory() as path:
+            profile = Path(path)
+            state = profile / 'links.sqlite'
+            with closing(Topics(state, None, profile)) as topics, topics.db:
+                root = topics.create('Rollback fixture', 'rollback-fixture')['session_id']
+                for event, stamp in (('reply:1', 1), ('reply:2', 2)):
+                    topics.store_unread(root, event, stamp)
+                topics.mirror_unread(root)
+            with closing(Topics(state, None, profile)) as topics:
+                await topics.mark_read(root, 'reply:2', exact=True)
+            with closing(sqlite3.connect(state)) as previous, previous:
+                # Prior releases only write the aggregate: replay a read row,
+                # then publish a new result while the current proxy is off.
+                for event, stamp in (('reply:2', 2), ('reply:3', 3)):
+                    previous.execute('''
+                        INSERT INTO scheduled_unread VALUES (?,?,?,0,1)
+                        ON CONFLICT(topic) DO UPDATE SET event=excluded.event,stamp=excluded.stamp,
+                            seen=0,unread_count=CASE WHEN seen=1 THEN 1 ELSE unread_count+1 END
+                        WHERE (excluded.stamp,excluded.event)>(scheduled_unread.stamp,scheduled_unread.event)
+                            AND excluded.event!=scheduled_unread.event
+                    ''', (root, event, stamp))
+                self.assertEqual(
+                    previous.execute('SELECT event,unread_count FROM scheduled_unread').fetchone(),
+                    ('reply:3', 2),
+                )
+            with closing(Topics(state, None, profile)) as topics:
+                self.assertEqual(topics.rows()[0]['unread_events'], ['reply:1', 'reply:3'])
+            with closing(sqlite3.connect(state)) as previous, previous:
+                previous.execute('UPDATE scheduled_unread SET seen=1 WHERE topic=? AND event=?', (root, 'reply:3'))
+            with closing(Topics(state, None, profile)) as topics:
+                self.assertEqual(topics.unread_count(), 0)
+                with topics.db:
+                    topics.store_unread(root, 'reply:4', 4)
+                    topics.mirror_unread(root)
+            with closing(sqlite3.connect(state)) as previous, previous:
+                previous.execute('DELETE FROM topics WHERE id=?', (root,))
+            with closing(Topics(state, None, profile)) as topics:
+                self.assertEqual(topics.rows(), [])
+                self.assertEqual(topics.unread_count(), 0)
+
+    async def test_terminal_outcomes_do_not_rebadge_through_the_projection(self):
+        with TemporaryDirectory() as path, closing(
+            Topics(Path(path) / 'links.sqlite', None, Path(path))
+        ) as topics:
+            first = topics.create('First', 'one')['session_id']
+            second = topics.create('Second', 'two')['session_id']
+            sid, other = ('local-' + digit * 64 for digit in 'ab')
+            with topics.db:
+                topics.db.executemany(
+                    'INSERT INTO segments VALUES (?,?,0)', [(first, sid), (second, other)]
+                )
+            socket = ChannelSocket(None, None, topics)
+            for session, status, user, reply in (
+                (sid, 'complete', 1, 2),
+                (sid, 'interrupted', 3, 4),
+                (other, 'error', 5, 6),
+                (other, 'complete', 7, 8),
+            ):
+                socket.record_completion(
+                    session,
+                    {
+                        'type': 'message.complete',
+                        'payload': {
+                            'status': status,
+                            'text': 'Repeated display text',
+                            'persisted_turn': {
+                                'row_ids': [user, reply],
+                                'user_row_id': user,
+                                'final_assistant_row_id': reply,
+                            },
+                        },
+                    },
+                )
+            await topics.mark_read(first, 'reply:2', exact=True)
+            topics.matrix = SimpleNamespace(
+                refresh=lambda: True,
+                stamp=1,
+                rows={},
+                cron=[],
+                replies=[
+                    (sid, 'reply:2', time.time()),
+                    (sid, 'reply:4', time.time()),
+                    (other, 'reply:6', time.time()),
+                    (other, 'reply:8', time.time()),
+                ],
+            )
+            topics.refresh()
+            self.assertEqual(
+                {row['session_id']: row['unread_events'] for row in topics.rows()},
+                {first: [], second: ['reply:8']},
+            )
 
     def test_scheduled_results_advance_topic_recency_once(self):
         with TemporaryDirectory() as directory:
@@ -305,10 +435,12 @@ class PushTest(IsolatedAsyncioTestCase):
             second = topics.create('Second', 'request-two')['session_id']
             scheduled = 'a' * 32
             with topics.db:
-                topics.db.executemany(
-                    'INSERT INTO scheduled_unread VALUES (?,?,?,?,?)',
-                    [(first, 'reply:2', 2, 0, 2), (second, scheduled, 1, 0, 1)],
-                )
+                for topic, event, stamp in (
+                    (first, 'reply:1', 1), (first, 'reply:2', 2), (second, scheduled, 1)
+                ):
+                    topics.store_unread(topic, event, stamp)
+                for topic in (first, second):
+                    topics.mirror_unread(topic)
             topics.close()
             vapid = Vapid()
             vapid.generate_keys()

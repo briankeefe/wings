@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -969,6 +970,15 @@ class MatrixIndex:
             return False
 
 
+def unread_summary(events):
+    return dict(
+        unread=events[-1][0] if events else None,
+        unread_count=sum(count for _, count in events),
+        unread_events=[event for event, _ in events],
+        unread_legacy=next((event for event, count in events if count > 1), None),
+    )
+
+
 class Topics:
     """Private metadata and links, never message content. Stock owns every execution."""
 
@@ -1045,7 +1055,7 @@ class Topics:
                 column[1] == 'unread_count'
                 for column in self.db.execute('PRAGMA table_info(scheduled_unread)')
             ):
-                # The previous schema retained only the latest event, not its unread predecessors.
+                # Legacy aggregates have no predecessor identities.
                 self.db.execute(
                     'ALTER TABLE scheduled_unread ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 1'
                 )
@@ -1062,6 +1072,7 @@ class Topics:
                 WHERE id NOT IN (SELECT id FROM deleted_topics)
                   AND thread NOT IN (SELECT thread FROM deleted_topics WHERE thread IS NOT NULL)
             ''')
+            self.install_unread_bridge()
             key = self.db.execute(
                 'SELECT secret FROM image_authority WHERE singleton=1'
             ).fetchone()
@@ -1073,6 +1084,70 @@ class Topics:
         self.refresh()
         self.lock = asyncio.Lock()
         self.peers = set()
+
+    def install_unread_bridge(self):
+        # Installed in the registry transaction: only the first upgrade copies
+        # aggregates. From then on scheduled_unread is the old app's view/write path.
+        if self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topic_unread_events'"
+        ).fetchone():
+            return
+        self.db.execute('''
+            CREATE TABLE topic_unread_events (
+                topic TEXT NOT NULL, event TEXT NOT NULL, stamp REAL NOT NULL,
+                seen INTEGER NOT NULL, unread_count INTEGER NOT NULL DEFAULT 1,
+                legacy INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(topic,event)
+            )
+        ''')
+        self.db.execute('''
+            INSERT INTO topic_unread_events
+            SELECT u.topic,u.event,u.stamp,u.seen,u.unread_count,1
+            FROM scheduled_unread u JOIN topics t ON t.id=u.topic
+        ''')
+        self.db.execute('''
+            CREATE INDEX pending_topic_unread
+                ON topic_unread_events(topic,stamp,event) WHERE seen=0
+        ''')
+        self.db.execute('''
+            CREATE UNIQUE INDEX legacy_topic_unread ON topic_unread_events(topic) WHERE legacy=1
+        ''')
+        self.db.execute('''
+            CREATE TRIGGER unread_skip_known BEFORE INSERT ON scheduled_unread
+            WHEN NEW.seen=0 AND EXISTS (
+                SELECT 1 FROM topic_unread_events
+                WHERE topic=NEW.topic AND (event=NEW.event
+                    OR legacy=1 AND (stamp,event)>=(NEW.stamp,NEW.event))
+            )
+            BEGIN SELECT RAISE(IGNORE); END
+        ''')
+        for action, change in (
+            ('INSERT', ''),
+            ('UPDATE OF event', 'AND NEW.event!=OLD.event'),
+        ):
+            self.db.execute(f'''
+                CREATE TRIGGER unread_capture_{action.split()[0].lower()}
+                AFTER {action} ON scheduled_unread
+                WHEN NEW.seen=0 {change}
+                BEGIN
+                    INSERT INTO topic_unread_events(topic,event,stamp,seen)
+                    VALUES(NEW.topic,NEW.event,NEW.stamp,0)
+                    ON CONFLICT(topic,event) DO NOTHING;
+                END
+            ''')
+        self.db.execute('''
+            CREATE TRIGGER unread_capture_read AFTER UPDATE OF seen ON scheduled_unread
+            WHEN OLD.seen=0 AND NEW.seen=1 AND OLD.event=NEW.event
+            BEGIN
+                UPDATE topic_unread_events SET seen=1 WHERE topic=NEW.topic AND seen=0;
+            END
+        ''')
+        self.db.execute('''
+            CREATE TRIGGER unread_capture_delete AFTER DELETE ON topics
+            BEGIN
+                DELETE FROM topic_unread_events WHERE topic=OLD.id;
+                DELETE FROM scheduled_unread WHERE topic=OLD.id;
+            END
+        ''')
 
     def refresh(self):
         index = self.matrix
@@ -1093,34 +1168,73 @@ class Topics:
                         for thread, (title, source) in index.rows.items()
                     ),
                 )
-                # Both projections arrive newest first. Count every new event before advancing the watermark.
-                for sid, event, stamp in sorted(
-                    (*index.cron, *index.replies), key=lambda row: (row[2], row[1])
-                ):
-                    row = self.db.execute(
-                        '''
-                        INSERT INTO scheduled_unread(topic,event,stamp,seen)
-                        SELECT t.id, ?, ?, 0 FROM topics t
-                        WHERE t.id=coalesce((SELECT topic FROM segments WHERE segment=?),?)
-                        ON CONFLICT(topic) DO UPDATE SET event=excluded.event,stamp=excluded.stamp,seen=0,
-                            unread_count=CASE WHEN scheduled_unread.seen=1 THEN 1 ELSE scheduled_unread.unread_count+1 END
-                        WHERE (excluded.stamp,excluded.event)>(scheduled_unread.stamp,scheduled_unread.event)
-                            AND excluded.event!=scheduled_unread.event
-                        RETURNING topic
-                    ''',
-                        (event, stamp, sid, sid),
-                    ).fetchone()
-                    if row:
+                changed = set()
+                for sid, event, stamp in (*index.cron, *index.replies):
+                    root = self.store_unread(sid, event, stamp)
+                    if root:
                         if not event.startswith('reply:'):
                             self.db.execute(
                                 'UPDATE topics SET recent=? WHERE id=? AND recent<?',
-                                (stamp, row[0], stamp),
+                                (stamp, root, stamp),
                             )
-                        self.unread_changes.add(row[0])
+                        changed.add(root)
+                for root in changed:
+                    self.mirror_unread(root)
+                self.unread_changes.update(changed)
             self.imported_stamp = index.stamp
         return True
 
+    def store_unread(self, sid, event, stamp, *, seen=False):
+        row = self.db.execute(
+            '''
+            INSERT INTO topic_unread_events(topic,event,stamp,seen)
+            SELECT t.id, ?, ?, ? FROM topics t
+            LEFT JOIN topic_unread_events old ON old.topic=t.id AND old.legacy=1
+            WHERE t.id=coalesce((SELECT topic FROM segments WHERE segment=?),?)
+                AND (old.topic IS NULL OR (?,?)>(old.stamp,old.event))
+            ON CONFLICT(topic,event) DO UPDATE SET seen=1
+                WHERE excluded.seen=1 AND topic_unread_events.seen=0
+                    AND topic_unread_events.legacy=0
+            RETURNING topic
+            ''',
+            (event, stamp, seen, sid, sid, stamp, event),
+        ).fetchone()
+        return row[0] if row else None
+
+    def mirror_unread(self, root):
+        latest = self.db.execute('''
+            SELECT event,stamp,SUM(unread_count) OVER ()
+            FROM topic_unread_events WHERE topic=? AND seen=0
+            ORDER BY stamp DESC,event DESC LIMIT 1
+        ''', (root,)).fetchone()
+        if latest is None:
+            self.db.execute(
+                'UPDATE scheduled_unread SET seen=1 WHERE topic=? AND seen=0', (root,)
+            )
+            return
+        # A new shadow row starts seen so the old writer's insert trigger does
+        # not mistake the mirror for a new projection. Both writes are atomic.
+        self.db.execute('''
+            INSERT INTO scheduled_unread(topic,event,stamp,unread_count,seen)
+            VALUES(?,?,?,?,1) ON CONFLICT(topic) DO NOTHING
+        ''', (root, *latest))
+        self.db.execute('''
+            UPDATE scheduled_unread SET event=?,stamp=?,unread_count=?,seen=0 WHERE topic=?
+        ''', (*latest, root))
+
+    def unread_events(self):
+        # A legacy aggregate retains only its latest identity. Treat it as a
+        # single batch for acknowledgement without guessing its predecessors.
+        groups = {}
+        for root, event, count, _ in self.db.execute('''
+            SELECT topic,event,unread_count,stamp FROM topic_unread_events
+            WHERE seen=0 ORDER BY topic,stamp,event
+        '''):
+            groups.setdefault(root, []).append((event, count))
+        return groups
+
     def rows(self, running=frozenset()):
+        unread = self.unread_events()
         return [
             dict(
                 session_id=root,
@@ -1128,8 +1242,7 @@ class Topics:
                 name_source=source,
                 pinned=bool(pin),
                 last_active_at=recent,
-                unread=event,
-                unread_count=count,
+                **unread_summary(unread.get(root, ())),
                 instructions=instructions,
                 model_family=family,
                 reasoning_effort=effort,
@@ -1137,16 +1250,15 @@ class Topics:
                 history_target=target,
                 running=target in running,
             )
-            for root, title, source, pin, recent, event, count, instructions, family, effort, emoji, target in self.db.execute(
+            for root, title, source, pin, recent, instructions, family, effort, emoji, target in self.db.execute(
                 '''
                     SELECT id,title,name_source,pinned,MAX(recent,COALESCE(
                         (SELECT MAX(s.recent) FROM segments s WHERE s.topic=t.id),0)),
-                        CASE WHEN u.seen=0 THEN u.event END,
-                        CASE WHEN u.seen=0 THEN u.unread_count ELSE 0 END, COALESCE(i.text,''),
+                        COALESCE(i.text,''),
                         COALESCE(m.family,''), COALESCE(m.effort,''), COALESCE(e.emoji,''),
                         COALESCE((SELECT s.segment FROM segments s WHERE s.topic=t.id ORDER BY s.rowid DESC LIMIT 1),
                                  t.empty_target)
-                    FROM topics t LEFT JOIN scheduled_unread u ON u.topic=t.id
+                    FROM topics t
                     LEFT JOIN topic_instructions i ON i.topic=t.id
                     LEFT JOIN topic_models m ON m.topic=t.id
                     LEFT JOIN topic_emoji e ON e.topic=t.id
@@ -1157,23 +1269,37 @@ class Topics:
     def unread_count(self):
         self.refresh()
         return self.db.execute('''
-            SELECT COALESCE(SUM(u.unread_count), 0)
-            FROM scheduled_unread u JOIN topics t ON t.id=u.topic WHERE u.seen=0
+            SELECT COALESCE(SUM(unread_count),0) FROM topic_unread_events WHERE seen=0
         ''').fetchone()[0]
 
-    async def mark_read(self, root, event):
+    async def mark_read(self, root, event, *, exact=False):
         if not isinstance(event, str) or not re.fullmatch(
             r'(?:[a-f0-9]{32}|reply:[1-9][0-9]{0,18})', event
         ):
             raise ValueError('invalid unread event')
         self.refresh()
         with self.db:
-            updated = self.db.execute(
-                'UPDATE scheduled_unread SET seen=1 WHERE topic=? AND event=? AND seen=0 '
-                'AND EXISTS (SELECT 1 FROM topics WHERE id=?)',
-                (root, event, root),
-            )
-        if updated.rowcount:
+            if exact:
+                updated = self.db.execute(
+                    'UPDATE topic_unread_events SET seen=1 WHERE topic=? AND event=? AND seen=0',
+                    (root, event),
+                ).rowcount
+            else:
+                latest = self.db.execute(
+                    '''
+                    SELECT event FROM scheduled_unread WHERE topic=? AND seen=0
+                    ''',
+                    (root,),
+                ).fetchone()
+                if not latest or latest[0] != event:
+                    return
+                updated = self.db.execute(
+                    'UPDATE topic_unread_events SET seen=1 WHERE topic=? AND seen=0',
+                    (root,),
+                ).rowcount
+            if updated:
+                self.mirror_unread(root)
+        if updated:
             await self.changed(root, read_ack=True)
 
     def create(self, title, request):
@@ -1215,7 +1341,6 @@ class Topics:
                     'topic_instructions',
                     'topic_models',
                     'topic_emoji',
-                    'scheduled_unread',
                     'image_guidance_submissions',
                     'topic_instruction_submissions',
                 ):
@@ -1336,13 +1461,66 @@ class ChannelSocket:
                     and self.profile == self.topics.profile
                     and self.children.get(sid, sid) in self.listed
                 ):
+                    try:
+                        changed = self.record_completion(sid, event)
+                    except sqlite3.Error:
+                        changed = None
+                        logging.getLogger(__name__).warning(
+                            'Could not record reply unread state'
+                        )
                     await self.browser.send_str(msg.data)
+                    if changed:
+                        await self.topics.changed(changed)
             elif (
                 self.pending
                 and not self.pending.done()
                 and frame.get('id') == str(self.seq)
             ):
                 self.pending.set_result(frame)
+
+    def record_completion(self, sid, event):
+        if event.get('type') != 'message.complete':
+            return
+        payload = event.get('payload')
+        proof = payload.get('persisted_turn') if isinstance(payload, dict) else None
+        rows = proof.get('row_ids') if isinstance(proof, dict) else None
+        if not isinstance(rows, list):
+            return
+        stamp = time.time()
+        status = payload.get('status')
+        if status in ('error', 'interrupted'):
+            # The fallback projection does not know the terminal outcome.
+            # Remember committed rows from this failed turn, not its text.
+            changed = None
+            with self.topics.db:
+                for row in rows:
+                    if type(row) is int and 0 < row < 2**53:
+                        removed = self.topics.store_unread(
+                            sid, f'reply:{row}', stamp, seen=True
+                        )
+                        changed = removed or changed
+                if changed:
+                    self.topics.mirror_unread(changed)
+            return changed
+        final = proof.get('final_assistant_row_id')
+        user = proof.get('user_row_id')
+        text = payload.get('text')
+        if (
+            status == 'complete'
+            and type(user) is type(final) is int
+            and 0 < user < final < 2**53
+            and user in rows
+            and final in rows
+            and (
+                isinstance(text, str) and text.strip() not in ('', '[SILENT]')
+                or not text and payload.get('response_previewed') is True
+            )
+        ):
+            with self.topics.db:
+                changed = self.topics.store_unread(sid, f'reply:{final}', stamp)
+                if changed:
+                    self.topics.mirror_unread(changed)
+                return changed
 
     async def call(self, method, params):
         self.seq += 1
@@ -1955,7 +2133,7 @@ class ChannelSocket:
                 raise Refusal('invalid_params')
         if method == 'topic.read':
             try:
-                await self.topics.mark_read(root, params.get('event'))
+                await self.topics.mark_read(root, params.get('event'), exact=True)
             except ValueError:
                 raise Refusal('invalid_params') from None
             return {}

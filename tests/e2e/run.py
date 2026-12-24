@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -52,6 +53,7 @@ SUITES += (
     'weak-link-delivery',
     'background-outbox',
     'fast-switch-unread',
+    'unread-landing',
     'unread-read-retry',
     'pwa-manifest',
     'topic-filter',
@@ -131,6 +133,7 @@ for path, colors in zip(sys.argv[1:], (
         release = Event()
         release_tool = Event()
         release_reply = Event()
+        survey_replies = {}
         late_started = Event()
         process_gate = home / 'process.fifo'
         process_writer = None
@@ -178,6 +181,12 @@ for path, colors in zip(sys.argv[1:], (
                     return
                 if suite == 'background-work' and self.path == '/release-process':
                     release_process()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if suite == 'fast-switch-unread' and self.path == '/release-reply':
+                    case = self.rfile.read(int(self.headers['Content-Length'])).decode()
+                    survey_replies.setdefault(case, Event()).set()
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -501,10 +510,13 @@ for path, colors in zip(sys.argv[1:], (
                 if suite == 'live-reply' and 'Seed reading history' in last_user:
                     reply = 'Reading history.\n\n' + 'An older note.\n' * 75
                 if suite == 'fast-switch-unread':
-                    if not release_reply.wait(30):
+                    case = re.search(r'Survey fixture ([0-9]+)\b', last_user)
+                    if case is None:
+                        self.send_error(400, 'Missing survey fixture case')
+                        return
+                    if not survey_replies.setdefault(case[1], Event()).wait(30):
                         self.send_error(504, 'Browser did not release the reply')
                         return
-                    release_reply.clear()
                     reply = 'The survey reply is ready.'
                 if (
                     suite == 'send-diagnostics'
@@ -808,6 +820,13 @@ server.run()'''
                 env=cache_env,
                 check=True,
             )
+        if suite == 'unread-landing':
+            archive, active, missing = ('local-' + digit * 64 for digit in 'abc')
+            unread_fixture = json.loads(subprocess.check_output(
+                [python, '-B', str(HERE / 'unread-landing.seed.py'), archive, active, missing],
+                cwd=hermes,
+                env={**stock_env, 'PYTHONPATH': str(hermes)},
+            ))
         index = home / 'matrix.json'
         index.write_text(
             json.dumps(
@@ -823,6 +842,32 @@ server.run()'''
                 }
             )
         )
+        if browser_suite == 'unread-read-retry':
+            # Start the new proxy on the previous registry schema, not on
+            # a row injected after migration has already run.
+            legacy_topic = 'topic-' + '8' * 32
+            with sqlite3.connect(home / 'topics.sqlite') as registry:
+                registry.executescript('''
+                    CREATE TABLE topics (
+                        id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL,
+                        name_source TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                        recent REAL NOT NULL, empty_target TEXT NOT NULL,
+                        thread INTEGER UNIQUE, create_request TEXT UNIQUE
+                    );
+                    CREATE TABLE scheduled_unread (
+                        topic TEXT PRIMARY KEY, event TEXT NOT NULL,
+                        stamp REAL NOT NULL, seen INTEGER NOT NULL,
+                        unread_count INTEGER NOT NULL DEFAULT 1
+                    );
+                ''')
+                registry.execute(
+                    "INSERT INTO topics VALUES (?,'Fixture Matrix topic','directory',0,0,?,8,NULL)",
+                    (legacy_topic, 'empty-' + '8' * 32),
+                )
+                registry.execute(
+                    'INSERT INTO scheduled_unread VALUES (?,?,?,0,3)',
+                    (legacy_topic, 'reply:230', time.time()),
+                )
         logs = []
 
         def start(name, command, cwd):
@@ -899,6 +944,22 @@ server.run()'''
                 (profile / 'channel_directory.json').write_text(
                     '{"platforms":{"telegram":[]}}'
                 )
+            if suite == 'unread-landing':
+                with sqlite3.connect(home / 'topics.sqlite') as registry:
+                    registry.executemany(
+                        'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
+                        [(archive, 1), (active, 2)],
+                    )
+                    fallback = 'topic-' + 'f' * 32
+                    registry.execute(
+                        "INSERT INTO topics(id,title,name_source,recent,empty_target) "
+                        "VALUES (?,'Unavailable history','custom',0,?)",
+                        (fallback, 'empty-' + 'f' * 32),
+                    )
+                    registry.execute('INSERT INTO segments VALUES (?,?,1)', (fallback, missing))
+                staged = index.with_suffix('.next')
+                staged.write_text(json.dumps({**json.loads(index.read_text()), **unread_fixture}))
+                staged.replace(index)
             if suite in (
                 'internal-transcript',
                 'topic-cache',
@@ -909,7 +970,7 @@ server.run()'''
                         'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
                         (session_id, time.time()),
                     )
-                    if suite == 'topic-cache':
+                    if suite == 'topic-cache' and browser_suite != 'unread-read-retry':
                         registry.execute(
                             'INSERT INTO scheduled_unread(topic,event,stamp,seen) '
                             'SELECT id,?,?,0 FROM topics WHERE thread=8',

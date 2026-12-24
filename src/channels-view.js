@@ -45,6 +45,7 @@ let optimisticRows = new Map(),
   settledImageRow;
 let sendAnchor,
   sendRoom = 0;
+let unreadAnchor;
 let offeredPlace, hiddenPlace, readWatch, positionFrame;
 let scheduledTimeFormat;
 const arrivalOffset = 20;
@@ -828,13 +829,17 @@ jumpLatest.onclick = () => {
     sendAnchor.top = undefined;
     updateSendAnchor();
     feed.setAttribute('data-anchor-send', '');
-  } else followBottom();
+  } else {
+    clearUnreadAnchor();
+    followBottom();
+  }
   feed.focus({preventScroll: true});
 };
 
-export function watchRead(watch) {
+export function watchRead(watch, retry) {
   readWatch = watch;
-  schedulePosition();
+  if (retry) checkVisibleRows(retry);
+  else schedulePosition();
 }
 function schedulePosition() {
   positionFrame ??= requestAnimationFrame(updatePosition);
@@ -854,6 +859,9 @@ function updatePosition() {
     offerPlace();
   const hideLatest = Boolean(offeredPlace) || bottomGap() < 36;
   if (jumpLatest.hidden !== hideLatest) jumpLatest.hidden = hideLatest;
+  checkVisibleRows();
+}
+function checkVisibleRows(retry) {
   if (
     !readWatch?.active() ||
     page ||
@@ -862,9 +870,7 @@ function updatePosition() {
     document.querySelector('dialog[open], :popover-open')
   )
     return;
-  checkVisibleRows();
-}
-function checkVisibleRows() {
+  if (bottomPosition !== undefined && bottomGap() > 1 && !movedUp()) return;
   // Clip to both the feed and the visible screen (including a mobile keyboard).
   const clip = feed.getBoundingClientRect();
   const viewport = window.visualViewport;
@@ -893,7 +899,8 @@ function checkVisibleRows() {
     row = row.nextElementSibling
   ) {
     const message = rows.get(row.dataset.id)?.message;
-    if (!readWatch.wants(message)) continue;
+    if ((retry && !retry.has(message?.event)) || !readWatch.wants(message))
+      continue;
     const rect = row.getBoundingClientRect();
     const visibleTop = Math.max(top, rect.top);
     const visibleBottom = Math.min(bottom, rect.bottom);
@@ -910,6 +917,7 @@ function checkVisibleRows() {
   }
 }
 const positionObserver = new ResizeObserver(schedulePosition);
+const unreadObserver = new ResizeObserver(fitUnreadRoom);
 positionObserver.observe(feed);
 positionObserver.observe(thread);
 window.visualViewport?.addEventListener('resize', schedulePosition);
@@ -946,6 +954,23 @@ function stopSendAnchor() {
   feed.removeAttribute('data-anchor-send');
   setSendRoom(0);
   sendObserver.disconnect();
+}
+function clearUnreadAnchor() {
+  if (!unreadAnchor) return;
+  unreadAnchor = undefined;
+  unreadObserver.disconnect();
+  setSendRoom(0);
+}
+function fitUnreadRoom() {
+  if (unreadAnchor === undefined || !feed.clientHeight) return;
+  const row = rows.get(unreadAnchor)?.element;
+  if (!row) {
+    clearUnreadAnchor();
+    return;
+  }
+  setSendRoom(
+    Math.max(0, row.offsetTop - 8 - (thread.offsetHeight - feed.clientHeight))
+  );
 }
 function updateSendAnchor() {
   const height = feed.clientHeight;
@@ -994,7 +1019,13 @@ feed.addEventListener('scroll', () => {
     return;
   }
   if (bottomPosition !== undefined && movedUp()) stopBottom(true);
-  else if (followPaused && bottomGap() <= 1) followBottom();
+  else if (followPaused && bottomGap() <= 1) {
+    const row = rows.get(unreadAnchor)?.element;
+    if (!row || Math.abs(feed.scrollTop - Math.max(0, row.offsetTop - 8)) > 1) {
+      clearUnreadAnchor();
+      followBottom();
+    }
+  }
 });
 
 export function jump(id) {
@@ -1002,6 +1033,7 @@ export function jump(id) {
   if (!row) return;
   offerPlace();
   if (page === 'search' || !wide.matches) setWorkspace(null);
+  clearUnreadAnchor();
   stopSendAnchor();
   stopBottom();
   clearMatch();
@@ -1010,9 +1042,20 @@ export function jump(id) {
   row.focus({preventScroll: true});
   row.scrollIntoView({block: 'nearest'});
 }
+export function revealUnread(id) {
+  const row = rows.get(String(id))?.element;
+  if (!row) return;
+  stopBottom(true);
+  unreadAnchor = String(id);
+  fitUnreadRoom();
+  unreadObserver.observe(thread);
+  unreadObserver.observe(feed);
+  feed.scrollTop = row.offsetTop - 8;
+}
 export function revealScheduled(messages, event) {
   offerPlace();
   setWorkspace(null);
+  clearUnreadAnchor();
   stopSendAnchor();
   stopBottom();
   clearMatch();
@@ -1177,6 +1220,7 @@ export function clearView() {
   offeredPlace = hiddenPlace = readWatch = undefined;
   returnPlace.hidden = jumpLatest.hidden = true;
   stopBottom();
+  clearUnreadAnchor();
   stopSendAnchor();
   if (preview.open) preview.close();
   imageContent.replaceChildren();
@@ -1234,6 +1278,7 @@ export function renderMessages(
     else if (movedUp()) stopBottom(true);
   }
   if (sent) {
+    clearUnreadAnchor();
     restoreScroll = undefined;
     offerPlace();
     stopBottom(true);

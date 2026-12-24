@@ -164,7 +164,10 @@ await run('instant-resume', async ({context, page, screenshot}) => {
   const db = new DatabaseSync(
     join(process.env.CHANNELS_TEST_FIXTURE, 'topics.sqlite')
   );
-  db.prepare('UPDATE scheduled_unread SET seen=0 WHERE topic=?').run(topicId);
+  db.exec('BEGIN');
+  for (const table of ['topic_unread_events', 'scheduled_unread'])
+    db.prepare(`UPDATE ${table} SET seen=0 WHERE topic=?`).run(topicId);
+  db.exec('COMMIT');
   db.close();
   const marker = await eventually(async () => {
     const value = await saved(page);

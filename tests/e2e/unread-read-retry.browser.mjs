@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {readFileSync, renameSync, writeFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import {
@@ -11,15 +12,20 @@ import {
   status
 } from './browser.mjs';
 
-await run('unread-read-retry', async ({page}) => {
+await run('unread-read-retry', async ({page, screenshot}) => {
   const fixture = process.env.CHANNELS_TEST_FIXTURE;
   const db = new DatabaseSync(`${fixture}/topics.sqlite`);
   const {id} = db.prepare('SELECT id FROM topics WHERE thread=8').get();
-  const unread = db.prepare('SELECT seen FROM scheduled_unread WHERE topic=?');
-  const stage = db.prepare(
-    'UPDATE scheduled_unread SET event=?, stamp=?, seen=0, unread_count=2 WHERE topic=?'
+  const unread = db.prepare('SELECT seen FROM topic_unread_events WHERE topic=? AND legacy=1');
+  const stage = ['topic_unread_events', 'scheduled_unread'].map(table =>
+    db.prepare(`UPDATE ${table} SET event=?, stamp=?, seen=0, unread_count=3 WHERE topic=?${table === 'topic_unread_events' ? ' AND legacy=1' : ''}`)
   );
-  const publish = event => stage.run(event, Date.now() / 1000, id);
+  const publish = event => {
+    const stamp = Date.now() / 1000;
+    db.exec('BEGIN');
+    for (const update of stage) update.run(event, stamp, id);
+    db.exec('COMMIT');
+  };
   const row = name =>
     page.getByRole('button', {name: new RegExp(`^${name}\\b`)});
   const target = row('Fixture Matrix topic');
@@ -51,15 +57,17 @@ await run('unread-read-retry', async ({page}) => {
         assert.equal(params.session_id, id);
         reads.push(params.event);
         if (capture?.event === params.event) {
-          capture.resolve(() =>
-            browser.send(
-              JSON.stringify({
-                jsonrpc: '2.0',
-                id: request,
-                error: {code: -32000, message: 'Read refused'}
-              })
-            )
-          );
+          capture.resolve((accept = false) => {
+            if (accept) server.send(raw);
+            else
+              browser.send(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: request,
+                  error: {code: -32000, message: 'Read refused'}
+                })
+              );
+          });
           capture = undefined;
           return;
         }
@@ -103,12 +111,18 @@ await run('unread-read-retry', async ({page}) => {
     );
 
   const latest = 'reply:230';
-  publish(latest);
+  assert.equal(
+    db.prepare('SELECT unread_count FROM scheduled_unread WHERE topic=?').get(id).unread_count,
+    3
+  );
   await createTopic(page, 'Other topic');
   const initial = hold(latest);
   await open(target);
   await draft(page).fill('Unsent fixture draft');
   const refuse = await initial();
+  await page.locator('#latest-unread', {hasText: '3 unread'}).waitFor({
+    state: 'attached'
+  });
   await relisted();
   assert.deepEqual(reads, [latest], 'No duplicate pending read');
   refuse();
@@ -161,7 +175,7 @@ await run('unread-read-retry', async ({page}) => {
   await relisted();
   assert.deepEqual(reads, [hidden], 'Switching topics did not retry');
 
-  const newRow = Number(
+  const appendReply = () => Number(
     execFileSync(
       process.env.CHANNELS_CACHE_PYTHON,
       [
@@ -179,6 +193,7 @@ await run('unread-read-retry', async ({page}) => {
       }
     )
   );
+  const newRow = appendReply();
   assert.ok(newRow > 230);
   const replacement = `reply:${newRow}`;
   publish(replacement);
@@ -194,8 +209,39 @@ await run('unread-read-retry', async ({page}) => {
   await cleared();
   assert.deepEqual(reads, [hidden, replacement]);
   assert.equal(sockets, 1);
+
+  // Keep a verified legacy read in flight while a separately tracked reply
+  // becomes unread. Acknowledging the old batch must leave the new row alone.
+  const anchor = 'reply:110';
+  const legacy = hold(anchor);
+  publish(anchor);
+  await page.locator('#thread [data-id="110"]').scrollIntoViewIfNeeded();
+  const acceptLegacy = await legacy();
+  const fresh = `reply:${appendReply()}`;
+  const indexPath = `${fixture}/matrix.json`;
+  const index = JSON.parse(readFileSync(indexPath, 'utf8'));
+  index.generated_at = Date.now() / 1000;
+  index.replies = [[process.env.CHANNELS_CACHE_SESSION, fresh, index.generated_at]];
+  writeFileSync(`${indexPath}.next`, JSON.stringify(index));
+  renameSync(`${indexPath}.next`, indexPath);
+  const count = n => page.locator('#latest-unread', {hasText: `${n} unread`})
+    .waitFor({state: 'attached'});
+  await count(4);
+  assert.equal(reads.includes(fresh), false);
+  await screenshot('before-exact-legacy-ack');
+  acceptLegacy(true);
+  await count(1);
+  assert.equal(unread.get(id).seen, 1);
+  assert.equal(listed, fresh);
+  assert.equal(reads.includes(fresh), false);
+  await screenshot('after-exact-legacy-ack');
+  await button(page, 'Jump to latest 1 unread').click();
+  await cleared();
+  assert.equal(reads.at(-1), fresh);
   db.close();
   return [
+    'three-count registry upgraded and acknowledged without guessed predecessors',
+    'in-flight legacy acknowledgement did not clear a newer exact event',
     'same-socket exact retry',
     'one relist retry on persistent refusal',
     'no read in Search, offscreen, switched away, or before the replacement is revealed'
