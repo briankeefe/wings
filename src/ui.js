@@ -148,11 +148,21 @@ new ResizeObserver(
   }
 ).observe(topicsSkeleton);
 const taskDialog = $('#topic-task'),
+  topicListTools = $('#topic-list-tools'),
+  topicForm = $('#topic-form'),
   nameField = $('#topic-name'),
-  taskError = $('#topic-error');
-const taskSubmit = $('#topic-submit'),
+  taskError = $('#topic-error'),
+  topicCreationNotice = $('#topic-creation-notice'),
+  taskSubmit = $('#topic-submit'),
   newTopic = $('#new-topic'),
+  newTopicIcon = newTopic.querySelector('use'),
   settings = $('#options');
+new ResizeObserver(([{target}]) => {
+  topicsPane.style.setProperty(
+    '--topic-tools-height',
+    `${target.offsetHeight}px`
+  );
+}).observe(topicListTools);
 let cacheScope;
 const sendDiagnostics = new SendDiagnostics();
 const diagnosticsSettings = setupSendDiagnostics(
@@ -458,6 +468,8 @@ let topics = new Map(),
 let phase = 'disconnected',
   topicsNote = '',
   creation,
+  topicNameError = '',
+  unconfirmedCreation = false,
   suspended = false,
   backPending = false;
 let retryTimer,
@@ -1687,7 +1699,9 @@ function controls() {
   stop.hidden = !running;
   search.disabled = files.disabled =
     !topic?.snapshot || topic.snapshot.partial || topic.scheduled !== undefined;
-  newTopic.disabled = !ready || backPending || Boolean(creation);
+  newTopic.disabled =
+    (compact.matches || topicForm.hidden) &&
+    (!ready || backPending || Boolean(creation));
   syncChatBack();
   const staleFresh =
     freshIntent &&
@@ -1753,8 +1767,25 @@ function controls() {
   }
   if (settings.open)
     controlModel(appModel, !ready, Boolean(appModelView?.saving));
-  nameField.disabled = !ready || Boolean(creation);
-  taskSubmit.disabled = nameField.disabled || !nameField.value.trim();
+  nameField.readOnly = Boolean(creation);
+  taskSubmit.disabled = !ready || nameField.readOnly || !nameField.value.trim();
+  if (!topicForm.hidden)
+    text(
+      taskError,
+      creation
+        ? 'Creating topic…'
+        : !ready
+          ? 'Reconnect to create this topic.'
+          : topicNameError
+    );
+  const showCreationNotice = ready && unconfirmedCreation;
+  topicCreationNotice.classList.toggle('sr', !showCreationNotice);
+  text(
+    topicCreationNotice,
+    showCreationNotice
+      ? 'Topic creation wasn’t confirmed. Check Topics before trying again.'
+      : ''
+  );
   $('#topics-empty').hidden = !registryKnown || topics.size > 0;
   const recovery = ready
     ? ''
@@ -2433,6 +2464,15 @@ function isPlainEscape(event) {
 }
 app.addEventListener('keydown', event => {
   if (
+    !topicForm.hidden &&
+    isPlainEscape(event) &&
+    !document.querySelector('dialog[open], :popover-open')
+  ) {
+    event.preventDefault();
+    closeTopicEntry(true);
+    return;
+  }
+  if (
     topicFilter.hidden ||
     !isPlainEscape(event) ||
     !(topicsPane.contains(event.target) || event.target === topicFilterToggle)
@@ -2452,7 +2492,7 @@ function visibleTopicRow(row, direction) {
 
 function pageTopicRow(row, nextSibling) {
   const start = row.getBoundingClientRect().top;
-  const height = topicsPane.clientHeight - topicFilter.offsetHeight;
+  const height = topicsPane.clientHeight - topicListTools.offsetHeight;
   // Use actual row positions: topic names and badges can make rows taller.
   let destination = visibleTopicRow(row[nextSibling], nextSibling);
   for (
@@ -2620,7 +2660,7 @@ function showRoute(
   stopVoice(heldVoice);
   cancelAttachmentWork();
   if (topic) cancelTopicsReturn();
-  if (taskDialog.open) taskDialog.close();
+  closeTopicEntry();
   menu.hidePopover();
   closeTopicSettings(false);
   const previous = current?.id;
@@ -2787,6 +2827,7 @@ function visit(id, heldVoice = false, landOnUnread = !heldVoice) {
   }
 }
 window.addEventListener('popstate', () => {
+  closeTopicEntry();
   stopVoice();
   const interrupted = topicsReturn && (current || location.hash !== topicsHash);
   if (interrupted) cancelTopicsReturn();
@@ -2830,6 +2871,7 @@ function syncChatBack() {
   if (
     !compact.matches ||
     !current ||
+    taskDialog.open ||
     !topicSettings.hidden ||
     history.state?.channelsTopicsParent ||
     !window.CloseWatcher
@@ -4030,7 +4072,8 @@ function clearAccount() {
   loadedDraftScope = undefined;
   forgetDevice();
   menu.hidePopover();
-  if (taskDialog.open) taskDialog.close();
+  closeTopicEntry();
+  unconfirmedCreation = false;
   closeTopicSettings(false);
   if (settings.open) settings.close();
   appModelView = null;
@@ -4498,47 +4541,62 @@ async function loadModelOptions(picker, view) {
   }
 }
 
-function sizeTopicForms(event) {
-  const surface = taskDialog.open
-    ? taskDialog
-    : !topicSettings.hidden && topicSettings;
-  if (!surface) return;
+function sizeTopicSettings(event) {
+  if (topicSettings.hidden) return;
   const viewport = window.visualViewport;
-  const topStyle =
-    surface === topicSettings ? document.body.style : surface.style;
-  const topProperty =
-    surface === topicSettings ? '--topic-settings-top' : '--task-top';
   if (viewport?.scale === 1) {
-    topStyle.setProperty(topProperty, `${viewport.offsetTop}px`);
-    surface.style.setProperty('--task-height', `${viewport.height}px`);
+    document.body.style.setProperty(
+      '--topic-settings-top',
+      `${viewport.offsetTop}px`
+    );
+    topicSettings.style.setProperty('--task-height', `${viewport.height}px`);
   } else {
-    topStyle.removeProperty(topProperty);
-    surface.style.removeProperty('--task-height');
+    document.body.style.removeProperty('--topic-settings-top');
+    topicSettings.style.removeProperty('--task-height');
   }
   const field = document.activeElement;
   if (
-    surface === topicSettings &&
     event?.type !== 'scroll' &&
     (field === emojiEditor.field || field === $('#topic-instruction-text'))
   ) {
     field.scrollIntoView({block: 'nearest'});
   }
 }
-// Some mobile browsers resize or pan only the visual viewport when the keyboard opens.
-window.visualViewport?.addEventListener('resize', sizeTopicForms);
-window.visualViewport?.addEventListener('scroll', sizeTopicForms);
+function sizeTopicSheet() {
+  const viewport = window.visualViewport;
+  if (viewport?.scale !== 1) {
+    taskDialog.style.removeProperty('--topic-sheet-bottom');
+    taskDialog.style.removeProperty('--topic-sheet-height');
+    return;
+  }
+  const bottom =
+    document.documentElement.clientHeight -
+    viewport.offsetTop -
+    viewport.height;
+  taskDialog.style.setProperty(
+    '--topic-sheet-bottom',
+    `${Math.max(0, bottom)}px`
+  );
+  taskDialog.style.setProperty('--topic-sheet-height', `${viewport.height}px`);
+}
+// Some browsers resize or pan only the visual viewport when the keyboard opens.
+for (const type of ['resize', 'scroll'])
+  window.visualViewport?.addEventListener(type, event => {
+    if (taskDialog.open) sizeTopicSheet();
+    else sizeTopicSettings(event);
+  });
 
 function showTopicSettings() {
   if (!topicSettings.hidden) return;
   stopVoice();
-  if (taskDialog.open) taskDialog.close();
+  closeTopicEntry();
   if (settings.open) settings.close();
   $('#image-preview').close();
   menu.hidePopover();
   settingsChanged = false;
   dismissSettingsToast($('#settings-toast'));
   topicSettings.hidden = false;
-  sizeTopicForms();
+  sizeTopicSettings();
   app.inert = true;
   syncTopicFields();
   void loadModelOptions(topicModel, current);
@@ -4910,33 +4968,88 @@ deleteButton.onclick = async event => {
   }
 };
 cancelDelete.onclick = () => closeDeleteConfirmation(true);
-newTopic.onclick = () => {
-  if (newTopic.disabled || taskDialog.open) return;
-  stopVoice();
+function placeTopicEntry() {
+  const narrow = compact.matches;
+  const inline = !narrow && !topicForm.hidden;
+  const label = inline ? 'Cancel new topic' : 'New topic';
+  newTopic.ariaLabel = newTopic.title = label;
+  newTopicIcon.setAttribute('href', inline ? '#i-close' : '#i-plus');
+  newTopic.setAttribute('aria-controls', narrow ? 'topic-task' : 'topic-form');
+  if (narrow) newTopic.setAttribute('aria-haspopup', 'dialog');
+  else newTopic.removeAttribute('aria-haspopup');
+  if (topicForm.hidden) return;
+  nameField.autofocus = narrow;
+  if (narrow) {
+    stopVoice();
+    taskDialog.append(topicForm);
+    sizeTopicSheet();
+    taskDialog.showModal();
+  } else {
+    topicListTools.append(topicForm);
+    taskDialog.close();
+  }
+  nameField.focus({preventScroll: true});
+}
+
+function closeTopicEntry(restoreFocus = false) {
+  if (topicForm.hidden) return;
+  const scroll = topicsPane.scrollTop;
+  topicForm.hidden = true;
   nameField.value = '';
-  text(taskError, '');
-  taskDialog.showModal();
-  sizeTopicForms();
+  taskDialog.close();
+  placeTopicEntry();
+  topicsPane.scrollTop = scroll;
+  newTopic.disabled = phase !== 'ready' || backPending || Boolean(creation);
+  if (restoreFocus) {
+    controls();
+    const target =
+      newTopic.getClientRects().length && !newTopic.disabled
+        ? newTopic
+        : current && compact.matches
+          ? topicsBack
+          : $('#topics-title');
+    target.focus({preventScroll: true});
+  }
+}
+
+newTopic.onclick = () => {
+  if (!topicForm.hidden) return closeTopicEntry(true);
+  if (newTopic.disabled || creation) return;
+  const scroll = topicsPane.scrollTop;
+  unconfirmedCreation = false;
+  topicNameError = '';
+  topicForm.hidden = false;
+  placeTopicEntry();
+  topicsPane.scrollTop = scroll;
   controls();
-  nameField.focus();
 };
-taskDialog.addEventListener('close', controls);
+taskDialog.oncancel = event => {
+  event.preventDefault();
+  closeTopicEntry(true);
+};
+taskDialog.onclose = () => {
+  if (compact.matches && !taskDialog.open) closeTopicEntry(true);
+};
 pin.onclick = () => {
   if (pin.disabled) return;
   const intent = captureTopicAction();
   menu.hidePopover();
   void changeTopic('pin', intent);
 };
-$('#topic-back').onclick = $('#topic-cancel').onclick = () =>
-  taskDialog.close();
-nameField.oninput = controls;
-$('#topic-form').onsubmit = async event => {
+$('#topic-cancel').onclick = () => closeTopicEntry(true);
+taskSubmit.onmousedown = event => {
+  if (document.activeElement === nameField) event.preventDefault();
+};
+nameField.oninput = () => {
+  topicNameError = '';
+  controls();
+};
+topicForm.onsubmit = async event => {
   event.preventDefault();
-  if (taskSubmit.disabled || !taskDialog.open) return;
+  if (taskSubmit.disabled || topicForm.hidden) return;
   const name = nameField.value.trim();
   const start = {owner: connection, account, hash: location.hash, current};
   creation = start;
-  text(taskError, 'Creating topic…');
   controls();
   try {
     const topic = await start.owner.client.createTopic(name);
@@ -4946,21 +5059,26 @@ $('#topic-form').onsubmit = async event => {
     if (phase === 'connecting') connection.created.set(id, topic);
     topicsNote = '';
     renderTopics();
-    if (
-      taskDialog.open &&
-      connection === start.owner &&
-      current === start.current &&
-      location.hash === start.hash
-    ) {
-      taskDialog.close();
-      visit(id);
+    if (!topicForm.hidden) {
+      const stillHere =
+        connection === start.owner &&
+        current === start.current &&
+        location.hash === start.hash;
+      closeTopicEntry(!stillHere);
+      if (stillHere) visit(id);
     }
     refreshTopics();
-  } catch {
+  } catch (error) {
     if (suspended || account !== start.account) return;
-    if (taskDialog.open) taskDialog.close();
-    topicsNote =
-      'Topic creation wasn’t confirmed. Check Topics before trying again.';
+    if (error.reason === 'invalid_params') {
+      topicNameError =
+        'Use up to 100 characters and remove any control characters.';
+      if (!topicForm.hidden && document.activeElement === document.body)
+        nameField.focus({preventScroll: true});
+      return;
+    }
+    unconfirmedCreation = true;
+    closeTopicEntry(true);
     if (connection === start.owner) disconnected();
   } finally {
     creation = null;
@@ -5810,7 +5928,10 @@ renderTopicsSidebar();
 topicsToggle.onclick = () => {
   topicsToggle.focus({preventScroll: true});
   topicsCollapsed = topicsToggle.ariaExpanded === 'true';
-  if (topicsCollapsed) setTopicFilter(false, false);
+  if (topicsCollapsed) {
+    closeTopicEntry();
+    setTopicFilter(false, false);
+  }
   renderTopicsSidebar();
   try {
     localStorage.setItem(topicsPreference, String(topicsCollapsed));
@@ -5856,6 +5977,8 @@ function placeActions() {
   if (wasOpen || focused === overflow) overflow.focus({preventScroll: true});
   if (focused === search) search.focus({preventScroll: true});
   if (focused === jumpLatest) jumpLatest.focus({preventScroll: true});
+  placeTopicEntry();
+  if (!topicForm.hidden) controls();
 }
 compact.addEventListener('change', placeActions);
 placeActions();
@@ -6045,6 +6168,7 @@ settings.addEventListener('close', () => {
 
 $('#app-gear').onclick = () => {
   if (settings.open) return;
+  closeTopicEntry();
   stopVoice();
   dismissSettingsToast($('#settings-toast'));
   dismissSettingsToast($('#app-settings-toast'));

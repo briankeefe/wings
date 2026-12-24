@@ -58,6 +58,7 @@ SUITES += (
     'unread-read-retry',
     'pwa-manifest',
     'topic-filter',
+    'topic-create',
     'draft-continuity',
     'topic-instructions',
     'send-diagnostics',
@@ -1023,6 +1024,7 @@ server.run()'''
                 'keyboard',
                 'topic-running',
                 'topic-filter',
+                'topic-create',
                 'background-outbox',
             ):
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
@@ -1034,7 +1036,7 @@ server.run()'''
                             time.time(),
                         ),
                     )
-                    if suite in ('keyboard', 'topic-filter', 'background-outbox'):
+                    if suite != 'topic-running':
                         registry.executemany(
                             "INSERT INTO topics(id,title,name_source,recent,empty_target) VALUES (?,?,'custom',?,?)",
                             [

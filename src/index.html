@@ -50,6 +50,12 @@
         <symbol id="i-close" viewBox="0 0 24 24">
           <path d="m6 6 12 12M18 6 6 18" />
         </symbol>
+        <symbol id="i-plus" viewBox="0 0 24 24">
+          <path d="M5 12h14m-7-7v14" />
+        </symbol>
+        <symbol id="i-check" viewBox="0 0 24 24">
+          <path d="m5 12 4 4L19 6" />
+        </symbol>
         <symbol id="i-reply" viewBox="0 0 24 24">
           <path d="m9 5-5 5 5 5m-5-5h10a6 6 0 0 1 6 6v3" />
         </symbol>
@@ -145,8 +151,7 @@
           aria-haspopup="dialog"
           aria-controls="topic-task"
           disabled
-          ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M5 12h14m-7-7v14" /></svg
+          ><svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg
         ></button>
         <button
           type="button"
@@ -161,23 +166,63 @@
       </header>
       <nav id="topics" aria-labelledby="topics-title">
         <h2 id="topics-title" class="sr" tabindex="-1">Topics</h2>
-        <div id="topic-filter" role="search" aria-label="Topics" hidden>
-          <div class="topic-filter-field">
-            <input
-              id="topic-filter-name"
-              type="search"
-              aria-label="Search topics by name or recent message"
-              placeholder="Topic or recent message"
-              autocomplete="off"
-            />
-            <button
-              id="topic-filter-clear"
-              type="button"
-              aria-label="Clear topic search"
-              title="Clear topic search"
-              ><svg class="icon" aria-hidden="true"><use href="#i-close" /></svg
-            ></button>
+        <div id="topic-list-tools">
+          <div id="topic-filter" role="search" aria-label="Topics" hidden>
+            <div class="topic-filter-field">
+              <input
+                id="topic-filter-name"
+                type="search"
+                aria-label="Search topics by name or recent message"
+                placeholder="Topic or recent message"
+                autocomplete="off"
+              />
+              <button
+                id="topic-filter-clear"
+                type="button"
+                aria-label="Clear topic search"
+                title="Clear topic search"
+                ><svg class="icon" aria-hidden="true">
+                  <use href="#i-close" /></svg
+              ></button>
+            </div>
           </div>
+          <form id="topic-form" aria-label="New topic" hidden>
+            <div class="channel-item">
+              <span data-channel-icon aria-hidden="true">#</span>
+              <button
+                type="button"
+                id="topic-cancel"
+                class="square"
+                aria-label="Cancel new topic"
+                title="Cancel new topic"
+                ><svg class="icon" aria-hidden="true">
+                  <use href="#i-close" /></svg
+              ></button>
+              <input
+                id="topic-name"
+                type="text"
+                aria-label="Topic name"
+                aria-describedby="topic-error"
+                placeholder="Topic name"
+                enterkeyhint="done"
+                autocomplete="off"
+                required
+              />
+              <button
+                type="submit"
+                id="topic-submit"
+                class="square"
+                aria-label="Create topic"
+                title="Create topic"
+                disabled
+                ><svg class="icon" aria-hidden="true">
+                  <use href="#i-check" /></svg
+                ><span>Create</span></button
+              >
+            </div>
+            <p id="topic-error" role="status"></p>
+          </form>
+          <p id="topic-creation-notice" class="sr" role="status"></p>
         </div>
         <p id="topic-filter-status" class="sr" role="status"></p>
         <div class="connection-status">
@@ -903,53 +948,7 @@
           ></figcaption> </figure
       ></div>
     </dialog>
-    <dialog
-      id="topic-task"
-      class="compact-task"
-      data-kind="create"
-      aria-labelledby="topic-task-title"
-      aria-describedby="topic-task-note"
-      closedby="any"
-    >
-      <header class="scope-bar"
-        ><button type="button" id="topic-back"
-          ><span aria-hidden="true">‹</span> Back</button
-        ><span>Topics</span></header
-      >
-      <div class="task-content">
-        <div class="task-eyebrow">Wings</div>
-        <h2 id="topic-task-title">New topic</h2>
-        <p id="topic-task-note" class="task-note"
-          >Start a separate conversation in your workspace.</p
-        >
-        <form id="topic-form">
-          <div id="create-fields">
-            <label for="topic-name">Topic name</label
-            ><input
-              id="topic-name"
-              type="text"
-              required
-              autofocus
-              autocomplete="off"
-              placeholder="e.g. Field notes"
-              aria-describedby="topic-error"
-            />
-          </div>
-          <p id="topic-error" role="status"></p>
-        </form>
-      </div>
-      <div class="dialog-actions"
-        ><button type="button" id="topic-cancel">Cancel</button
-        ><button
-          type="submit"
-          id="topic-submit"
-          class="primary"
-          form="topic-form"
-          disabled
-          >Create topic</button
-        ></div
-      >
-    </dialog>
+    <dialog id="topic-task" aria-label="New topic" closedby="any"></dialog>
     <dialog id="options" aria-labelledby="app-title" closedby="closerequest">
       <section
         id="app-settings"
