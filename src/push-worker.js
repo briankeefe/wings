@@ -14,13 +14,16 @@ function request(body) {
   });
 }
 
-async function updateBadge() {
-  const response = await request({action: 'unread-count'});
-  if (response.status === 401) return navigator.setAppBadge(0);
-  if (!response.ok) return;
-  const {unreadCount} = await response.json();
-  if (Number.isSafeInteger(unreadCount) && unreadCount >= 0)
-    await navigator.setAppBadge(unreadCount);
+let badgeUpdate = Promise.resolve();
+function updateBadge() {
+  return (badgeUpdate = badgeUpdate.catch(() => {}).then(async () => {
+    const response = await request({action: 'unread-count'});
+    if (response.status === 401) return navigator.setAppBadge(0);
+    if (!response.ok) return;
+    const {unreadCount} = await response.json();
+    if (Number.isSafeInteger(unreadCount) && unreadCount >= 0)
+      await navigator.setAppBadge(unreadCount);
+  }));
 }
 
 // Push delivery must not wait for every existing app tab to close after an update.
@@ -579,7 +582,9 @@ self.addEventListener('notificationclick', event => {
     event.waitUntil(
       (async () => {
         const response = await request({action: 'mark-read', topic, event: id});
-        if (response.ok) event.notification.close();
+        if (!response.ok) return;
+        event.notification.close();
+        if ('setAppBadge' in navigator) await updateBadge();
       })().catch(() => {})
     ); // Keep the card available to open if the read fails.
     return;

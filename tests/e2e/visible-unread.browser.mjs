@@ -88,7 +88,7 @@ await run('visible-unread', async ({page, context, screenshot}) => {
     record.preview?.some(item => item.id === Number(replyEvent.slice(6)))
   ), 'Warm preview persisted before opening');
   const prefix = hold('session.transcript', 'c');
-  await exact(/^Fixture Matrix topic\b/).click();
+  await page.goto(`${origin}/#/chat/${replyMeta.session_id}`);
   await eventually(() => prefix.release, 'Held active transcript proof');
   await replyRow.waitFor();
   assert.equal(await isInView(replyRow), true);
@@ -144,6 +144,14 @@ await run('visible-unread', async ({page, context, screenshot}) => {
   const lateRow = row('The afternoon weather report is ready.');
   assert.equal(await isInView(lateRow), true);
   const late = (timeline.lateScheduled = {exactRowVisibleObserved: now()});
+  if (!baseline) {
+    await button(page, 'Topic actions').click();
+    await button(page, 'Topic settings').click();
+    await button(page, 'Start fresh').click();
+    await button(page, 'Confirm start fresh').click();
+    await status(page, 'Ready');
+    await page.getByRole('separator', {name: 'Fresh context'}).waitFor();
+  }
   await openTopics();
   late.leftChat = now();
   assert.equal((await publish()).status(), 200);
