@@ -257,7 +257,7 @@ function offlineReader() {
     const version = catalog();
     if (!version) return;
     const hash = location.hash;
-    const id = /^#\/chat\/([^/]+)(?:\/scheduled(?:\/[a-f0-9]{32})?)?$/.exec(
+    const id = /^#\/chat\/([^/]+)(?:\/(?:scheduled(?:\/[a-f0-9]{32})?|reply\/[1-9][0-9]{0,18}))?$/.exec(
       hash
     )?.[1];
     let hint;
@@ -588,7 +588,9 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   const suffix = typeof id === 'string' && eventId.test(id) ? `/${id}` : '';
   const route =
-    typeof id === 'string' && replyId.test(id) ? '' : `/scheduled${suffix}`;
+    typeof id === 'string' && replyId.test(id)
+      ? `/reply/${id.slice(6)}`
+      : `/scheduled${suffix}`;
   const url = new URL(`/#/chat/${topic}${route}`, self.location.origin);
   event.waitUntil(
     (async () => {

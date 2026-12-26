@@ -17,7 +17,7 @@ import {
   openWorkspace,
   readingPlace,
   renderMessages,
-  revealScheduled,
+  revealNotification,
   revealUnread,
   searchPattern,
   setWorkspaceTopicName,
@@ -417,7 +417,7 @@ function saveResume() {
     suspended ||
     backPending ||
     topicsReturn ||
-    current?.scheduled !== undefined
+    current?.notification !== undefined
   )
     return;
   const next = resumeSnapshot(current);
@@ -463,9 +463,9 @@ const stopRequested = new Set(),
   notices = new Map();
 const acknowledgedSteers = new Map();
 const historyChecks = [250, 750, 1500];
-// Only exact reply identities, for this page's verified account and profile.
-const seenReplies = new Map();
-const seenReplyLimit = 256;
+// Exact persisted event sightings, scoped to this page and a verified binding.
+const seenEvents = new Map();
+const seenEventLimit = 256;
 const pendingReads = new Map();
 const refusedReads = new Map();
 let readStore;
@@ -1285,7 +1285,7 @@ function voiceRoute(view) {
     !backPending &&
     !topicsReturn &&
     !view.readFailed &&
-    view.scheduled === undefined &&
+    view.notification === undefined &&
     location.hash === chatHash + encodeURIComponent(view.id)
   );
 }
@@ -1709,7 +1709,7 @@ function controls() {
     Boolean(composition || delivery || unsent(topic.id));
   stop.hidden = !running;
   search.disabled = files.disabled =
-    !topic?.snapshot || topic.snapshot.partial || topic.scheduled !== undefined;
+    !topic?.snapshot || topic.snapshot.partial || topic.notification !== undefined;
   newTopic.disabled =
     (compact.matches || topicForm.hidden) &&
     (!ready || backPending || Boolean(creation));
@@ -2640,7 +2640,7 @@ function slideToTopics(update) {
 function showRoute(
   id,
   focus = false,
-  scheduled,
+  notification,
   saved,
   heldVoice = false,
   unreadLanding
@@ -2659,9 +2659,9 @@ function showRoute(
         refreshCurrent();
       }
       setTitle(topic);
-      if (scheduled !== undefined) {
+      if (notification !== undefined) {
         stopVoice();
-        current.scheduled = scheduled;
+        current.notification = notification;
         delete current.unreadLanding;
         refreshCurrent();
       }
@@ -2694,7 +2694,7 @@ function showRoute(
     ? {
         id,
         topic,
-        scheduled,
+        notification,
         resumePlace: saved?.place,
         resumeFence: saved?.fence,
         unreadLanding,
@@ -2716,7 +2716,7 @@ function showRoute(
     if (
       account &&
       !saved &&
-      scheduled === undefined &&
+      notification === undefined &&
       !unreadLanding &&
       entry?.preview.length &&
       entry.target === topic.historyTarget
@@ -2751,17 +2751,19 @@ function applyLocation(focus = false, navigated = false) {
     if (!topics.has(id)) discardTopicDrafts(id, false);
   pruneDeliveries();
   let id = null;
-  let scheduled;
+  let notification;
   let saved;
   const opening = !routeReady;
   if (opening) resumeExpected = readResumeKey();
   if (location.hash.startsWith(chatHash)) {
     const route = location.hash.slice(chatHash.length);
-    const landing = /^([^/]+)\/scheduled(?:\/([a-f0-9]{32}))?$/.exec(route);
+    const landing =
+      /^([^/]+)\/(?:scheduled(?:\/([a-f0-9]{32}))?|reply\/([1-9][0-9]{0,18}))$/.exec(route);
     try {
       id = decodeURIComponent(landing?.[1] ?? route);
     } catch {}
-    if (landing && topics.has(id)) scheduled = landing[2] ?? '';
+    if (landing && topics.has(id))
+      notification = landing[3] ? `reply:${landing[3]}` : (landing[2] ?? '');
   } else if (opening && !location.hash) {
     const bare = bareStartup();
     if (bare) saved = savedResume(resumeExpected);
@@ -2778,7 +2780,7 @@ function applyLocation(focus = false, navigated = false) {
   }
   if (!topics.has(id)) id = null;
   if (
-    scheduled === undefined &&
+    notification === undefined &&
     id !== null &&
     frozenResume?.scope === cacheScope &&
     frozenResume.id === id &&
@@ -2793,7 +2795,7 @@ function applyLocation(focus = false, navigated = false) {
   const hash = id === null ? topicsHash : chatHash + encodeURIComponent(id);
   if (location.hash !== hash) history.replaceState(history.state, '', hash);
   routeReady = true;
-  showRoute(id, focus && scheduled === undefined && !saved, scheduled, saved);
+  showRoute(id, focus && notification === undefined && !saved, notification, saved);
   if (id !== null && history.state?.channelsTopicSettings === id)
     showTopicSettings();
   else closeTopicSettings(focus);
@@ -3003,7 +3005,7 @@ async function loadTopicList(owner) {
         view?.snapshot &&
         !view.snapshot.partial &&
         !view.unreadLanding &&
-        view.scheduled === undefined &&
+        view.notification === undefined &&
         !backPending &&
         !topicsReturn &&
         !app.inert &&
@@ -3028,16 +3030,19 @@ async function loadTopicList(owner) {
           }
       pruneResume(resumeBeforeList);
       reconcileReadEvents(owner);
-      syncUnreadBadge();
       topicsNote = '';
       updateHistoryQueue(owner, previous);
       void updateOfflineTopics(owner, listing, checked);
       if (!backPending)
         applyLocation(Boolean(current && !topics.has(current.id)));
+      if (current?.readOwner === owner && current.topic.unreadCount) {
+        if (arrivals.length)
+          watchTopicRead(owner, current, new Set(arrivals));
+        recheckVisibleReads(owner, current);
+      }
+      syncUnreadBadge();
       renderTopics();
       if (current === view && arrivals.length) refreshCurrent();
-      else if (current?.fresh && current.topic.unreadCount)
-        recheckVisibleReads(owner, current);
     }
   } catch (error) {
     if (connection === owner) {
@@ -3276,6 +3281,7 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
   view.deliveryCheck?.abort();
   delete view.initialized;
   delete view.bound;
+  delete view.readOwner;
   delete view.terminalGap;
   view.turns.clear();
   delete view.cachedHistory;
@@ -3303,7 +3309,7 @@ function queueTopicRead(owner, id, event, late = false) {
   if (pendingReads.size >= pendingReadLimit) {
     const [oldKey, old] = pendingReads.entries().next().value;
     forgetPendingRead(oldKey, old);
-    if (seenReplies.get(old.event) === old.id) seenReplies.delete(old.event);
+    seenEvents.delete(oldKey);
   }
   read.late = late;
   readStore?.save(read);
@@ -3425,8 +3431,7 @@ function reconcileReadEvents(owner) {
         pendingReads.delete(key);
         // A different tab removed it. Trust this listing, without turning
         // a refused or evicted receipt back into a new late sighting.
-        if (seenReplies.get(read.event) === read.id)
-          seenReplies.delete(read.event);
+        seenEvents.delete(key);
       }
     }
   }
@@ -3436,8 +3441,7 @@ function reconcileReadEvents(owner) {
       !topics.get(read.id)?.unreadEvents.has(read.event)
     ) {
       forgetPendingRead(key, read);
-      if (read.expires <= Date.now() && seenReplies.get(read.event) === read.id)
-        seenReplies.delete(read.event);
+      if (read.expires <= Date.now()) seenEvents.delete(key);
     }
   }
   for (const key of owner.readDispatched)
@@ -3450,7 +3454,7 @@ function reconcileReadEvents(owner) {
       for (const event of topic.unreadEvents)
         if (
           event !== topic.legacyUnread &&
-          seenReplies.get(event) === topic.id
+          seenEvents.get(readKey(topic.id, event)) === topic.historyTarget
         ) {
           const key = readKey(topic.id, event);
           const refused = refusedReads.get(key);
@@ -3476,15 +3480,20 @@ function watchTopicRead(owner, view, only, rechecking = false) {
         phase === 'ready' &&
         navigator.onLine &&
         view.snapshot === snapshot &&
-        view.fresh &&
-        !snapshot.partial &&
-        view.scheduled === undefined &&
+        view.readOwner === owner &&
+        snapshot?.fence === topics.get(id)?.historyTarget &&
+        view.notification === undefined &&
         !view.unreadLanding &&
+        !view.recentJump &&
         !backPending &&
         !topicsReturn &&
         !app.inert,
       wants(message) {
-        if (!message?.event || message.cached || message.provisional)
+        if (
+          !message?.event ||
+          message.provisional ||
+          (!message.text?.trim() && !message.files?.length)
+        )
           return false;
         const {event} = message;
         const key = readKey(id, event);
@@ -3495,20 +3504,20 @@ function watchTopicRead(owner, view, only, rechecking = false) {
           !refusedReads.has(key)
         )
           return true;
-        return message.role === 'assistant' && seenReplies.get(event) !== id;
+        return seenEvents.get(key) !== snapshot.fence;
       },
-      see({role, event}) {
+      see({event}) {
+        const key = readKey(id, event);
         if (rechecking) {
-          const key = readKey(id, event);
           const refused = refusedReads.get(key);
           if (refused) retryTopicRead(owner, key, refused);
           return;
         }
-        if (role === 'assistant' && seenReplies.get(event) !== id) {
+        if (seenEvents.get(key) !== snapshot.fence) {
           // ponytail: FIFO across topics; at capacity forget the oldest sighting.
-          seenReplies.set(event, id);
-          if (seenReplies.size > seenReplyLimit)
-            seenReplies.delete(seenReplies.keys().next().value);
+          seenEvents.set(key, snapshot.fence);
+          if (seenEvents.size > seenEventLimit)
+            seenEvents.delete(seenEvents.keys().next().value);
         }
         if (
           topics.get(id)?.unreadEvents.has(event) &&
@@ -3524,6 +3533,65 @@ function watchTopicRead(owner, view, only, rechecking = false) {
   // watchRead keeps this watcher for later scroll/resize frames; only its
   // synchronous listing recheck may retry a refused event.
   rechecking = false;
+}
+
+function landTopicRead(view) {
+  const {notification, unreadLanding, snapshot} = view;
+  if (notification !== undefined) {
+    const row =
+      notification && snapshot.messages.find(row => row.event === notification);
+    revealNotification(row?.id);
+    delete view.notification;
+  } else if (unreadLanding) {
+    const listed = new Set(unreadLandingEvents(view.topic));
+    const pending = new Set(unreadLanding.filter(event => listed.has(event)));
+    // Only the complete projection can order unread across all contexts.
+    const unread = snapshot.messages.filter(row => pending.has(row.event));
+    if (!view.recentJump && unread.length > 1 && unread.length === pending.size)
+      revealUnread(unread[0].id);
+    delete view.unreadLanding;
+  }
+}
+
+function stageReadRows(owner, view, latest, groups, index) {
+  const {notification, unreadLanding, snapshot, resumePlace} = view;
+  const group = groups[index];
+  const first = index === groups.length - 1;
+  if (view.recentJump) return;
+  if (notification !== undefined) {
+    if (index && !group.some(row => row.event === notification)) return;
+  } else if (unreadLanding) {
+    if (index) return;
+  } else if (resumePlace) {
+    if (!group.some(row => row.id === resumePlace.id)) return;
+  } else if (!first || !group.some(row => Number.isSafeInteger(row.id))) return;
+
+  let prefix = [];
+  const explicit = notification !== undefined || unreadLanding || resumePlace;
+  if (!explicit && snapshot && !snapshot.partial) {
+    // Keep the rendered archive on refresh, but only for the verified binding.
+    if (view.readOwner !== owner || snapshot.fence !== latest.fence) return;
+    const boundary = index
+      ? snapshot.messages.findIndex(row => row.id === group[0]?.id)
+      : 0;
+    if (boundary < 0) return;
+    const shown = new Set(snapshot.messages.map(row => row.event));
+    if (!group.some(row => row.event && !shown.has(row.event))) return;
+    if (boundary) prefix = snapshot.messages.slice(0, boundary);
+  }
+  const messages = groups.flatMap(rows =>
+    rows.map(row => ({...row, files: [], cached: true}))
+  );
+  view.snapshot = {...latest, partial: true, messages: prefix.concat(messages)};
+  view.readOwner = owner;
+  renderTopicMessages(
+    view,
+    !explicit && view.liveHistory,
+    Boolean(snapshot || view.cachedHistory)
+  );
+  landTopicRead(view);
+  watchTopicRead(owner, view);
+  controls();
 }
 
 async function readCurrent(owner) {
@@ -3557,7 +3625,7 @@ async function readCurrent(owner) {
           if (
             !ownsRead() ||
             target.snapshot ||
-            target.scheduled !== undefined ||
+            target.notification !== undefined ||
             target.unreadLanding ||
             !saved.preview.length ||
             target.topic.historyTarget !== saved.target
@@ -3605,29 +3673,9 @@ async function readCurrent(owner) {
         }
       },
       signal,
-      latest => {
-        if (
-          !ownsRead() ||
-          !matchesListing(latest) ||
-          target.scheduled !== undefined ||
-          target.unreadLanding ||
-          target.snapshot ||
-          target.cachedHistory ||
-          marker(target.id)
-        )
-          return;
-        // Keep previews read-only until the complete thread is verified.
-        target.snapshot = {
-          ...latest,
-          partial: true,
-          messages: latest.messages.map(row => ({
-            ...row,
-            files: [],
-            cached: true
-          }))
-        };
-        renderTopicMessages(target, false);
-        controls();
+      (latest, groups, index) => {
+        if (ownsRead() && matchesListing(latest))
+          stageReadRows(owner, target, latest, groups, index);
       }
     );
     if (!ownsRead()) return;
@@ -3644,6 +3692,7 @@ async function readCurrent(owner) {
     const history = snapshot.history;
     delete snapshot.history;
     target.snapshot = snapshot;
+    target.readOwner = owner;
     delete target.resumeFence;
     if (target.initialized === snapshot.fence) delete target.initialized;
     // A change during a read requires another check before submitting.
@@ -3655,9 +3704,9 @@ async function readCurrent(owner) {
       reconcileDelivery(owner, target);
       target.finishSendCheck?.(owner);
     }
-    // Landings wait for the complete verified transcript, not the cache or its latest context.
+    // Resolve any still-pending landing against the complete projection.
     if (
-      (!target.unreadLanding && target.scheduled === undefined) ||
+      (!target.unreadLanding && target.notification === undefined) ||
       target.fresh
     ) {
       if (history) {
@@ -3670,7 +3719,7 @@ async function readCurrent(owner) {
       // A new connection or a replay-gap remount catches up history without motion.
       renderTopicMessages(
         target,
-        target.scheduled === undefined &&
+        target.notification === undefined &&
           !target.unreadLanding &&
           target.liveHistory &&
           (previous?.fence !== snapshot.fence ||
@@ -3683,37 +3732,17 @@ async function readCurrent(owner) {
         places.delete(target.id);
         if (
           place.target === snapshot.fence &&
-          target.scheduled === undefined &&
+          target.notification === undefined &&
           !target.unreadLanding &&
           !target.recentJump
         )
           offerPlace(place);
       }
-      if (target.scheduled !== undefined) {
-        revealScheduled(snapshot.messages, target.scheduled);
-        delete target.scheduled;
-      } else if (target.unreadLanding) {
-        const listed = new Set(unreadLandingEvents(target.topic));
-        const pending = new Set(
-          target.unreadLanding.filter(event => listed.has(event))
-        );
-        // Resolve all retained identities against the signed-in transcript.
-        // Transcript order, including older contexts, is authoritative.
-        const unread = snapshot.messages.filter(message =>
-          pending.has(message.event)
-        );
-        if (
-          !target.recentJump &&
-          unread.length > 1 &&
-          unread.length === pending.size
-        )
-          revealUnread(unread[0].id);
-        delete target.unreadLanding;
-      }
+      landTopicRead(target);
       if (target.fresh && target.recentJump) revealRecentMessage(target);
       if (target.fresh) saveResume();
     }
-    if (target.fresh) {
+    if (!target.unreadLanding && target.notification === undefined) {
       if (target.foregroundUnread) {
         watchTopicRead(owner, target, target.foregroundUnread.events);
         finishForegroundUnread(target);
@@ -3811,7 +3840,7 @@ function renderTopicMessages(target, live, settlingCache, sent) {
   const stopping =
     stopRequested.has(operationKey(id)) ||
     operations.get(operationKey(id)) === 'stop';
-  if (target.scheduled === undefined && turn) {
+  if (target.notification === undefined && turn) {
     const delivery = turnDelivery(id, fence, turn);
     if (
       delivery &&
@@ -3854,15 +3883,16 @@ function renderTopicMessages(target, live, settlingCache, sent) {
     if (
       delivery.id !== id ||
       delivery.fence !== fence ||
-      delivery.state === 'failed' ||
-      messages.some(
-        (row, i) =>
-          i >= since &&
-          row.role === 'user' &&
-          row.submissionId === delivery.submissionId
-      )
+      delivery.state === 'failed'
     )
       continue;
+    const saved = messages.findIndex(
+      (row, i) =>
+        i >= since &&
+        row.role === 'user' &&
+        row.submissionId === delivery.submissionId
+    );
+    if (saved >= 0 && !messages[saved].cached) continue;
     const row = {
       ...delivery.message,
       id: `pending:${delivery.submissionId}`,
@@ -3873,6 +3903,12 @@ function renderTopicMessages(target, live, settlingCache, sent) {
       optimistic: true,
       settled: Boolean(delivery.savedRow)
     };
+    // A read stage is not delivery settlement. Keep the mounted local echo
+    // and its images until the normal hydrated snapshot reconciles the send.
+    if (saved >= 0) {
+      writable()[saved] = row;
+      continue;
+    }
     const next = delivery.savedRow
       ? messages.findIndex(
           (item, i) =>
@@ -4013,7 +4049,7 @@ function renderTopicMessages(target, live, settlingCache, sent) {
   if (
     running &&
     !stopping &&
-    target.scheduled === undefined &&
+    target.notification === undefined &&
     !target.unreadLanding &&
     !turn?.closed &&
     turn?.calls.length &&
@@ -4062,7 +4098,7 @@ function paintLive(id) {
     if (
       connection !== owner ||
       current !== view ||
-      view.scheduled !== undefined ||
+      view.notification !== undefined ||
       view.unreadLanding
     )
       return;
@@ -4268,7 +4304,7 @@ function clearAccount() {
   outbox.clear();
   operations.clear();
   acknowledgedSteers.clear();
-  seenReplies.clear();
+  seenEvents.clear();
   pendingReads.clear();
   refusedReads.clear();
   readStore = undefined;
@@ -4423,7 +4459,7 @@ async function connect(manual = false) {
       owner.client.profile
     ]);
     if (cacheScope !== scope) {
-      seenReplies.clear();
+      seenEvents.clear();
       pendingReads.clear();
       refusedReads.clear();
       const store = await openPendingReads(scope);
@@ -4816,7 +4852,7 @@ function closeTopicSettings(restoreFocus) {
   if (restoreFocus) {
     overflow.focus({preventScroll: true});
     if (current?.topic.unread) refreshCurrent();
-    else if (current?.fresh) watchTopicRead(connection, current);
+    else if (current?.readOwner === connection) watchTopicRead(connection, current);
     if (settingsChanged) showSettingsToast('Changes saved.', true);
   }
 }
@@ -5758,7 +5794,7 @@ $('#thread').addEventListener('message-edit', event => {
     !navigator.onLine ||
     !snapshot ||
     snapshot.partial ||
-    current.scheduled !== undefined ||
+    current.notification !== undefined ||
     editFence !== snapshot.fence ||
     editFence !== composerFence(current) ||
     editFence !== topics.get(id)?.historyTarget ||

@@ -57,6 +57,7 @@ SUITES += (
     'unread-landing',
     'unread-read-retry',
     'unread-read-queue',
+    'visible-unread',
     'pwa-manifest',
     'topic-filter',
     'topic-create',
@@ -206,7 +207,7 @@ for path, colors in zip(sys.argv[1:], (
                     self.send_response(204)
                     self.end_headers()
                     return
-                if suite == 'fast-switch-unread' and self.path in (
+                if suite in ('fast-switch-unread', 'visible-unread') and self.path in (
                     '/project',
                     '/publish',
                 ):
@@ -220,13 +221,17 @@ for path, colors in zip(sys.argv[1:], (
                             profile,
                         ]
                     )
+                    projected = json.loads(snapshot)
                     if self.path == '/publish':
+                        if suite == 'visible-unread':
+                            snapshot = json.dumps({
+                                **json.loads(index.read_text()),
+                                **{key: projected[key] for key in ('cron', 'replies', 'generated_at')},
+                            }).encode()
                         temporary = index.with_suffix('.next')
                         temporary.write_bytes(snapshot)
                         temporary.replace(index)
-                    body = json.dumps(
-                        [row[1] for row in json.loads(snapshot)['replies']]
-                    ).encode()
+                    body = json.dumps([row[1] for row in projected['replies']]).encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/json')
                     self.send_header('Content-Length', str(len(body)))
@@ -844,6 +849,12 @@ server.run()'''
                 cwd=hermes,
                 env={**stock_env, 'PYTHONPATH': str(hermes)},
             ))
+        if suite == 'visible-unread':
+            visible_fixture = json.loads(subprocess.check_output(
+                [python, '-B', str(HERE / 'visible-unread.seed.py')],
+                cwd=hermes,
+                env={**stock_env, 'PYTHONPATH': str(hermes)},
+            ))
         index = home / 'matrix.json'
         index.write_text(
             json.dumps(
@@ -971,7 +982,7 @@ server.run()'''
                 ):
                     raise RuntimeError('Disposable stock Webapp did not start')
                 time.sleep(0.1)
-            if suite == 'fast-switch-unread':
+            if suite in ('fast-switch-unread', 'visible-unread'):
                 # Stock initially writes the enabled-platform directory; supply a
                 # synthetic empty Telegram directory without enabling Telegram.
                 (profile / 'channel_directory.json').write_text(
@@ -992,6 +1003,34 @@ server.run()'''
                     registry.execute('INSERT INTO segments VALUES (?,?,1)', (fallback, missing))
                 staged = index.with_suffix('.next')
                 staged.write_text(json.dumps({**json.loads(index.read_text()), **unread_fixture}))
+                staged.replace(index)
+            if suite == 'visible-unread':
+                with sqlite3.connect(home / 'topics.sqlite') as registry:
+                    for digit, title, segments in (
+                        ('b', 'Archived weather', 'ebf'),
+                        ('d', 'Late scheduled result', 'd'),
+                    ):
+                        topic = 'topic-' + digit * 32
+                        registry.execute(
+                            "INSERT INTO topics(id,title,name_source,recent,empty_target) "
+                            "VALUES (?,?,'custom',0,?)",
+                            (topic, title, 'empty-' + digit * 32),
+                        )
+                        registry.executemany(
+                            'INSERT INTO segments VALUES (?,?,?)',
+                            [(topic, 'local-' + segment * 64, i)
+                             for i, segment in enumerate(segments, 1)],
+                        )
+                    registry.executemany(
+                        'INSERT INTO segments SELECT id,?,? FROM topics WHERE thread=8',
+                        [('local-' + digit * 64, i) for i, digit in enumerate('ac', 1)],
+                    )
+                staged = index.with_suffix('.next')
+                staged.write_text(json.dumps({
+                    **json.loads(index.read_text()),
+                    'cron': visible_fixture['cron'][:1],
+                    'replies': visible_fixture['replies'],
+                }))
                 staged.replace(index)
             if suite in (
                 'internal-transcript',
@@ -1109,7 +1148,7 @@ def main():
     parser.add_argument(
         '--previous-app',
         type=Path,
-        help='For tool-labels or unread-read-queue: serve both versions from one disposable origin',
+        help='Serve assets from an earlier Wings checkout in a supported suite',
     )
     parser.add_argument(
         '--artifacts',
@@ -1120,12 +1159,10 @@ def main():
     args = parser.parse_args()
     previous_app = args.previous_app and args.previous_app.resolve()
     if previous_app and (
-        args.suite not in ('tool-labels', 'unread-read-queue')
+        args.suite not in ('tool-labels', 'unread-read-queue', 'visible-unread')
         or not (previous_app / 'src/push-worker.js').is_file()
     ):
-        parser.error(
-            '--previous-app needs a Wings checkout and --suite tool-labels or unread-read-queue'
-        )
+        parser.error('--previous-app needs a Wings checkout and a supported suite')
     hermes = args.hermes.resolve()
     python = hermes / '.venv/bin/python'
     revision = subprocess.check_output(

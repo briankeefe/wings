@@ -1462,7 +1462,7 @@ export class HermesClient {
     return {target, segments, parts, preview: historyPreview(messages)};
   }
 
-  async openTopic(id, cache, signal, onLatest) {
+  async openTopic(id, cache, signal, onStage) {
     const link = await this.#connected();
     const {segments, target} = await this.#binding(link, id, signal);
     const saved = cache?.entry ?? (await cache?.restore?.());
@@ -1485,9 +1485,9 @@ export class HermesClient {
       };
     const parts = Array(segments.length).fill(null);
     const groups = Array(segments.length);
+    const reads = Array(segments.length);
     const active = await this.#mount(link, target, id, signal);
     const revision = active.historyRevision;
-    let remaining = topicCacheRows;
     let latest;
     // Verify the active context before requesting any older segment. Store
     // results by binding order so older rows can only prepend to that context.
@@ -1510,7 +1510,7 @@ export class HermesClient {
               signal
             )
           : null;
-      const {messages, part} = await this.#messages(
+      const parsed = await this.#messages(
         link,
         mounted,
         segment,
@@ -1519,10 +1519,8 @@ export class HermesClient {
         signal,
         history
       );
-      if (part) {
-        if (part.size <= remaining) parts[index] = part;
-        remaining = Math.max(0, remaining - part.size);
-      }
+      reads[index] = parsed;
+      const {messages} = parsed;
       signal?.throwIfAborted();
       if (index)
         messages.unshift({
@@ -1544,12 +1542,25 @@ export class HermesClient {
               ? active.generation
               : null
         };
-        if (index && onLatest && messages.some(message => rowId(message.id)))
-          onLatest(latest);
       }
+      if (active.historyRevision !== revision) return null;
+      // Transcript rows are already proven. Receipts enrich them with media,
+      // editing permissions and tool details, not unread identity.
+      if (index || reads.some(read => read.hydrate))
+        onStage?.(latest, groups, index);
     }
     // An event while loading older contexts also invalidates settlement.
     if (active.historyRevision !== revision) return null;
+    let remaining = topicCacheRows;
+    for (let index = reads.length - 1; index >= 0; index--) {
+      const {hydrate, part: plain} = reads[index];
+      const part = hydrate ? await hydrate() : plain;
+      if (active.historyRevision !== revision) return null;
+      if (part) {
+        if (part.size <= remaining) parts[index] = part;
+        remaining = Math.max(0, remaining - part.size);
+      }
+    }
     const messages = groups.length === 1 ? latest.messages : groups.flat();
     return {
       ...latest,
@@ -1792,75 +1803,76 @@ export class HermesClient {
       }
     }
     if (!current || !topic.running) flushTools();
-    const receipts = [];
-    const applyReceipt = async ([entry, pending]) => {
-      const proof = await pending;
-      signal?.throwIfAborted();
-      if (!proof) return;
-      const input = rows.get(proof.user);
-      const user = input?.row;
-      const reply = rows.get(proof.reply);
-      if (
-        user?.role !== 'user' ||
-        (entry.submissionId &&
-          user.display_metadata?.submission_id !== entry.submissionId) ||
-        reply?.row.role !== 'assistant'
-      )
-        return;
-      const message = input.message;
-      if (
-        current &&
-        proof.complete &&
-        message &&
-        !user.display_kind &&
-        !user.truncated &&
-        ADMISSION_ID.test(message.submissionId ?? '') &&
-        message.submissionId === entry.submissionId &&
-        !message.files.length &&
-        !message.fileNames?.length &&
-        message.text === entry.editText
-      )
-        message.editFence = session_id;
-      if (!reply.row.truncated) reply.message.files = proof.files;
-      if (current && entry.submissionId && !reply.row.truncated)
-        reply.message.replyFor = entry.submissionId;
-      if (proof.calls.length) {
-        const trace = traces.get(proof.user);
-        const groups = summarizeTools(proof.calls);
-        if (trace) trace.groups = groups;
-        else {
-          // A receipt-only trace has no representative in the cursor prefix.
-          cacheable = false;
-          messages.splice(messages.indexOf(reply.message), 0, {
-            role: 'activity',
-            id: `activity:${session_id}:${proof.user}`,
-            groups,
-            live: false
-          });
-        }
-      }
-    };
-    // Read ahead on the same authenticated socket, but apply in admission
-    // order even if a later receipt arrives first.
-    for (const [admissionId, entry] of topic.admissions) {
-      if (
-        (entry.user && !rows.has(entry.user)) ||
-        (entry.reply && !rows.has(entry.reply))
-      )
-        continue;
-      if (receipts.length === 4) await applyReceipt(receipts.shift());
-      const pending = this.#proof(link, session_id, admissionId, entry, signal);
-      // A later receipt can fail before its turn to be applied.
-      void pending.catch(() => {});
-      receipts.push([entry, pending]);
-    }
-    for (const receipt of receipts) await applyReceipt(receipt);
-    return {
-      messages,
-      part: cacheable
+    const part = () =>
+      cacheable
         ? {cursor: history.cursor, rows: cachedRows, size: history.size}
-        : null
+        : null;
+    if (!topic.admissions.size) return {messages, part: part()};
+    const hydrate = async () => {
+      const receipts = [];
+      const applyReceipt = async ([entry, pending]) => {
+        const proof = await pending;
+        signal?.throwIfAborted();
+        if (!proof) return;
+        const input = rows.get(proof.user);
+        const user = input?.row;
+        const reply = rows.get(proof.reply);
+        if (
+          user?.role !== 'user' ||
+          (entry.submissionId &&
+            user.display_metadata?.submission_id !== entry.submissionId) ||
+          reply?.row.role !== 'assistant'
+        )
+          return;
+        const message = input.message;
+        if (
+          current &&
+          proof.complete &&
+          message &&
+          !user.display_kind &&
+          !user.truncated &&
+          ADMISSION_ID.test(message.submissionId ?? '') &&
+          message.submissionId === entry.submissionId &&
+          !message.files.length &&
+          !message.fileNames?.length &&
+          message.text === entry.editText
+        )
+          message.editFence = session_id;
+        if (!reply.row.truncated) reply.message.files = proof.files;
+        if (current && entry.submissionId && !reply.row.truncated)
+          reply.message.replyFor = entry.submissionId;
+        if (proof.calls.length) {
+          const trace = traces.get(proof.user);
+          const groups = summarizeTools(proof.calls);
+          if (trace) trace.groups = groups;
+          else {
+            // A receipt-only trace has no representative in the cursor prefix.
+            cacheable = false;
+            messages.splice(messages.indexOf(reply.message), 0, {
+              role: 'activity',
+              id: `activity:${session_id}:${proof.user}`,
+              groups,
+              live: false
+            });
+          }
+        }
+      };
+      // Read ahead, but apply in admission order even if a later receipt arrives first.
+      for (const [admissionId, entry] of topic.admissions) {
+        if (
+          (entry.user && !rows.has(entry.user)) ||
+          (entry.reply && !rows.has(entry.reply))
+        )
+          continue;
+        if (receipts.length === 4) await applyReceipt(receipts.shift());
+        const pending = this.#proof(link, session_id, admissionId, entry, signal);
+        void pending.catch(() => {});
+        receipts.push([entry, pending]);
+      }
+      for (const receipt of receipts) await applyReceipt(receipt);
+      return part();
     };
+    return {messages, hydrate};
   }
 
   async #proof(link, session_id, admission_id, entry, signal) {
