@@ -389,8 +389,10 @@ class Push:
                     # Another device's provider request may have yielded to a preference change.
                     sub = self.db.execute(
                         'SELECT d.data,p.started FROM push_devices d '
-                        f'LEFT JOIN push_preview_devices p ON p.device=d.id WHERE d.id=? AND {cutoff}<?',
-                        (device, stamp),
+                        f'LEFT JOIN push_preview_devices p ON p.device=d.id WHERE d.id=? AND {cutoff}<? '
+                        'AND NOT EXISTS (SELECT 1 FROM topic_unread_events '
+                        'WHERE topic=? AND event=? AND seen=1)',
+                        (device, stamp, row[0], event),
                     ).fetchone()
                     if not sub:
                         continue

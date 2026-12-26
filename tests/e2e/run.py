@@ -54,6 +54,7 @@ SUITES += (
     'weak-link-delivery',
     'background-outbox',
     'fast-switch-unread',
+    'topic-open-unread',
     'unread-landing',
     'unread-read-retry',
     'unread-read-queue',
@@ -81,6 +82,7 @@ def run_check(hermes, python, suite, device, artifacts, previous_app=None):
     suite = {
         'instant-resume': 'topic-cache',
         'offline-reading': 'persistent-topic-cache',
+        'topic-open-unread': 'visible-unread',
         'unread-read-retry': 'topic-cache',
         'unread-read-queue': 'topic-cache',
     }.get(suite, suite)
@@ -1113,7 +1115,7 @@ server.run()'''
                     CHANNELS_CURRENT_ASSETS=str(ROOT / 'src'),
                     CHANNELS_ACTIVE_ASSETS=str(active_assets),
                 )
-            if suite in ('topic-delete', 'internal-transcript'):
+            if suite in ('topic-delete', 'internal-transcript', 'visible-unread'):
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
             if suite in ('topic-cache', 'persistent-topic-cache'):
                 browser_env.update(

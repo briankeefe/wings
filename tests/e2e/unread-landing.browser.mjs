@@ -64,8 +64,9 @@ await run('unread-landing', async ({page, context, screenshot}) => {
   assert.ok(landed.visible && landed.offset >= 0 && landed.offset <= 16, JSON.stringify(landed));
   assert.equal((await position(scheduled)).visible, false);
   assert.equal((await position(identical.last())).visible, false);
-  await currentCount(2);
-  assert.deepEqual(reads, [firstEvent]);
+  await eventually(() => reads.length === 3, 'The listed set clears on open');
+  assert.deepEqual(new Set(reads), new Set([firstEvent, cron, lastEvent]));
+  await page.waitForFunction(() => !document.querySelector('#latest-unread').textContent);
   await screenshot('cluster-open');
 
   await draft(page).fill('Keep this unfinished survey draft.');
@@ -80,7 +81,7 @@ await run('unread-landing', async ({page, context, screenshot}) => {
     await second.getByText('Fixture reply', {exact: true}).waitFor();
     await status(page, 'Ready');
     assert.ok(Math.abs((await position(first)).offset - landed.offset) < 3, 'Arrival leaves the reader at the first unread');
-    assert.deepEqual(reads, [firstEvent], 'New activity does not acknowledge older unseen rows');
+    assert.deepEqual(new Set(reads), new Set([firstEvent, cron, lastEvent]), 'The open does not acknowledge the newer arrival');
   } finally {
     await second.close();
     await page.bringToFront();
@@ -97,24 +98,26 @@ await run('unread-landing', async ({page, context, screenshot}) => {
   await page.goto(`${chat}/scheduled/${cron}`);
   await status(page, 'Ready');
   assert.equal((await position(scheduled)).visible, true, 'Explicit scheduled link overrides the unread target');
-  await eventually(() => reads.includes(cron), 'The displayed scheduled result was acknowledged');
-  await currentCount(1);
   assert.equal(await draft(page).inputValue(), 'Keep this unfinished survey draft.');
 
   await page.goto(`${origin}/#/topics`);
   await cluster.click();
   await status(page, 'Ready');
-  assert.equal((await position(tail)).visible, true, 'One unread opens at latest');
-  await identical.last().scrollIntoViewIfNeeded();
-  await eventually(() => reads.includes(lastEvent), 'The repeated reply is acknowledged by its own identity');
+  assert.equal((await position(tail)).visible, true, 'Opening without multiple unread starts at latest');
 
   await page.goto(`${origin}/#/topics`);
   const filter = page.locator('#topic-filter-toggle');
   if ((await filter.getAttribute('aria-expanded')) === 'true') await filter.click();
+  const fallback = await unavailable.getAttribute('data-topic-id');
+  await page.goto(`${origin}/#/chat/${fallback}`);
+  await status(page, 'Ready');
+  await currentCount(1);
+  assert.equal(reads.includes('reply:999999'), false);
+  if (phone) await showTopics();
   await unavailable.click();
   await status(page, 'Ready');
   assert.equal((await position(paragraphs('Retained reply'))).visible, true, 'Missing exact identity falls back to latest');
-  await currentCount(1);
-  assert.equal(reads.includes('reply:999999'), false, 'A missing row is not acknowledged');
-  return {firstUnreadOffset: landed.offset, readOnlyVisible: true, draft: 'preserved', arrivals: 'no jump', navigation: ['normal', 'recent message', 'scheduled', 'single unread', 'missing identity']};
+  await eventually(() => reads.includes('reply:999999'), 'Topics selection acknowledges even an unrenderable listed event');
+  await page.waitForFunction(() => !document.querySelector('#latest-unread').textContent);
+  return {firstUnreadOffset: landed.offset, immutableListedSet: true, draft: 'preserved', arrivals: 'no jump', navigation: ['normal', 'recent message', 'scheduled', 'passive bookmark', 'missing identity']};
 });

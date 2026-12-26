@@ -110,7 +110,7 @@ To correct a saved text prompt without retyping, hold the message on a phone or 
 
 Wings keeps [recent messages](docs/operations.md#recent-topic-history) for quick reopening. Online, it checks your sign-in and the topic before showing saved text. Background checks cover a few active or changed topics and don’t mark replies as read.
 
-Chats open at the latest message. If you leave while reading earlier messages, **Return to place** takes you back during the same visit. **Jump to latest** shows unread replies below you. Loading a reply offscreen doesn’t mark it read.
+Opening a topic from **Topics** clears the unread items listed when you chose it, even if you go straight back. Two or more unread messages normally open at the first unread; otherwise Chat opens at the latest message. New arrivals are only cleared when shown in foreground Chat. **Jump to latest** shows the remaining unread count, and **Return to place** can take you back to where you were reading.
 
 **Search topics** finds topic names and up to ten matching messages from recently loaded conversations. For older messages, open the topic and use **Search**.
 

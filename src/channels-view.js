@@ -819,7 +819,7 @@ function updatePosition() {
   if (jumpLatest.hidden !== hideLatest) jumpLatest.hidden = hideLatest;
   checkVisibleRows();
 }
-function checkVisibleRows(retry) {
+export function checkVisibleRows(retry) {
   if (
     !readWatch?.active() ||
     page ||

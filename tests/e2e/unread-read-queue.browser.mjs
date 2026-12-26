@@ -160,26 +160,29 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   // released only after the actual client deadline, not a synthetic RPC error.
   assert.equal(await page.evaluate(hasLock, saved), true);
   const badgeStart = (await badges(page)).length;
+  const beforeDeadline = listings.get(first.socket);
   await page.waitForFunction(
     async key =>
       !(await navigator.locks.query()).held.some(lock => lock.name === key),
     saved,
     {timeout: 14000}
   );
+  const repeated = await attempt(1, latest);
+  assert.equal(repeated.socket, first.socket, 'A normal listing retried on the healthy socket');
+  assert.ok(listings.get(first.socket) > beforeDeadline);
+  await page.waitForFunction(
+    async key => !(await navigator.locks.query()).held.some(lock => lock.name === key),
+    saved,
+    {timeout: 14000}
+  );
   const afterDeadline = listings.get(first.socket);
-  const samplesAtDeadline = (await badges(page)).length;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await eventually(
-    async () =>
-      listings.get(first.socket) > afterDeadline &&
-      (await badges(page)).length > samplesAtDeadline,
-    'Normal Topics relisted on the same socket after the read deadline'
+    () => listings.get(first.socket) > afterDeadline,
+    'Another normal listing arrived after the second deadline'
   );
-  assert.equal(
-    sockets,
-    first.socket,
-    'The deadline did not restart the socket'
-  );
-  assert.equal(reads.length, 1, 'No same-socket retry after a local deadline');
+  assert.equal(sockets, first.socket);
+  assert.equal(reads.length, 2, 'No retry loop after two stalled sends');
   assert.deepEqual(
     await receipts(page),
     [saved],
@@ -192,14 +195,14 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   await screenshot('after-timeout');
 
   first.drop();
-  const reconnect = await attempt(1, latest);
+  const reconnect = await attempt(2, latest);
   assert.notEqual(reconnect.socket, first.socket);
   assert.equal(page.url(), elsewhere);
   await unread(page, 0);
   assert.equal(seen(latest), 0);
 
   await page.reload();
-  const reopened = await attempt(2, latest);
+  const reopened = await attempt(3, latest);
   assert.notEqual(reopened.socket, reconnect.socket);
   assert.equal(page.url(), elsewhere);
   await unread(page, 0);
@@ -230,7 +233,7 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   );
   assert.equal(
     reads.length,
-    3,
+    4,
     'A second tab did not dispatch the held receipt again'
   );
 
@@ -261,7 +264,7 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   await unread(peer, 1);
   assert.equal(seen(latest), 0);
   assert.equal(seen(fresh), 0);
-  assert.equal(reads.length, 3);
+  assert.equal(reads.length, 4);
   reopened.accept();
   await eventually(
     () => seen(latest) === 1,
@@ -275,7 +278,7 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   assert.equal(seen(fresh), 0);
   assert.deepEqual(
     reads.map(read => read.event),
-    [latest, latest, latest]
+    [latest, latest, latest, latest]
   );
   await peer.close();
 
@@ -292,7 +295,7 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   await denied.goto(topics);
   await unread(denied, 1);
   await target(denied).click();
-  await attempt(3, fresh);
+  await attempt(4, fresh);
   assert.equal(await denied.locator('#latest-unread').textContent(), '');
   assert.deepEqual(await receipts(denied), []);
   await denied.close();
@@ -300,12 +303,12 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   await unread(page, 1);
   assert.equal(
     reads.length,
-    4,
+    5,
     'Storage denial did not replay on another page'
   );
 
   await open();
-  await attempt(4, fresh);
+  await attempt(5, fresh);
   await leave();
   await unread(page, 0);
   assert.equal((await receipts(page)).length, 1);
@@ -335,13 +338,13 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
       });
     await tab.goto(topics);
     await unread(tab, 1);
-    assert.equal(reads.length, 5, `No read on another ${scope}`);
+    assert.equal(reads.length, 6, `No read on another ${scope}`);
     assert.equal((await receipts(tab)).length, 1);
     await tab.close();
   }
 
   await page.goto(topics);
-  await attempt(5, fresh);
+  await attempt(6, fresh);
   await unread(page, 0);
   const logout = await context.newPage();
   await wire(logout);
@@ -349,7 +352,7 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
   await unread(logout, 0);
   assert.equal(
     reads.length,
-    6,
+    7,
     'The signing-out tab did not duplicate the held read'
   );
   await button(logout, 'App settings').click();
@@ -369,7 +372,7 @@ await run('unread-read-queue', async ({context, page, screenshot}) => {
     before: previous ? 'legacy count 3 while exact write held' : null,
     after: 'count 0 while exact write held; stock unread unchanged',
     timeout:
-      'real 10-second deadline before stock commit; normal relist on the same socket, no retry, durable receipt retained, no re-badge',
+      'same-socket retry on the next listing, no retry loop, durable receipt retained without re-badging',
     reconnect:
       'new socket and page reload replay off-topic, no app badge flash',
     exact: 'legacy batch retired, separately listed unseen event still unread',

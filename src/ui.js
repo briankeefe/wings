@@ -9,6 +9,7 @@ import {
 } from './hermes-client.js';
 import {
   clearView,
+  checkVisibleRows,
   dismissWorkspace,
   jump,
   liveToolLabel,
@@ -463,8 +464,8 @@ const stopRequested = new Set(),
   notices = new Map();
 const acknowledgedSteers = new Map();
 const historyChecks = [250, 750, 1500];
-// Exact persisted event sightings, scoped to this page and a verified binding.
-const seenEvents = new Map();
+// Exact persisted event sightings, scoped to this page and stable topic root.
+const seenEvents = new Set();
 const seenEventLimit = 256;
 const pendingReads = new Map();
 const refusedReads = new Map();
@@ -2001,6 +2002,7 @@ function openRecentMessage(id, entry, row) {
   const alreadyOpen = current?.id === id;
   stopVoice();
   visit(id, false, false);
+  delete current.openRead;
   current.recentJump = {target: entry.target, row};
   current.messageUnavailable = false;
   if (alreadyOpen) refreshCurrent();
@@ -2643,7 +2645,7 @@ function showRoute(
   notification,
   saved,
   heldVoice = false,
-  unreadLanding
+  {unreadLanding, openRead} = {}
 ) {
   const topic = topics.get(id);
   if ((current?.id ?? null) === id) {
@@ -2663,6 +2665,7 @@ function showRoute(
         stopVoice();
         current.notification = notification;
         delete current.unreadLanding;
+        delete current.openRead;
         refreshCurrent();
       }
     }
@@ -2698,6 +2701,7 @@ function showRoute(
         resumePlace: saved?.place,
         resumeFence: saved?.fence,
         unreadLanding,
+        openRead,
         snapshot: null,
         fresh: false,
         dirty: false,
@@ -2720,9 +2724,11 @@ function showRoute(
       !unreadLanding &&
       entry?.preview.length &&
       entry.target === topic.historyTarget
-    )
+    ) {
       showCachedHistory(current, entry);
-    else if (marker(id)) renderTopicMessages(current, false);
+      if (connection?.searchable.has(entry))
+        commitOpenRead(current, entry.target);
+    } else if (marker(id)) renderTopicMessages(current, false);
     showDraft(id);
   } else {
     draft.value = '';
@@ -2800,15 +2806,37 @@ function applyLocation(focus = false, navigated = false) {
     showTopicSettings();
   else closeTopicSettings(focus);
 }
-function visit(id, heldVoice = false, landOnUnread = !heldVoice) {
+function visit(id, heldVoice = false, topicRow = !heldVoice) {
   if (backPending || !topics.has(id)) return;
   const fromTopicSwitch = switchingTopic;
   setTopicSwitch(false);
+  const topic = topics.get(id);
+  const openRead =
+    topicRow &&
+    phase === 'ready' &&
+    navigator.onLine &&
+    !document.hidden &&
+    document.hasFocus() &&
+    topic.unreadEvents.size
+      ? {
+          owner: connection,
+          fence: topic.historyTarget,
+          events: topic.unreadEvents
+        }
+      : undefined;
   if (current?.id === id) {
+    if (openRead) {
+      current.openRead = openRead;
+      if (current.readOwner === connection)
+        commitOpenRead(current, current.snapshot?.fence);
+      else if (current.cachedHistory)
+        commitOpenRead(current, current.bound);
+    }
     if (fromTopicSwitch)
       (draft.disabled ? $('#feed') : draft).focus({preventScroll: true});
     return;
   }
+  checkVisibleRows();
   resumeExpected = readResumeKey();
   const fromTopics = location.hash === topicsHash;
   history[fromTopics ? 'pushState' : 'replaceState'](
@@ -2819,15 +2847,14 @@ function visit(id, heldVoice = false, landOnUnread = !heldVoice) {
     '',
     chatHash + encodeURIComponent(id)
   );
-  const topic = topics.get(id);
-  const unread = landOnUnread ? unreadLandingEvents(topic) : [];
+  const unread = topicRow ? unreadLandingEvents(topic) : [];
   showRoute(
     id,
     !heldVoice,
     undefined,
     undefined,
     heldVoice,
-    unread.length > 1 ? unread : undefined
+    {unreadLanding: unread.length > 1 ? unread : undefined, openRead}
   );
   if (fromTopicSwitch) {
     if (draft.disabled) current.focusDraft = true;
@@ -2835,6 +2862,7 @@ function visit(id, heldVoice = false, landOnUnread = !heldVoice) {
   }
 }
 window.addEventListener('popstate', () => {
+  if (location.hash === topicsHash) checkVisibleRows();
   closeTopicEntry();
   stopVoice();
   const interrupted = topicsReturn && (current || location.hash !== topicsHash);
@@ -2900,6 +2928,7 @@ function backToTopics() {
     syncChatBack();
     return;
   }
+  checkVisibleRows();
   stopVoice();
   chooseTopicsForResume();
   connection?.reading?.abort();
@@ -3295,12 +3324,49 @@ function invalidateTopicHistory(view, nextTarget, prune = true) {
   controls();
 }
 
+function commitOpenRead(view, fence) {
+  const intent = view.openRead;
+  if (!intent || !fence || view.unreadLanding || view.recentJump) return;
+  const {owner, events} = intent;
+  const topic = topics.get(view.id);
+  if (
+    phase !== 'ready' ||
+    connection !== owner ||
+    current !== view ||
+    fence !== intent.fence ||
+    fence !== topic?.historyTarget ||
+    !navigator.onLine ||
+    document.hidden ||
+    !document.hasFocus() ||
+    backPending ||
+    topicsReturn ||
+    app.inert ||
+    !workspace.hidden ||
+    !topicSettings.hidden ||
+    document.querySelector('dialog[open], :popover-open')
+  )
+    return;
+  // The topic listing is replaced, never mutated. Only queue its original IDs.
+  delete view.openRead;
+  let changed = false;
+  for (const event of events) {
+    if (!topic.unreadEvents.has(event)) continue;
+    // A fresh, deliberate activation can repeat a previously refused read.
+    refusedReads.delete(readKey(view.id, event));
+    if (queueTopicRead(owner, view.id, event, true)) changed = true;
+  }
+  if (changed) {
+    syncUnreadBadge();
+    renderTopics();
+  }
+}
+
 function forgetPendingRead(key, read) {
   pendingReads.delete(key);
   removeStoredRead(read);
 }
 
-function queueTopicRead(owner, id, event, late = false) {
+function queueTopicRead(owner, id, event, retryOffTopic = false) {
   const key = readKey(id, event);
   if (pendingReads.has(key) || refusedReads.has(key) || readStore?.fenced())
     return false;
@@ -3311,7 +3377,7 @@ function queueTopicRead(owner, id, event, late = false) {
     forgetPendingRead(oldKey, old);
     seenEvents.delete(oldKey);
   }
-  read.late = late;
+  read.retryOffTopic = retryOffTopic;
   readStore?.save(read);
   pendingReads.set(key, read);
   void drainTopicReads(owner);
@@ -3369,6 +3435,7 @@ async function drainTopicReads(owner) {
           void refreshTopics();
           return;
         }
+        const deadline = AbortSignal.timeout(10000);
         try {
           await owner.client.readTopic(
             id,
@@ -3376,22 +3443,29 @@ async function drainTopicReads(owner) {
             AbortSignal.any([
               owner.auth.signal,
               // A stalled receipt must not restart an otherwise healthy socket.
-              AbortSignal.timeout(10000)
+              deadline
             ])
           );
           // Keep another tab from sending the same receipt while the listing
           // that proves it was committed is still in flight.
           if (active()) await refreshTopics();
         } catch (error) {
-          // Browser timeouts and disconnects leave the receipt queued for
-          // the next connection. Only a JSON-RPC refusal fails open.
+          // Ask once whether the stalled write committed. If the event is
+          // still listed, retry idempotently without restarting the socket.
+          if (deadline.aborted) {
+            if (active() && !retry && !owner.timedOutReads.has(key)) {
+              owner.timedOutReads.set(key, false);
+              void refreshTopics();
+            }
+            return;
+          }
           if (error instanceof DOMException || typeof error.code !== 'number')
             return;
           if (!active() || retry || pendingReads.get(key) !== read) return;
           forgetPendingRead(key, read);
           if (refusedReads.size >= pendingReadLimit)
             refusedReads.delete(refusedReads.keys().next().value);
-          refusedReads.set(key, {id, event, late: read.late});
+          refusedReads.set(key, {id, event, retryOffTopic: read.retryOffTopic});
           if (current?.id === id)
             current.foregroundUnread?.events.delete(event);
           syncUnreadBadge();
@@ -3424,7 +3498,11 @@ function reconcileReadEvents(owner) {
       for (const read of stored) {
         const key = readKey(read.id, read.event);
         keys.add(key);
-        if (!pendingReads.has(key)) pendingReads.set(key, read);
+        if (!pendingReads.has(key)) {
+          // A restored receipt is already authorized by the originating page.
+          read.retryOffTopic = true;
+          pendingReads.set(key, read);
+        }
       }
       for (const [key, read] of pendingReads) {
         if (!read.key || keys.has(key)) continue;
@@ -3446,20 +3524,27 @@ function reconcileReadEvents(owner) {
   }
   for (const key of owner.readDispatched)
     if (!pendingReads.has(key)) owner.readDispatched.delete(key);
-  for (const [key, read] of refusedReads)
+  for (const [key, retried] of owner.timedOutReads) {
+    if (!pendingReads.has(key)) owner.timedOutReads.delete(key);
+    else if (!retried) {
+      owner.timedOutReads.set(key, true);
+      owner.readDispatched.delete(key);
+    }
+  }
+  for (const [key, read] of refusedReads) {
     if (!topics.get(read.id)?.unreadEvents.has(read.event))
       refusedReads.delete(key);
+    else if (read.retryOffTopic) retryTopicRead(owner, key, read);
+  }
   for (const topic of topics.values())
     if (topic.unreadCount)
       for (const event of topic.unreadEvents)
         if (
           event !== topic.legacyUnread &&
-          seenEvents.get(readKey(topic.id, event)) === topic.historyTarget
+          seenEvents.has(readKey(topic.id, event))
         ) {
           const key = readKey(topic.id, event);
-          const refused = refusedReads.get(key);
-          if (refused?.late) retryTopicRead(owner, key, refused);
-          else if (!refused) queueTopicRead(owner, topic.id, event, true);
+          if (!refusedReads.has(key)) queueTopicRead(owner, topic.id, event, true);
         }
   void drainTopicReads(owner);
 }
@@ -3504,7 +3589,7 @@ function watchTopicRead(owner, view, only, rechecking = false) {
           !refusedReads.has(key)
         )
           return true;
-        return seenEvents.get(key) !== snapshot.fence;
+        return !seenEvents.has(key);
       },
       see({event}) {
         const key = readKey(id, event);
@@ -3513,11 +3598,11 @@ function watchTopicRead(owner, view, only, rechecking = false) {
           if (refused) retryTopicRead(owner, key, refused);
           return;
         }
-        if (seenEvents.get(key) !== snapshot.fence) {
+        if (!seenEvents.has(key)) {
           // ponytail: FIFO across topics; at capacity forget the oldest sighting.
-          seenEvents.set(key, snapshot.fence);
+          seenEvents.add(key);
           if (seenEvents.size > seenEventLimit)
-            seenEvents.delete(seenEvents.keys().next().value);
+            seenEvents.delete(seenEvents.values().next().value);
         }
         if (
           topics.get(id)?.unreadEvents.has(event) &&
@@ -3543,8 +3628,7 @@ function landTopicRead(view) {
     revealNotification(row?.id);
     delete view.notification;
   } else if (unreadLanding) {
-    const listed = new Set(unreadLandingEvents(view.topic));
-    const pending = new Set(unreadLanding.filter(event => listed.has(event)));
+    const pending = new Set(unreadLanding);
     // Only the complete projection can order unread across all contexts.
     const unread = snapshot.messages.filter(row => pending.has(row.event));
     if (!view.recentJump && unread.length > 1 && unread.length === pending.size)
@@ -3629,6 +3713,7 @@ function stageReadRows(owner, view, latest, groups, index) {
     Boolean(snapshot || view.cachedHistory)
   );
   landTopicRead(view);
+  commitOpenRead(view, latest.fence);
   watchTopicRead(owner, view);
   controls();
 }
@@ -3708,7 +3793,10 @@ async function readCurrent(owner) {
           } else invalidateTopicHistory(target, nextTarget, false);
         },
         onBinding(fence) {
-          if (ownsRead() && matchesListing({fence})) target.bound = fence;
+          if (ownsRead() && matchesListing({fence})) {
+            target.bound = fence;
+            if (target.cachedHistory) commitOpenRead(target, fence);
+          }
         }
       },
       signal,
@@ -3778,6 +3866,7 @@ async function readCurrent(owner) {
           offerPlace(place);
       }
       landTopicRead(target);
+      commitOpenRead(target, snapshot.fence);
       if (target.fresh && target.recentJump) revealRecentMessage(target);
       if (target.fresh) saveResume();
     }
@@ -3790,6 +3879,7 @@ async function readCurrent(owner) {
     }
   } catch (error) {
     if (!ownsRead()) return;
+    delete target.openRead;
     read.abort();
     target.finishSendCheck?.();
     if (error.reason === 'profile_mismatch') {
@@ -4421,6 +4511,7 @@ async function connect(manual = false) {
     warmQueue: [],
     searchable: new WeakSet(),
     readDispatched: new Set(),
+    timedOutReads: new Map(),
     readRetries: new Map(),
     readStorageDirty: true,
     created: new Map()
@@ -5340,7 +5431,7 @@ topicForm.onsubmit = async event => {
         current === start.current &&
         location.hash === start.hash;
       closeTopicEntry(!stillHere);
-      if (stillHere) visit(id);
+      if (stillHere) visit(id, false, false);
     }
     refreshTopics();
   } catch (error) {

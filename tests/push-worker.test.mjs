@@ -199,6 +199,27 @@ test('badge uses server totals, clears at zero, and never prevents showing the a
   assert.deepEqual(opened, [`https://channels.example/#/chat/${topic}/reply/42`]);
 });
 
+test('a stale notification refreshes the real badge without hiding newer unread', async () => {
+  const {dispatch, counts, respond, requests} = worker({badges: true});
+  let closed = 0;
+  const mark = event =>
+    dispatch('notificationclick', {
+      action: 'mark-read',
+      notification: {data: {topic, event}, close: () => closed++}
+    });
+  for (const [event, unreadCount] of [[reply, 2], ['reply:43', 0]]) {
+    respond(({action}) => Response.json(action === 'mark-read' ? {} : {unreadCount}));
+    await mark(event);
+  }
+  respond(new Response(null, {status: 401}));
+  await mark(scheduled);
+  assert.deepEqual(counts, [2, 0]);
+  assert.equal(closed, 2);
+  assert.deepEqual(requests.map(({action}) => action), [
+    'mark-read', 'unread-count', 'mark-read', 'unread-count', 'mark-read'
+  ]);
+});
+
 async function seal(event, text) {
   const secret = crypto.getRandomValues(new Uint8Array(16));
   const preview = Buffer.from(secret).toString('base64');

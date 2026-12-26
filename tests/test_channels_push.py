@@ -35,6 +35,7 @@ class PushTest(IsolatedAsyncioTestCase):
         db.executescript(
             '''CREATE TABLE segments(topic, segment);
             CREATE TABLE topics(id);
+            CREATE TABLE topic_unread_events(topic, event, seen);
             CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id, timestamp, display_kind, display_metadata,
                 role, active, tool_calls, content);
             CREATE TABLE push_devices(id TEXT PRIMARY KEY, data TEXT NOT NULL, started REAL NOT NULL);'''
@@ -123,6 +124,15 @@ class PushTest(IsolatedAsyncioTestCase):
         push = Push(push.topics, config)
         matrix.cron = _cron_notes(db)
         matrix.replies = _reply_activity(db, before - 10)
+        # A delayed publication must not notify for already-read events in
+        # the same topic as the independent unread events below.
+        read_cron = 'a' * 32
+        matrix.cron.insert(0, (session, read_cron, time.time()))
+        matrix.replies.insert(0, (session, 'reply:100', time.time()))
+        db.executemany(
+            'INSERT INTO topic_unread_events VALUES (?,?,1)',
+            [(topic, read_cron), (topic, 'reply:100')],
+        )
         sent = []
 
         def provider(_adapter, request, **_kwargs):

@@ -49,7 +49,7 @@ For changes to the Chat reply comet, run `native-timeline` on phone and desktop.
 
 For changes to Topics reply progress, run `--suite topic-running` on phone and desktop. It checks the 2px top-edge track, synchronized horizontal motion across independently running rows, and a steady line in reduced motion and forced colors. It also checks stable title, unread and pin positions, isolation, reconnect, completion, and Stop.
 
-For unread changes, run `visible-unread`, `fast-switch-unread`, `unread-read-queue`, `unread-read-retry`, and `unread-landing` on phone and desktop. They hold stock transcript and receipt work, measure the saved-completion handoff and late publication, verify local clearing and per-event retry, and exercise a pre-upgrade registry with a three-count batch, mixed contexts, explicit navigation, and draft and scroll continuity.
+For unread changes, run `topic-open-unread`, `visible-unread`, `fast-switch-unread`, `unread-read-queue`, `unread-read-retry`, and `unread-landing` on phone and desktop. They cover quick opens and returns, saved completions and late publication, legacy batches, same-socket retry, mixed contexts, explicit targets, and draft and scroll continuity.
 
 For voice changes, also run `node --test tests/voice.test.mjs` and `PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_voice_proxy.py` with the stock Python environment. Exercise **Start voice** over HTTPS or localhost with microphone permission and working speech providers in a disposable profile. Check one submission per utterance, interruption during playback, mute, permission denial, and leaving Chat while transcription is pending. Keep an unsent draft in the topic and verify it survives. Check that an API key alone never offers GPT-Live. A local WebRTC peer can exercise the subscription wire format; it cannot establish an account’s voice entitlement or verify provider audio quality.
 
@@ -128,9 +128,11 @@ checks tab isolation and attachment omission, and counts actual Send frames.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and control when the real metadata projection is published. A verified reply seen before publication must not flash an unread badge after a follow-up or topic switch. A reply first rendered offscreen, in Search or Files, or behind a menu stays unread until revealed. Neither prefetch nor repeated projection should mark or count an event twice.
 
+Use `--suite topic-open-unread` for two scheduled and two regular chats with real stock history. It checks a cold failed open, a fast return from painted warm Chat with the transcript and receipts held, a newer arrival outside the selected snapshot, exact server commits after reload off-topic, and an independent client's listing.
+
 Use `--suite unread-read-retry` to refuse a held exact read after the viewport settles on phone and desktop. The normal listing retries it once without reconnecting. Search, scrolling or switching away cannot trigger a read, and a newer unseen reply and a persistently refused event keep their badges.
 
-Use `--suite unread-read-queue` on phone and desktop to hold the exact read before committing it, cut its socket, and reload off-topic while it is still pending. It also checks exact legacy and newer event counts, storage failure, tab and identity boundaries, and sign-out. Add `--previous-app /path/to/unchanged/wings` for matched before/after captures with the same stock fixture, origin, and held write.
+Use `--suite unread-read-queue` on phone and desktop to hold exact reads, retry once on a healthy socket after a deadline, reconnect, and reload off-topic while a receipt is pending. It also checks exact legacy and newer event counts, storage failure, tab and identity boundaries, and sign-out. Add `--previous-app /path/to/unchanged/wings` for matched before/after captures with the same stock fixture, origin, and held write.
 
 Use `--suite background-outbox` to switch away from twelve separate deliberate
 Sends before stock receives them. The exact background completions free the
@@ -140,7 +142,7 @@ Use `--suite topic-filter` to check local topic and recent-message matches on ph
 
 Use `--suite topic-create` on phone and desktop to check the compact sheet and desktop inline editor: focus and dismissal, keyboard viewport and breakpoint changes, scrolled and filtered lists, active Chat and drafts, stock validation and retry, a single creation under repeated submission, and a reconnect after a lost acknowledgement.
 
-For changes to the Topics sidebar, compare a long title’s position and width with and without the unread dot. Both layouts reserve trailing space for the dot; the reply progress track uses no layout space. Check that low and high counts use the same dot, assistive technology still gets the count, and opening the exact unread reply clears the dot.
+For changes to the Topics sidebar, compare a long title’s position and width with and without the unread dot. Both layouts reserve trailing space for the dot; the reply progress track uses no layout space. Check that low and high counts use the same dot, assistive technology still gets the count, and opening a listed unread topic clears its dot without marking newer arrivals.
 
 On Linux x86-64, if Playwright downloads Chromium but stalls extracting it, unpack the pinned [Chrome Headless Shell archive](https://cdn.playwright.dev/builds/cft/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip) with `unzip -o <archive> -d "$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217"` and rerun the Python command.
 
