@@ -373,7 +373,6 @@
                     >Retry</button
                   >
                 </div>
-                <span id="background-status" role="status"></span>
                 <p id="notice" role="status"></p>
                 <button id="resume" type="button" hidden>Try again</button>
                 <button
@@ -431,6 +430,28 @@
                 hidden
                 aria-label="Selected attachments"
               ></div>
+              <div class="background-work">
+                <svg
+                  class="icon dock-light"
+                  viewBox="0 0 18 18"
+                  aria-hidden="true"
+                >
+                  <path
+                    class="dock-rear"
+                    d="M8 3.75h4.7A1.55 1.55 0 0 1 14.25 5.3V10"
+                  />
+                  <rect x="3.75" y="6.75" width="7.5" height="7.5" rx="1.5" />
+                  <path
+                    class="dock-glint dock-rear-glint"
+                    d="M9 3.75h3.7a1.55 1.55 0 0 1 1.55 1.55v1.45"
+                  />
+                  <path
+                    class="dock-glint dock-front-glint"
+                    d="M3.75 10.75V8.25a1.5 1.5 0 0 1 1.5-1.5h3.5"
+                  />
+                </svg>
+                <span id="background-status" role="status"></span>
+              </div>
               <div id="typed-entry" class="compose-box">
                 <input id="image-picker" type="file" multiple hidden />
                 <input
