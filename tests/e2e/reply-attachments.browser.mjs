@@ -14,6 +14,24 @@ import {
 await run('reply-attachments', async ({context, page, screenshot}) => {
   const remoteRequests = [];
   let variantProof, firstSubmit, firstReceipt;
+  let refreshReceipt;
+  const readEvents = new Map();
+  await page.routeWebSocket('**/api/ws?*', browser => {
+    const stock = browser.connectToServer();
+    browser.onMessage(raw => {
+      const {method, params} = JSON.parse(raw);
+      if (method === 'topic.read') readEvents.set(params.event, performance.now());
+      stock.send(raw);
+    });
+    stock.onMessage(raw => {
+      const result = JSON.parse(raw).result?.result;
+      if (refreshReceipt && result?.final_response === 'The survey is unchanged.') {
+        refreshReceipt.heldAt ??= performance.now();
+        refreshReceipt.row ??= result.persisted_turn.final_assistant_row_id;
+        void refreshReceipt.promise.then(() => browser.send(raw));
+      } else browser.send(raw);
+    });
+  });
   page.on('websocket', ws => {
     ws.on('framesent', ({payload}) => {
       const frame = JSON.parse(payload);
@@ -127,6 +145,73 @@ await run('reply-attachments', async ({context, page, screenshot}) => {
     await page.getByRole('article', {name: 'User'}).last().innerText(),
     'Show the full-resolution PNG'
   );
+
+  // A separate signed-in sender introduces a real stock reply and receipt
+  // while this Chat remains mounted with its hydrated image.
+  const imageBefore = answer.getByRole('img', {name: 'fixture.png', exact: true});
+  await eventually(() => imageBefore.evaluate(el => el.naturalWidth === 640), 'Prior PNG decoded');
+  const originalImage = await imageBefore.elementHandle();
+  const originalSrc = await imageBefore.getAttribute('src');
+  await screenshot('refresh-before');
+  const held = (refreshReceipt = Promise.withResolvers());
+  const {cookies} = await context.storageState();
+  const senderContext = await context.browser().newContext({storageState: {cookies, origins: []}});
+  let refreshEvidence;
+  try {
+    const sender = await senderContext.newPage();
+    await sender.routeWebSocket('**/api/ws?*', browser => {
+      const stock = browser.connectToServer();
+      browser.onMessage(raw => {
+        if (JSON.parse(raw).method !== 'topic.read') stock.send(raw);
+      });
+    });
+    await sender.goto(page.url());
+    await status(sender, 'Ready');
+    await draft(sender).fill('Check the attached survey');
+    await page.bringToFront();
+    await button(sender, 'Send').click();
+    await page.bringToFront();
+    await eventually(() => held.row, 'New stock terminal prompt receipt was held');
+    const incoming = page.locator(`#thread article[data-id="${held.row}"]`);
+    await incoming.waitFor();
+    const event = `reply:${held.row}`;
+    await eventually(() => readEvents.has(event), 'New exact reply read before receipt release');
+    await incoming.evaluate(el =>
+      Promise.all(el.getAnimations().map(animation => animation.finished.catch(() => {})))
+    );
+    const controls = await page.evaluate(() =>
+      ['search', 'files'].every(id => !document.getElementById(id).disabled)
+    );
+    const imageKept = await imageBefore.count() === 1 &&
+      await imageBefore.evaluate((el, original) => el === original && el.naturalWidth === 640, originalImage);
+    await screenshot('refresh-while-receipt-held');
+    const baseline = process.env.CHANNELS_ATTACH_REFRESH_BEFORE === '1';
+    assert.equal(imageKept, !baseline, 'The prior decoded image stays in its original DOM node');
+    assert.equal(controls, !baseline, 'Prior Search and Files remain available');
+    const y = (await incoming.boundingBox()).y;
+    const beforeImageY = imageKept ? (await imageBefore.boundingBox()).y : null;
+    refreshEvidence = {
+      priorImageKept: imageKept,
+      priorControlsEnabled: controls,
+      receiptHeldBeforeReadMs: Math.round(readEvents.get(event) - held.heldAt),
+      readBeforeReceiptReleaseMs: Math.round(performance.now() - readEvents.get(event))
+    };
+    held.resolve();
+    await status(page, 'Ready');
+    if (!baseline) {
+      assert.equal(await imageBefore.getAttribute('src'), originalSrc);
+      assert.equal(await imageBefore.evaluate((el, original) => el === original, originalImage), true);
+      refreshEvidence.settlementShiftPx = (await incoming.boundingBox()).y - y;
+      assert.ok(Math.abs(refreshEvidence.settlementShiftPx) <= 1, 'Receipt settlement does not move the timeline');
+      refreshEvidence.imageShiftPx = (await imageBefore.boundingBox()).y - beforeImageY;
+      assert.ok(Math.abs(refreshEvidence.imageShiftPx) <= 1, 'The existing image keeps its position');
+    }
+  } finally {
+    held.resolve();
+    refreshReceipt = undefined;
+    await senderContext.close();
+    await page.bringToFront();
+  }
   const jpeg = await send('Show the reply JPEGs', 'Full-resolution JPEGs.');
   const product = await send('Show me the product photo', 'Product photo.');
   assert.equal(
@@ -284,6 +369,7 @@ await run('reply-attachments', async ({context, page, screenshot}) => {
     reload: true,
     preview: true,
     filesJump: true,
+    stagedRefresh: refreshEvidence,
     otherLinksUnchanged: true
   };
 });

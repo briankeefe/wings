@@ -3567,6 +3567,10 @@ function stageReadRows(owner, view, latest, groups, index) {
   } else if (!first || !group.some(row => Number.isSafeInteger(row.id))) return;
 
   let prefix = [];
+  let hydrated;
+  const sameSegments = binding =>
+    binding?.segments?.length === latest.segments.length &&
+    binding.segments.every((segment, i) => segment === latest.segments[i]);
   const explicit = notification !== undefined || unreadLanding || resumePlace;
   if (!explicit && snapshot && !snapshot.partial) {
     // Keep the rendered archive on refresh, but only for the verified binding.
@@ -3575,14 +3579,49 @@ function stageReadRows(owner, view, latest, groups, index) {
       ? snapshot.messages.findIndex(row => row.id === group[0]?.id)
       : 0;
     if (boundary < 0) return;
-    const shown = new Set(snapshot.messages.map(row => row.event));
-    if (!group.some(row => row.event && !shown.has(row.event))) return;
-    if (boundary) prefix = snapshot.messages.slice(0, boundary);
+    const shown = new Map(snapshot.messages.map(row => [row.id, row]));
+    if (!group.some(row => row.event && shown.get(row.id)?.event !== row.event))
+      return;
+    if (snapshot.subscription === latest.subscription && sameSegments(snapshot)) {
+      hydrated = shown;
+      if (boundary) prefix = snapshot.messages.slice(0, boundary);
+    }
   }
+  const preview = view.cachedHistory;
+  let cachedTools;
+  if (!snapshot && preview?.target === latest.fence && sameSegments(preview))
+    cachedTools = new Map(
+      preview.preview
+        .filter(row => row.role === 'activity')
+        .map(row => [row.id, row.groups])
+    );
   const messages = groups.flatMap(rows =>
-    rows.map(row => ({...row, files: [], cached: true}))
+    rows.map(row => {
+      // A cold preview may have more precise tool labels than the raw rows.
+      // Keep only the summary for this exact tool row, with no read or media proof.
+      const toolGroups = row.role === 'activity' && cachedTools?.get(row.id);
+      if (toolGroups) return {...row, groups: toolGroups};
+      const prior = hydrated?.get(row.id);
+      // Use the new projection and its proven receipt data only for a
+      // matching row already hydrated on this exact binding.
+      return prior &&
+        !prior.cached &&
+        prior.role === row.role &&
+        prior.event === row.event &&
+        prior.text === row.text &&
+        prior.submissionId === row.submissionId &&
+        prior.truncated === row.truncated &&
+        prior.timestamp === row.timestamp &&
+        prior.steer === row.steer
+        ? {...row}
+        : {...row, files: [], cached: true};
+    })
   );
-  view.snapshot = {...latest, partial: true, messages: prefix.concat(messages)};
+  view.snapshot = {
+    ...latest,
+    partial: !hydrated,
+    messages: prefix.length ? prefix.concat(messages) : messages
+  };
   view.readOwner = owner;
   renderTopicMessages(
     view,

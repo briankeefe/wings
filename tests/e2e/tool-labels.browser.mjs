@@ -299,6 +299,10 @@ await run('tool-labels', async ({context, page, screenshot}) => {
   assert.equal(await latest.locator('details.tool-trace').count(), 1);
   assert.equal(await latest.locator('.tool-live').count(), 0);
   const active = latest.locator('details.tool-trace');
+  await eventually(async () => {
+    const displayed = await active.locator('li').allTextContents();
+    return displayed.map(label => label.trim()).join('\n') === labels.join('\n');
+  }, 'Active receipt labels arrive while the older transcript remains held');
   await checkRows(active, labels);
   const open = await active.elementHandle();
   await draft(staged).fill('Keep this draft during archive verification');

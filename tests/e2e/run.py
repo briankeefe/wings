@@ -426,6 +426,8 @@ for path, colors in zip(sys.argv[1:], (
                             in note
                             else 'Hello! I noted the image delivery instructions.'
                         )
+                    elif last_user == 'Check the attached survey':
+                        reply = 'The survey is unchanged.'
                     elif 'Try a Desktop preview' in last_user:
                         reply = (
                             f'Desktop preview attempt.\n\n::preview{{file="{scratch}/example-preview.html"}}\n'
