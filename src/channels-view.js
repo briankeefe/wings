@@ -864,6 +864,10 @@ function checkVisibleRows(retry) {
     const visibleBottom = Math.min(bottom, rect.bottom);
     if (
       visibleBottom > visibleTop &&
+      row.checkVisibility?.({
+        opacityProperty: true,
+        visibilityProperty: true
+      }) !== false &&
       row.contains(
         document.elementFromPoint(
           rect.x + rect.width / 2,
@@ -880,6 +884,8 @@ positionObserver.observe(feed);
 positionObserver.observe(thread);
 window.visualViewport?.addEventListener('resize', schedulePosition);
 window.visualViewport?.addEventListener('scroll', schedulePosition);
+window.addEventListener('focus', schedulePosition);
+document.addEventListener('visibilitychange', schedulePosition);
 document.addEventListener('toggle', schedulePosition, true);
 document.addEventListener('close', schedulePosition, true);
 function movedUp() {
@@ -1010,7 +1016,7 @@ export function revealUnread(id) {
   unreadObserver.observe(feed);
   feed.scrollTop = row.offsetTop - 8;
 }
-export function revealScheduled(messages, event) {
+export function revealNotification(rowId) {
   offerPlace();
   setWorkspace(null);
   clearUnreadAnchor();
@@ -1018,10 +1024,7 @@ export function revealScheduled(messages, event) {
   stopBottom();
   clearMatch();
   if (document.activeElement === feed) feed.blur();
-  const message =
-    event &&
-    messages.find(item => item.role === 'cron' && item.event === event);
-  const row = message && rows.get(String(message.id))?.element;
+  const row = rows.get(String(rowId))?.element;
   if (row) row.scrollIntoView({block: 'start'});
   else followBottom();
 }
@@ -1265,7 +1268,7 @@ export function renderMessages(
   const former = rows.keys();
   // The cache omits actions and attachments, so its elements may be replaced.
   const cachedAnchor =
-    settlingCache && !follow
+    settlingCache && !follow && (!sendAnchor || sendAnchor.manual)
       ? [...thread.children].find(
           element =>
             unique.has(element.dataset.id) &&

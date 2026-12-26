@@ -196,7 +196,7 @@ test('badge uses server totals, clears at zero, and never prevents showing the a
     action: '',
     notification: {data: shown[0].data, close() {}}
   });
-  assert.deepEqual(opened, [`https://channels.example/#/chat/${topic}`]);
+  assert.deepEqual(opened, [`https://channels.example/#/chat/${topic}/reply/42`]);
 });
 
 async function seal(event, text) {
