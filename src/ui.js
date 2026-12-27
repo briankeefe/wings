@@ -89,6 +89,9 @@ const search = $('#search'),
 const title = $('#title'),
   topicsBack = $('#topics-back'),
   topicRows = $('#topic-rows');
+const pinnedToggle = $('#pinned-topics');
+const topicRowsState = $('#topics-rows-state');
+const dockLight = $('.background-work .dock-light');
 const replyComet = $('#reply-comet');
 const topicsPane = $('#topics'),
   feed = $('#feed'),
@@ -1815,7 +1818,11 @@ function controls() {
       topicsSkeleton.hidden = false;
     }, 150);
   }
-  $('#topics-rows-state').setAttribute('aria-busy', String(!ready));
+  topicRowsState.setAttribute('aria-busy', String(!ready));
+  topicRows.toggleAttribute(
+    'data-jobs-unverified',
+    !connection?.topicJobsVerified
+  );
   $('#topics-resume').hidden = !ready || !topicsNote;
   resume.hidden = !ready || !topic?.readFailed;
   topicsRetry.hidden = !retry || !!current;
@@ -2059,14 +2066,40 @@ function updateRecentMessages() {
 }
 
 let unfilteredScroll = 0;
-function renderTopicFilter() {
-  const query = topicFilterName.value.trim().toLowerCase();
+function renderTopicVisibility(query = '') {
+  const showPinned = pinnedToggle.ariaExpanded === 'true' || Boolean(query);
+  let hasPins = false;
   let matches = 0;
   for (const [id, topic] of topics) {
+    hasPins ||= topic.pinned;
     const match = !query || topic.name.toLowerCase().includes(query);
-    topicButtons.get(id).parentElement.hidden = !match;
+    topicButtons.get(id).parentElement.hidden =
+      !match || (topic.pinned && !showPinned);
     if (match) matches++;
   }
+  pinnedToggle.hidden = !hasPins || Boolean(query);
+  return matches;
+}
+
+const pinsPreference = 'channels.pinned-topics-collapsed';
+try {
+  if (sessionStorage.getItem(pinsPreference) === 'true')
+    pinnedToggle.ariaExpanded = 'false';
+} catch {}
+pinnedToggle.onclick = () => {
+  pinnedToggle.focus({preventScroll: true});
+  const collapsed = pinnedToggle.ariaExpanded === 'true';
+  pinnedToggle.ariaExpanded = String(!collapsed);
+  try {
+    if (collapsed) sessionStorage.setItem(pinsPreference, 'true');
+    else sessionStorage.removeItem(pinsPreference);
+  } catch {}
+  renderTopicVisibility();
+};
+
+function renderTopicFilter() {
+  const query = topicFilterName.value.trim().toLowerCase();
+  const matches = renderTopicVisibility(query);
   const found = recentMatches(query);
   const focused = document.activeElement?.dataset.message;
   recentResults.replaceChildren(...found);
@@ -2394,6 +2427,25 @@ window.addEventListener('blur', () => {
   finishForegroundUnread(current);
 });
 
+function markTopicJob(mark, running) {
+  if (mark.hidden === !running) return;
+  mark.hidden = !running;
+  if (!running) return;
+  if (!mark.firstElementChild.matches('svg'))
+    mark.prepend(dockLight.cloneNode(true));
+  // Start once on confirmation, not when a hidden row later becomes visible.
+  requestAnimationFrame(() => {
+    if (!mark.isConnected || mark.hidden || mark.hasAttribute('data-glint'))
+      return;
+    mark.toggleAttribute('data-glint', true);
+    const glints = mark.getAnimations({subtree: true});
+    const settle = () => mark.removeAttribute('data-glint');
+    if (glints.length)
+      void Promise.allSettled(glints.map(glint => glint.finished)).then(settle);
+    else settle();
+  });
+}
+
 function renderTopics() {
   const template = $('#topic-row');
   const focus = topicRows.contains(document.activeElement)
@@ -2429,7 +2481,11 @@ function renderTopics() {
     source.hidden = !label;
     button.querySelector('.running-mark').hidden =
       !topic.running || Boolean(topicsNote);
-    button.querySelector('.pin-mark').hidden = !topic.pinned;
+    markTopicJob(
+      button.querySelector('.topic-job'),
+      topic.backgroundRunning === true
+    );
+    button.querySelector('.pinned-status').hidden = !topic.pinned;
     const badge = button.querySelector('.unread-mark');
     const count = visibleUnreadCount(topic);
     const unread = count || (!topic.unreadCount && topic.unread);
@@ -2442,10 +2498,13 @@ function renderTopics() {
   }
   topicFilterToggle.disabled = !registryKnown;
   if (!registryKnown) setTopicFilter(false, false);
-  else if (!topicFilter.hidden) renderTopicFilter();
+  if (topicFilter.hidden) renderTopicVisibility();
+  else renderTopicFilter();
   if (focus) {
     if (focus.isConnected && !focus.parentElement.hidden) {
       if (focus !== document.activeElement) focus.focus({preventScroll: true});
+    } else if (focus.isConnected && !pinnedToggle.hidden) {
+      pinnedToggle.focus({preventScroll: true});
     } else if (!topicFilter.hidden) {
       topicFilterName.focus({preventScroll: true});
     }
@@ -2495,7 +2554,8 @@ app.addEventListener('keydown', event => {
   setTopicFilter(false);
 });
 app.addEventListener('focusin', event => {
-  if (!topicRows.contains(event.target)) setTopicSwitch(false);
+  if (!topicRows.contains(event.target) && event.target !== pinnedToggle)
+    setTopicSwitch(false);
 });
 
 function visibleTopicRow(row, direction) {
@@ -2518,19 +2578,17 @@ function pageTopicRow(row, nextSibling) {
   return destination;
 }
 
-topicRows.addEventListener('keydown', event => {
-  if (
-    compact.matches ||
-    !isUnmodifiedKey(event) ||
-    !event.target.matches('button[data-topic-id]')
-  )
-    return;
+topicRowsState.addEventListener('keydown', event => {
+  if (compact.matches || !isUnmodifiedKey(event)) return;
+  const onTopic = event.target.matches('button[data-topic-id]');
+  if (!onTopic && event.target !== pinnedToggle) return;
   if (switchingTopic && isPlainEscape(event)) {
     event.preventDefault();
     setTopicSwitch(false);
     (draft.disabled ? $('#feed') : draft).focus({preventScroll: true});
     return;
   }
+  if (!onTopic) return;
   const row = event.target.parentElement;
   let destination;
   switch (event.key) {
@@ -3060,6 +3118,7 @@ async function loadTopicList(owner) {
       pruneResume(resumeBeforeList);
       reconcileReadEvents(owner);
       topicsNote = '';
+      owner.topicJobsVerified = true;
       updateHistoryQueue(owner, previous);
       void updateOfflineTopics(owner, listing, checked);
       if (!backPending)
@@ -3081,6 +3140,7 @@ async function loadTopicList(owner) {
         return;
       }
       topicsNote = 'Could not refresh Topics. The list may be out of date.';
+      owner.topicJobsVerified = false;
       updateRecentMessages();
       for (const button of topicButtons.values())
         button.querySelector('.running-mark').hidden = true;
@@ -4625,6 +4685,7 @@ async function connect(manual = false) {
       entry.receiptChecked = entry.reviewed = false;
     }
     topicsNote = '';
+    owner.topicJobsVerified = true;
     phase = 'ready';
     sendDiagnostics.use(cacheScope);
     void diagnosticsSettings.refresh();
@@ -6228,7 +6289,7 @@ window.addEventListener('keydown', event => {
   event.preventDefault();
   if (row.parentElement.hidden) setTopicFilter(false, false);
   setTopicSwitch(true);
-  row.focus();
+  (row.parentElement.hidden ? pinnedToggle : row).focus();
 });
 draft.onkeydown = event => {
   if (event.key === 'Tab' || event.key === 'Escape') rememberDraftView();

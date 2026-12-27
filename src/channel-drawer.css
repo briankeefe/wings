@@ -184,13 +184,25 @@
 #topic-rows .channel-item {
   --status-inset: max(8px, env(safe-area-inset-right));
   position: relative;
-  padding-inline-end: calc(var(--status-inset) + 20px);
+  padding-inline-end: calc(var(--status-inset) + 46px);
 }
 .running-mark {
   inset-block-start: 0;
 }
-#topics-rows-state[aria-busy='true'] .running-mark {
+#topics-rows-state[aria-busy='true'] :is(.running-mark, .topic-job),
+#topic-rows[data-jobs-unverified] .topic-job {
   display: none;
+}
+.topic-job {
+  position: absolute;
+  inset-inline-end: calc(var(--status-inset) + 20px);
+  inset-block-start: 50%;
+  translate: 0 -50%;
+  display: flex;
+  pointer-events: none;
+}
+.topic-job:not([data-glint]) .dock-glint {
+  animation: none;
 }
 .unread-mark {
   position: absolute;
@@ -729,6 +741,28 @@ dialog .scope-bar button:not(.primary) {
 #app[data-page='topics'] .archive-arrow {
   display: none;
 }
+#pinned-topics {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  inline-size: 100%;
+  padding-inline: max(21px, env(safe-area-inset-left))
+    max(12px, env(safe-area-inset-right));
+  border-block-end: 1px solid var(--divider);
+  color: var(--text);
+  font: 600 0.75rem/1.3 var(--sans);
+}
+#pinned-topics .icon {
+  inline-size: 15px;
+  block-size: 15px;
+  color: var(--muted);
+}
+#pinned-topics .icon:last-child {
+  margin-inline-start: auto;
+}
+#pinned-topics[aria-expanded='true'] .icon:last-child {
+  rotate: 90deg;
+}
 #topic-rows:has(.topic-row:not([hidden])) {
   border-bottom: 1px solid var(--divider);
   background: color-mix(in srgb, var(--panel) 70%, var(--canvas));
@@ -742,7 +776,7 @@ dialog .scope-bar button:not(.primary) {
 button.channel-item:is(:hover, :active) {
   background: var(--hover);
 }
-#topics :is(.channel-item, #recent-topics):focus-visible,
+#topics :is(.channel-item, #recent-topics, #pinned-topics):focus-visible,
 #topic-rows[data-keyboard-switch] .channel-item:focus {
   outline: 2px solid var(--focus);
   outline-offset: -2px;

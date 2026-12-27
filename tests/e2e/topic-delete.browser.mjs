@@ -76,6 +76,14 @@ await run('topic-delete', async ({context, page, screenshot}) => {
     .evaluate(el => el.src);
   assert.ok(media.startsWith(`${origin}/media/inputs/`));
 
+  const disclosure = button(page, 'Pinned');
+  await status(page, 'Ready');
+  await button(page, 'Topic actions').click();
+  await button(page, 'Pin topic').click();
+  const back = button(page, 'Back to Topics');
+  if (await back.isVisible()) await back.click();
+  await disclosure.waitFor();
+  if (page.url() !== bookmark) await page.goto(bookmark);
   await openSettings();
   await page
     .getByRole('textbox', {name: 'Instructions'})
@@ -152,6 +160,7 @@ await run('topic-delete', async ({context, page, screenshot}) => {
   await listing();
   await peer.waitForURL(`${origin}/#/topics`);
   assert.equal(row('Disposable topic'), undefined);
+  await disclosure.waitFor({state: 'hidden'});
   for (const table of [
     'segments',
     'topic_instructions',
