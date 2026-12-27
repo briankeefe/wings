@@ -254,6 +254,13 @@
               ><span class="channel-item"><i></i><i></i></span
             ></div>
           </div>
+          <button id="pinned-topics" type="button" aria-expanded="true" hidden>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 3h8l-1 7 3 3v2H6v-2l3-3zM12 15v6" />
+            </svg>
+            Pinned
+            <svg class="icon" aria-hidden="true"><use href="#i-right" /></svg>
+          </button>
           <div id="topic-rows"></div>
         </div>
         <section id="recent-messages" aria-labelledby="recent-title" hidden>
@@ -278,12 +285,11 @@
                 ><span class="topic-reply-sweep" aria-hidden="true"></span
                 ><span class="sr">Hermes reply in progress</span></span
               >
+              <span class="topic-job" hidden>
+                <span class="sr">Background work running</span>
+              </span>
               <span class="unread-mark" hidden><span class="sr"></span></span>
-              <span class="pin-mark" hidden
-                ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M8 3h8l-1 7 3 3v2H6v-2l3-3zM12 15v6" /></svg
-                ><span class="sr">Pinned</span></span
-              >
+              <span class="sr pinned-status" hidden>Pinned</span>
               <svg class="icon" aria-hidden="true"><use href="#i-right" /></svg>
             </button> </div
         ></template>
@@ -1295,10 +1301,11 @@
                 >
                 <p
                   >In desktop Chat, press <kbd>Esc</kbd> on its own to focus the
-                  current Topic, even if the Topics sidebar is hidden. Move to
-                  another row and press <kbd>Enter</kbd> to open it, or press
-                  <kbd>Esc</kbd> again to return to your draft. Open menus,
-                  dialogs, and controls that use Escape take precedence.</p
+                  current Topic or its collapsed Pinned section, even if the
+                  Topics sidebar is hidden. Press <kbd>Enter</kbd> to open a
+                  focused topic, or <kbd>Esc</kbd> again to return to your
+                  draft. Open menus, dialogs, and controls that use Escape take
+                  precedence.</p
                 >
               </div>
             </section>

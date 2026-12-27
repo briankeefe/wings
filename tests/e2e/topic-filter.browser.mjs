@@ -9,6 +9,7 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   const open = button(page, 'Search topics');
   const close = button(page, 'Close topic search');
   const clear = button(page, 'Clear topic search');
+  const disclosure = button(page, 'Pinned');
   const field = page.getByRole('searchbox', {
     name: 'Search topics by name or recent message'
   });
@@ -53,6 +54,21 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   assert.equal(await field.isVisible(), false);
   const unfiltered = await names();
   assert.equal(unfiltered[0], 'Research notes 13');
+  assert.equal(await disclosure.getAttribute('aria-expanded'), 'true');
+  await activate(disclosure);
+  assert.equal(await pinned.isVisible(), false);
+  assert.deepEqual(await names(), unfiltered.slice(1));
+  await activate(open);
+  await field.fill('13');
+  assert.deepEqual(await names(), ['Research notes 13']);
+  assert.equal(await pinned.isVisible(), true);
+  assert.equal(await disclosure.isVisible(), false);
+  await activate(clear);
+  assert.equal(await pinned.isVisible(), false);
+  assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
+  await activate(close);
+  await activate(disclosure);
+  assert.deepEqual(await names(), unfiltered);
   await screenshot('closed');
   await list.evaluate(el => (el.scrollTop = 360));
   const before = await scroll();

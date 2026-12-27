@@ -142,6 +142,7 @@ for path, colors in zip(sys.argv[1:], (
         release = Event()
         release_tool = Event()
         release_reply = Event()
+        release_update = Event()
         survey_replies = {}
         late_started = Event()
         process_gate = home / 'process.fifo'
@@ -203,6 +204,7 @@ for path, colors in zip(sys.argv[1:], (
                     '/release': release,
                     '/release-tool': release_tool,
                     '/release-reply': release_reply,
+                    '/release-update': release_update,
                     **stream_gates,
                 }.get(self.path):
                     gate.set()
@@ -646,6 +648,10 @@ for path, colors in zip(sys.argv[1:], (
                             finish_reason = 'tool_calls'
                         elif not release_tool.wait(25):
                             self.send_error(504, 'Browser did not release the parent')
+                            return
+                    elif last_user.endswith('Leave a process update unread'):
+                        if not release_update.wait(25):
+                            self.send_error(504, 'Browser did not release the update')
                             return
                 if suite == 'tool-labels' and not plain_followup and not budget_note:
                     if request['messages'][-1]['role'] == 'user':

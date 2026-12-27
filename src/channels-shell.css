@@ -654,14 +654,6 @@
 #notice:not(:empty) {
   font-size: 0.875rem;
 }
-.pin-mark {
-  display: flex;
-  color: var(--muted);
-}
-.pin-mark > .icon {
-  width: 15px;
-  height: 15px;
-}
 .context-separator {
   display: flex;
   align-items: center;
