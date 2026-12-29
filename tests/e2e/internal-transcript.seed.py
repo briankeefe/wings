@@ -12,7 +12,7 @@ session = sys.argv[1]
 with open_persistence(profile_scope()) as db:
     db.sessions.create(NewSession(session_id=session, source='api'))
     for role, text, kind, metadata in [
-        ('user', 'Field notes for the lighthouse visit.', None, None),
+        ('user', '## Field **notes** for the lighthouse visit.', None, None),
         ('assistant', 'The observation deck opens at noon.', None, None),
         (
             'user',
@@ -79,6 +79,7 @@ with open_persistence(profile_scope()) as db:
             '2' * 32,
             '## Lighthouse weather\n\n**Today:** clear skies.\n\n'
             '- Wind: 8 mph\n- Visibility: 10 miles\n\n'
+            'A. Recheck the gauge\nB. Log the reading\nC. Open the shelter\nD. Wait for daylight\n\n'
             '[Coastal forecast](https://example.org/forecast)',
             'internal_notification',
             {'completion_note': ['["cron","fixture-weather"]']},
