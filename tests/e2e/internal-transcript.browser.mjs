@@ -33,13 +33,19 @@ await run('internal-transcript', async ({page, screenshot}) => {
   assert.ok(continued.size >= original.length - 1);
   const feed = page.getByRole('region', {name: 'Message history'});
   const articles = feed.getByRole('article');
+  const choices = [
+    'A. Recheck the gauge',
+    'B. Log the reading',
+    'C. Open the shelter',
+    'D. Wait for daylight'
+  ].join('\n');
   const texts = await articles
     .locator(':scope > p, :scope > .reply-copy')
     .allTextContents();
   assert.deepEqual(
     texts.map(text => text.trim()),
     [
-      'Field notes for the lighthouse visit.',
+      '## Field **notes** for the lighthouse visit.',
       'The observation deck opens at noon.',
       'The lighthouse checklist is ready. The literal [SILENT] is documented below.',
       'Synthetic process packet: a human quoting the notification format.',
@@ -47,7 +53,7 @@ await run('internal-transcript', async ({page, screenshot}) => {
       'The lighthouse survey has resumed.',
       '[System note: Your previous turn was interrupted mid-run. Human quotation.]',
       'That is the recovery wording.',
-      'Lighthouse weather\nToday: clear skies.\n\nWind: 8 mph\nVisibility: 10 miles\n\nCoastal forecast'
+      `Lighthouse weather\nToday: clear skies.\n\nWind: 8 mph\nVisibility: 10 miles\n\n${choices}\nCoastal forecast`
     ]
   );
   assert.deepEqual(
@@ -104,6 +110,11 @@ await run('internal-transcript', async ({page, screenshot}) => {
     'Wind: 8 mph',
     'Visibility: 10 miles'
   ]);
+  assert.equal(
+    await scheduled.getByText(/A\. Recheck the gauge/).innerText(),
+    choices,
+    'Lettered answers stay on separate visible lines without Markdown list syntax'
+  );
   assert.equal(
     await scheduled
       .getByRole('link', {name: 'Coastal forecast'})
