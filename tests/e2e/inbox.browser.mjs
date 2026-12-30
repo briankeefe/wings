@@ -27,13 +27,20 @@ await run('inbox', async ({context, page, screenshot}) => {
   const excerpt = number => row(number).locator('.topic-preview');
   const time = number => row(number).locator('time');
   const unread = number => row(number).locator('.unread-mark');
-  const nav = page.locator('#topics');
-  const preference = button(page, 'Inbox previews');
-  const pins = button(page, 'Pinned');
+  const nav = page.getByRole('navigation', {name: 'Topics', exact: true});
+  const gear = button(page, 'App settings');
+  const appearance = page.locator('.settings-row').filter({
+    has: page.getByRole('heading', {name: 'Appearance', exact: true})
+  });
+  const preference = appearance.getByRole('switch', {
+    name: 'Show topic previews'
+  });
+  const pins = nav.getByRole('heading', {name: 'Pinned', exact: true});
   const recent = nav.getByRole('heading', {name: 'Recent', exact: true});
   const start = `${origin}/#/topics`;
   const request = [];
   const refused = new Map();
+  const previewReplies = new Map();
   let wire;
   let lists = 0;
   let listed;
@@ -51,13 +58,17 @@ await run('inbox', async ({context, page, screenshot}) => {
         listed = frame.result.topics;
         lists++;
       }
+      if (Array.isArray(frame.result?.previews))
+        previewReplies.set(frame.id, frame.result.previews);
       if (typeof frame.id === 'string' && frame.id.startsWith('fixture:'))
         refused.set(frame.id, frame.error?.data?.reason);
       else browser.send(raw);
     });
   });
   const previewRequests = () =>
-    request.filter(frame => frame.method === 'topic.preview');
+    request.filter(
+      frame => frame.method === 'topic.previews' && frame.params.targets.length
+    );
   const matches = (number, value) =>
     eventually(
       async () => (await excerpt(number).textContent()) === value,
@@ -70,12 +81,73 @@ await run('inbox', async ({context, page, screenshot}) => {
       /shortlist|brief|nearby|digest is ready/
     );
   };
+  const openAppearance = async () => {
+    await gear.click();
+    await preference.scrollIntoViewIfNeeded();
+  };
+  const closeSettings = () => page.locator('#app-back').click();
+  const checked = () => preference.getAttribute('aria-checked');
+  const titles = () =>
+    nav.locator('.topic-row:not([hidden]) > button').evaluateAll(rows =>
+      rows.map(row => {
+        const rect = row.getBoundingClientRect();
+        const title = row.querySelector('.topic-name').getBoundingClientRect();
+        const glyph = row
+          .querySelector('[data-channel-icon]')
+          .getBoundingClientRect();
+        return {
+          height: rect.height,
+          titleX: title.left - rect.left,
+          titleY: title.top - rect.top,
+          titleCenter: (title.top + title.bottom) / 2 - rect.top,
+          glyphX: glyph.left - rect.left,
+          glyphCenter: (glyph.top + glyph.bottom) / 2 - rect.top
+        };
+      })
+    );
+  const assertAligned = async (expanded, off) => {
+    const geometry = await titles();
+    assert.equal(geometry.length, expanded.length);
+    for (const [i, row] of geometry.entries()) {
+      assert.equal(row.titleX, expanded[i].titleX);
+      assert.equal(row.glyphX, expanded[i].glyphX);
+      assert.ok(Math.abs(row.glyphCenter - row.height / 2) < 1);
+      if (off) {
+        assert.equal(row.height, 44);
+        assert.ok(Math.abs(row.titleCenter - row.height / 2) < 2);
+      } else {
+        assert.equal(row.titleY, expanded[0].titleY);
+        assert.ok(row.titleCenter < row.height / 2);
+      }
+    }
+  };
+  const captures = async name => {
+    await nav.evaluate(el => (el.scrollTop = 0));
+    await page.mouse.move(viewport.width - 1, viewport.height - 1);
+    await screenshot(name);
+    if (phone) {
+      await page.setViewportSize({...viewport, width: 320});
+      await screenshot(`${name}-320`);
+      await page.setViewportSize(viewport);
+    }
+  };
   const matched = process.env.CHANNELS_INBOX_MATCHED === '1';
   if (matched) {
     await page.goto(start);
     await row(1).waitFor();
+    await matches(4, 'Morning brief is ready.');
+    await matches(9, 'Restore drill is the last step.');
+    assert.equal(
+      await excerpt(1).textContent(),
+      '',
+      'Baseline omits linked prose'
+    );
     await page.evaluate(() => document.fonts.ready);
-    await screenshot('before');
+    await captures('before');
+    await button(page, 'Inbox previews').click();
+    await assertPrivate();
+    await captures('before-off');
+    await button(page, 'Inbox previews').click();
     await page.goto('about:blank');
     const response = await fetch(
       `${process.env.CHANNELS_TEST_MODEL}/wings-release/candidate`
@@ -93,7 +165,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   request.length = 0;
   await writeFile(fault, 'inbox-hold');
   await page.goto(start);
-  await nav.getByRole('heading', {name: 'Inbox'}).waitFor();
+  await nav.waitFor();
   await row(4).waitFor();
   const held = await eventually(async () => {
     try {
@@ -118,13 +190,23 @@ await run('inbox', async ({context, page, screenshot}) => {
   const heldSince = performance.now();
   assert.equal(previewRequests().length, 1);
   assert.equal(await excerpt(1).textContent(), '');
-  assert.equal(await preference.getAttribute('aria-pressed'), 'true');
+  assert.equal(await nav.getByRole('heading', {name: 'Inbox'}).count(), 0);
+  assert.equal(
+    await nav.getByRole('button', {name: 'Inbox previews'}).count(),
+    0
+  );
+  assert.equal(
+    await nav.getByRole('button', {name: 'Pinned', exact: true}).count(),
+    0
+  );
   assert.equal(await pins.isVisible(), true);
   assert.equal(await recent.isVisible(), true);
   await eventually(
     async () => (await unread(4).textContent()).trim() === '1 unread',
     'Cold cron unread state'
   );
+  const loadingTitles = await titles();
+  await assertAligned(loadingTitles, false);
   const beforeList = lists;
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await eventually(
@@ -141,7 +223,28 @@ await run('inbox', async ({context, page, screenshot}) => {
     'No other preview queues behind it'
   );
   assert.equal(await excerpt(1).textContent(), '');
+  const stopped = previewRequests()[0].id;
+  await openAppearance();
+  await preference.click();
+  await closeSettings();
+  await eventually(
+    () =>
+      request.some(
+        frame =>
+          frame.method === 'topic.previews' && !frame.params.targets.length
+      ),
+    'Disabling previews stops the outstanding snapshot'
+  );
   await writeFile(fault, '');
+  await eventually(
+    () => previewReplies.has(stopped),
+    'Stopped snapshot settles'
+  );
+  assert.deepEqual(previewReplies.get(stopped), []);
+  await assertPrivate();
+  await openAppearance();
+  await preference.click();
+  await closeSettings();
   await matches(1, 'Three options made the shortlist.');
   await matches(2, 'Tray 2: Letter, not A4.');
   await matches(4, 'Morning brief is ready.');
@@ -151,8 +254,10 @@ await run('inbox', async ({context, page, screenshot}) => {
   await matches(8, '08:42 train: no transfer.');
   await matches(9, 'Restore drill is the last step.');
   assert.equal(wire, heldSocket, 'Excerpts recover on the original socket');
-  const ids = previewRequests().map(frame => frame.params.session_id);
-  assert.equal(new Set(ids).size, ids.length, 'No preview retries on recovery');
+  const completed = previewRequests().filter(frame => frame.id !== stopped);
+  assert.equal(completed.length, 1, 'Cold visible rows return in one snapshot');
+  const ids = completed[0].params.targets.map(([id]) => id);
+  assert.equal(new Set(ids).size, ids.length, 'No duplicates in the snapshot');
   assert.equal(await unread(4).isVisible(), true);
   assert.match(await row(4).ariaSnapshot(), /1 unread/);
   assert.equal(
@@ -161,7 +266,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   );
   assert.doesNotMatch(
     await nav.innerHTML(),
-    /first prompt|internal-trigger-private|Private job title|job_id:|unregistered-hidden-private|raw-markup-private/
+    /first prompt|internal-trigger-private|Private job title|job_id:|unregistered-hidden-private|raw-markup-private|private shortlist|private settings|example\.invalid|printer\.conf/
   );
   assert.ok(
     !request.some(frame =>
@@ -169,10 +274,7 @@ await run('inbox', async ({context, page, screenshot}) => {
     ),
     'Showing a preview must not attach or read'
   );
-  assert.ok(
-    !previewRequests().some(frame => frame.params.session_id === topic(11)),
-    'Never request a below-fold row'
-  );
+  assert.ok(!ids.includes(topic(12)), 'Never request a below-fold row');
   assert.ok(
     !JSON.stringify(await recentHistoryRecords(page)).includes(
       'Kettle in stock nearby.'
@@ -184,7 +286,44 @@ await run('inbox', async ({context, page, screenshot}) => {
     phone ? viewport.width : 220
   );
   await page.evaluate(() => document.fonts.ready);
-  await screenshot('after');
+  await assertAligned(loadingTitles, false);
+  await captures('after');
+
+  const mixed = 'fixture:mixed-snapshot';
+  wire.send(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: mixed,
+      method: 'topic.previews',
+      params: {
+        targets: [
+          [topic(1), session(99)],
+          [session(99), session(99)],
+          [topic(2), session(2)]
+        ]
+      }
+    })
+  );
+  await eventually(
+    () => previewReplies.has(mixed),
+    'Mixed snapshot keeps only the authorized binding'
+  );
+  assert.deepEqual(previewReplies.get(mixed), [
+    [topic(2), 'Tray 2: Letter, not A4.']
+  ]);
+  await row(10).scrollIntoViewIfNeeded();
+  await matches(10, 'Preview unavailable');
+  await row(11).scrollIntoViewIfNeeded();
+  await matches(11, 'File attachment');
+  assert.doesNotMatch(
+    JSON.stringify([...previewReplies.values()]),
+    /preview-fixture-report|Private fixture document|Offscreen-only reply|private\/report\.txt|Documents\/proof\.csv/
+  );
+  assert.equal(
+    await row(10).getAttribute('aria-description'),
+    'Preview unavailable'
+  );
+  await row(1).scrollIntoViewIfNeeded();
 
   const verifyDenied = async (name, params, reason) => {
     const id = `fixture:${name}`;
@@ -216,13 +355,59 @@ await run('inbox', async ({context, page, screenshot}) => {
     await eventually(() => lists > previous, 'Authoritative listing arrived');
   };
   const cronTime = await time(4).getAttribute('datetime');
-  await preference.click();
+  await openAppearance();
+  assert.equal(await checked(), 'true');
+  await screenshot('appearance-on');
+  await preference.press('Space');
+  assert.equal(await checked(), 'false');
+  assert.equal(
+    await page
+      .getByRole('switch', {name: 'Read recent conversations offline'})
+      .getAttribute('aria-checked'),
+    'false'
+  );
+  await screenshot('appearance-off');
+  await closeSettings();
+  await assertAligned(loadingTitles, true);
+  await captures('after-off');
   await assertPrivate();
   assert.equal(await time(4).getAttribute('datetime'), cronTime);
+  await openAppearance();
+  const warmRequests = previewRequests().length;
+  assert.deepEqual(
+    await preference.evaluate(control => {
+      control.click();
+      return [1, 2, 4].map(
+        number =>
+          document.querySelector(
+            `[data-topic-id="topic-${number.toString(16).padStart(32, '0')}"] .topic-preview`
+          ).textContent
+      );
+    }),
+    [
+      'Three options made the shortlist.',
+      'Tray 2: Letter, not A4.',
+      'Morning brief is ready.'
+    ],
+    'Re-enabling paints all verified excerpts in the same event turn'
+  );
+  await closeSettings();
+  assert.equal(previewRequests().length, warmRequests);
+  assert.equal(
+    await row(4).getAttribute('aria-description'),
+    'Morning brief is ready.'
+  );
+  assert.match(await unread(4).textContent(), /1 unread/);
+  await openAppearance();
+  await preference.click();
+  await closeSettings();
+  await assertPrivate();
   request.length = 0;
   await page.reload();
   await row(4).waitFor();
-  assert.equal(await preference.getAttribute('aria-pressed'), 'false');
+  await openAppearance();
+  assert.equal(await checked(), 'false');
+  await closeSettings();
   await assertPrivate();
   assert.equal(await time(4).getAttribute('datetime'), cronTime);
 
@@ -258,7 +443,10 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.equal(await time(4).getAttribute('datetime'), newCronTime);
   await assertPrivate();
   assert.equal(previewRequests().length, 0);
+  await openAppearance();
   await preference.click();
+  assert.equal(await checked(), 'true');
+  await closeSettings();
   await matches(4, 'New digest is ready.');
   assert.match(await unread(4).textContent(), /2 unread/);
   assert.equal(await time(4).getAttribute('datetime'), newCronTime);
@@ -267,11 +455,14 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.match(await unread(4).textContent(), /3 unread/);
   assert.equal(await time(4).getAttribute('datetime'), latestCronTime);
 
-  await pins.click();
-  assert.equal(await row(1).isVisible(), false);
   await page.reload();
   await row(4).waitFor();
-  assert.equal(await pins.getAttribute('aria-expanded'), 'false');
+  await openAppearance();
+  assert.equal(await checked(), 'true');
+  await closeSettings();
+  assert.equal(await pins.isVisible(), true);
+  assert.equal(await row(1).isVisible(), true);
+  await assertAligned(loadingTitles, false);
   await button(page, 'Search topics').click();
   const search = page.getByRole('searchbox', {
     name: 'Search topics by name or recent message'
@@ -281,9 +472,9 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.equal(await pins.isVisible(), false);
   assert.equal(await recent.isVisible(), false);
   await search.press('Escape');
-  assert.equal(await row(2).isVisible(), false);
-  assert.equal(await pins.getAttribute('aria-expanded'), 'false');
-  await pins.click();
+  assert.equal(await row(1).isVisible(), true);
+  assert.equal(await row(2).isVisible(), true);
+  assert.equal(await pins.isVisible(), true);
   if (!phone) {
     await row(2).focus();
     await row(2).press('ArrowDown');
@@ -330,6 +521,34 @@ await run('inbox', async ({context, page, screenshot}) => {
     };
   });
   assert.deepEqual(geometry, {truncated: true, scrolls: false});
+  await openAppearance();
+  await preference.click();
+  await closeSettings();
+  await assertPrivate();
+  const compactDraft = row(1).locator('.draft-mark');
+  assert.equal(await compactDraft.isVisible(), true);
+  assert.equal(await row(1).getAttribute('aria-description'), 'Draft');
+  assert.ok(
+    Math.abs(
+      (await compactDraft.boundingBox()).y -
+        (await row(1).locator('.topic-name').boundingBox()).y
+    ) < 5,
+    'Draft shares the compact title line'
+  );
+  assert.deepEqual(
+    await row(8).evaluate(el => {
+      const title = el.querySelector('.topic-name');
+      return {
+        truncated: title.scrollWidth > title.clientWidth,
+        scrolls: el.scrollWidth > el.clientWidth
+      };
+    }),
+    geometry
+  );
+  await screenshot(phone ? '320-off' : '220-off');
+  await openAppearance();
+  await preference.click();
+  await closeSettings();
   if (phone) await screenshot('320');
   await page.emulateMedia({forcedColors: 'active', reducedMotion: 'reduce'});
   await screenshot(phone ? '320-forced-colors' : '220-forced-colors');
@@ -494,12 +713,14 @@ await run('inbox', async ({context, page, screenshot}) => {
       unreadAfterRead: lastListing(3).unread_count
     },
     checked: [
-      'cold cron and replies',
-      'single stock preview held past both former deadlines; same-socket recovery',
+      'one cold snapshot for safe same-message prose and neutral refusal',
+      'held stock read, opt-out cancellation, and same-socket recovery',
       'delayed regular reply order and exact receipt without changing freshness',
       'literal prose next to matched emphasis',
-      'privacy and reload',
+      'warm toggle with zero requests, privacy and reload',
       'new projected event',
+      'normalized paths and attachment metadata stay out of preview responses',
+      'aligned loaded and empty rows, compact titles, draft, and activity time',
       'binding refusals',
       'pins and filter',
       'offline and sign-out'

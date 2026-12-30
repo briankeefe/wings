@@ -118,6 +118,8 @@ If the connection drops, Wings keeps the open chat on screen and reconnects auto
 
 For a slow Send, open **App settings → Diagnostics → View send timings**. Wings keeps the last 100 composer Sends in this browser for the signed-in Hermes account and profile, including incomplete attempts. It shows timing breakdowns, medians, p95 and the longest observed waits. The submit round trip includes the network, Wings proxy and Hermes admission; it does not isolate any one of them. No message content is stored or uploaded. Clear the timings there or sign out to remove them.
 
+To show only topic titles in the list, turn off **App settings → Appearance → Show topic previews**. This browser setting keeps topic status and activity times visible and does not change notifications or offline reading.
+
 To read recent saved conversations offline, turn on **App settings → Offline reading → Read recent conversations offline** while online. Use a trusted device: anyone with access to that browser can read the saved text, and access can’t be revoked remotely while the device is disconnected. [Offline reading and cleanup](docs/operations.md#offline-reading)
 
 To write without a connection, separately turn on **App settings → Draft recovery → Keep drafts on this device** while online. Wings opens a blank note field offline, never an old draft. Once connected, choose **Review offline note here** in a topic with an empty composer, review the text, then send it yourself. [Draft storage and cleanup](docs/operations.md#unsent-drafts)

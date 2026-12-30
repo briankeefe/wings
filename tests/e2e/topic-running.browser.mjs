@@ -16,7 +16,10 @@ await run('topic-running', async ({context, page, screenshot}) => {
     .filter({hasText: 'Fixture Matrix topic'});
   const indicator = subject.locator('.running-mark');
   const pinned = subject.getByText('Pinned', {exact: true});
-  const disclosure = button(page, 'Pinned');
+  const pinnedHeading = page.getByRole('heading', {
+    name: 'Pinned',
+    exact: true
+  });
   const unread = subject.locator('.unread-mark');
   const other = button(page, 'Other conversation');
   const back = () => button(page, 'Back to Topics').click();
@@ -127,12 +130,9 @@ await run('topic-running', async ({context, page, screenshot}) => {
       name: /Fixture Matrix topic.*Hermes reply in progress.*unread.*Pinned/i
     })
     .waitFor();
-  await disclosure.press('Space');
-  await subject.waitFor({state: 'hidden'});
+  await pinnedHeading.waitFor();
   await secondRow.waitFor();
   assert.equal(page.url(), phone ? `${origin}/#/topics` : otherUrl);
-  await disclosure.press('Enter');
-  await indicator.waitFor();
   await unread.waitFor();
   assert.deepEqual(
     await geometry(),

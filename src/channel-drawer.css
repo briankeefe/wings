@@ -17,50 +17,27 @@
 #topics:not(:has(#topic-list-tools :focus)) {
   scroll-padding-block-start: var(--topic-tools-height, 0px);
 }
-.inbox-head,
-#topic-rows,
-#pinned-topics {
-  --inbox-start: max(14px, env(safe-area-inset-left));
-  --inbox-end: max(14px, env(safe-area-inset-right));
-}
-.inbox-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin: 1px var(--inbox-end) 2px var(--inbox-start);
-}
-#topics-title {
-  margin: 0;
-  color: var(--heading);
-  font: 650 1.375rem/1.15 var(--sans);
-  letter-spacing: -0.035em;
-}
-#inbox-previews {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding-inline: 5px;
-  border-radius: 6px;
-  color: var(--muted);
-  font: 575 0.6875rem/1 var(--sans);
-  white-space: nowrap;
-}
-#inbox-previews .icon {
-  width: 15px;
-  height: 15px;
-}
-#inbox-previews[aria-pressed='true'] .preview-slash {
-  display: none;
-}
 #topic-rows {
-  margin-inline: var(--inbox-start) var(--inbox-end);
+  --topics-start: max(14px, env(safe-area-inset-left));
+  --topics-end: max(14px, env(safe-area-inset-right));
+  margin: 4px var(--topics-end) 0 var(--topics-start);
 }
-#inbox-recent {
+:is(#pinned-topics, #inbox-recent) {
   margin: 5px 0 0;
   padding: 5px 7px 4px;
   color: var(--muted);
   font: 630 0.6875rem/1.2 var(--sans);
+}
+#pinned-topics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline: max(14px, env(safe-area-inset-left))
+    max(14px, env(safe-area-inset-right));
+}
+#pinned-topics .icon {
+  inline-size: 13px;
+  block-size: 13px;
 }
 .topic-row,
 .deleted-topic {
@@ -152,14 +129,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .inbox-head,
-  #topic-rows,
-  #pinned-topics {
-    --inbox-start: 8px;
-    --inbox-end: 8px;
+  #topic-rows {
+    --topics-start: 8px;
+    --topics-end: 8px;
   }
-  #topics-title {
-    font-size: 1.0625rem;
+  #pinned-topics {
+    margin-inline: 8px;
   }
 }
 #new-topic {
@@ -239,6 +214,7 @@
   --inbox-row-height: 50px;
   --inbox-status-width: 25px;
   --status-inset: 8px;
+  --topic-status-center: calc(50% + 0.55rem);
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr);
   gap: 9px;
@@ -250,6 +226,7 @@
   text-align: start;
 }
 #topic-rows[data-previews-off] .channel-item {
+  --topic-status-center: 50%;
   min-height: 44px;
 }
 #topic-rows .channel-item [data-channel-icon] {
@@ -285,7 +262,7 @@
 .topic-job {
   position: absolute;
   inset-inline-end: calc(var(--status-inset) + 11px);
-  inset-block-start: calc(50% + 0.55rem);
+  inset-block-start: var(--topic-status-center);
   translate: 0 -50%;
   display: flex;
   pointer-events: none;
@@ -300,7 +277,7 @@
 .unread-mark {
   position: absolute;
   inset-inline-end: var(--status-inset);
-  inset-block-start: calc(50% + 0.55rem);
+  inset-block-start: var(--topic-status-center);
   translate: 0 -50%;
   inline-size: 8px;
   block-size: 8px;
@@ -673,6 +650,25 @@ dialog .scope-bar button:not(.primary) {
 .topic-detail {
   padding-inline-end: var(--inbox-status-width);
 }
+#topic-rows[data-previews-off] .topic-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  padding-inline-end: var(--inbox-status-width);
+}
+#topic-rows[data-previews-off] .topic-label {
+  display: contents;
+}
+#topic-rows[data-previews-off] .topic-detail {
+  padding-inline-end: 0;
+}
+#topic-rows[data-previews-off]
+  :is(.topic-preview, .topic-detail:not(:has(.draft-mark:not([hidden])))) {
+  display: none;
+}
+#topic-rows[data-previews-off] .topic-time {
+  order: 1;
+}
 .topic-name,
 .topic-preview {
   overflow: hidden;
@@ -871,43 +867,16 @@ dialog .scope-bar button:not(.primary) {
 #app[data-page='topics'] .archive-arrow {
   display: none;
 }
-#pinned-topics {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  margin-inline: var(--inbox-start) var(--inbox-end);
-  padding-inline: 7px;
-  border-radius: 6px;
-  color: var(--muted);
-  font: 630 0.6875rem/1.2 var(--sans);
-}
-#pinned-topics .icon {
-  inline-size: 13px;
-  block-size: 13px;
-}
-#pinned-topics .icon:last-child {
-  inline-size: 10px;
-  block-size: 10px;
-}
-#pinned-topics[aria-expanded='true'] .icon:last-child {
-  rotate: 90deg;
-}
 .archive-meta {
   font-variant-numeric: tabular-nums;
 }
 button.channel-item:is(:hover, :active) {
   background: var(--hover);
 }
-#topics
-  :is(.channel-item, #recent-topics, #pinned-topics, #inbox-previews):focus-visible,
+#topics :is(.channel-item, #recent-topics):focus-visible,
 #topic-rows[data-keyboard-switch] .channel-item:focus {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
-}
-#topics :is(#pinned-topics, #inbox-previews):hover {
-  background: var(--hover);
-  color: var(--heading);
 }
 #recent-archive .archive-icon {
   display: grid;

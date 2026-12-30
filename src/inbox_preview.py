@@ -11,13 +11,23 @@ _CRON_ENVELOPE = re.compile(
     re.DOTALL,
 )
 _PRIVATE = re.compile(
-    r'\b(?:MEDIA|file|data|https?):|::preview\b|@(?:file|image):|\[\[|\[SILENT\]'
-    r'|(?:^|\s)(?:/|[a-z]:\\)\S|(?:^|\s)~[\w.-]*/|[<>`{}\[\]\\|]',
+    r'\b(?:media|file|data|https?|ftp|ssh|mailto):|www\.|::preview\b|@(?:file|image):'
+    r"""|(?:^|[\s("'*_~:=])(?:/|[a-z]:\\|~[\w.-]*/|\.\.?/)\S|[\\|]""",
     re.IGNORECASE,
 )
+_STRUCTURE = re.compile(r'[<>`{}\[\]]')
+_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+_LINK = re.compile(
+    r'''!?\[(?:[^\[\]\\]|\\.)*\]\([ \t]*'''
+    r'''(?:<[^<>\s\\]+>|(?:[^\s()<>"'\\]|\\[()]|\([^()\s"'\\]*\))+)'''
+    r'''(?:[ \t]+(?:"[^"\\]*"|'[^'\\]*'))?[ \t]*\)'''
+)
+_CODE = re.compile(r'(?<!`)(`+)(?!`)[^`]+\1(?!`)')
+_PREFIX = re.compile(r'^(?:#{1,6}|[-+*]|\d+[.)])\s+')
 _INTERNAL = re.compile(
     r'\[?(?:System note:|Topic instructions:|Cronjob Response:|\(job_id:'
-    r'|To stop or manage this job,|Planning state preserved|ASYNC DELEGATION|OUT-OF-BAND)',
+    r'|To stop or manage this job,|Planning state preserved|ASYNC DELEGATION|OUT-OF-BAND'
+    r'|--- Attached Context ---)',
     re.IGNORECASE,
 )
 _EMPHASIS = re.compile(
@@ -44,7 +54,50 @@ def _scheduled(row):
     return False
 
 
+def _prose(text):
+    fence = ''
+    for raw in text.splitlines():
+        raw = ''.join(
+            char
+            for char in raw
+            if char == '\t' or unicodedata.category(char) not in ('Cc', 'Cf', 'Cs')
+        )
+        marker = _FENCE.match(raw)
+        if fence:
+            if (
+                marker
+                and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence)
+                and not marker[2].strip()
+            ):
+                fence = ''
+            continue
+        if marker:
+            fence = marker[1]
+            continue
+        if not raw.strip() or raw.startswith(('    ', '\t')):
+            continue
+        line = _PREFIX.sub('', raw.strip())
+        if _INTERNAL.match(line):
+            return
+        line = _LINK.sub(' ', _CODE.sub(' ', line))
+        # An unfinished construct can extend into later lines. Do not expose
+        # its contents just because a continuation resembles ordinary prose.
+        if _STRUCTURE.search(line):
+            return
+        if _PRIVATE.search(line):
+            continue
+        line = _EMPHASIS.sub(r'\g<prose>', ' '.join(line.split()))
+        if _INTERNAL.match(line):
+            return
+        if _PRIVATE.search(line):
+            continue
+        if any(char.isalnum() for char in line):
+            return line if len(line) <= 140 else line[:139].rstrip() + '…'
+
+
 def excerpt(rows):
+    """A line, '' when no candidate is found, or None when it cannot be shown."""
     for row in reversed(rows):
         if not isinstance(row, dict) or row.get('row_kind') != 'message':
             continue
@@ -54,40 +107,29 @@ def excerpt(rows):
             kind not in (None, '', 'steer') and not scheduled
         ):
             continue
-        if not isinstance(text, str) or not text.strip() or text.strip() == '[SILENT]':
+        # Once identified, never substitute an older row for the latest one.
+        if row.get('truncated'):
+            return None
+        if not isinstance(text, str):
+            return None
+        attachment = None
+        if role == 'user':
+            if row.get('channel_file_names'):
+                attachment = 'File attachment'
+            elif row.get('channel_images'):
+                attachment = 'Image attachment'
+        if not text.strip() or text.strip() == '[SILENT]':
+            if attachment:
+                return attachment
             continue
-        # This is the newest visible message. If we cannot project it, don't
-        # substitute an older message as though it were the latest.
-        if row.get('truncated') or len(text) > 65536:
-            return ''
+        if len(text) > 65536:
+            return None
         if scheduled and (
             text.lstrip().startswith('Cronjob Response:') or _CRON_FOOTER in text
         ):
             wrapper = _CRON_ENVELOPE.fullmatch(text.strip().replace('\r\n', '\n'))
             if not wrapper:
-                return ''
+                return None
             text = wrapper['body']
-        if _INTERNAL.match(text.lstrip()):
-            return ''
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            if (
-                line.startswith(('    ', '\t'))
-                or line.lstrip().startswith(('```', '~~~'))
-                or _PRIVATE.search(line)
-            ):
-                return ''
-            line = re.sub(r'^\s*(?:#{1,6}|[-+*]|\d+[.)])\s+', '', line)
-            line = _EMPHASIS.sub(r'\g<prose>', ' '.join(line.split()))
-            line = ''.join(
-                char
-                for char in line
-                if unicodedata.category(char) not in ('Cc', 'Cf', 'Cs')
-            )
-            if _INTERNAL.match(line) or _PRIVATE.search(line):
-                return ''
-            if any(char.isalnum() for char in line):
-                return line if len(line) <= 140 else line[:139].rstrip() + '…'
-        return ''
+        return _prose(text) or attachment
     return ''
