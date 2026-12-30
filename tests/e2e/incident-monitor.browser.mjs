@@ -25,6 +25,7 @@ const release = async (context, name) => {
 };
 
 await run('incident-monitor', async ({context, page, screenshot}) => {
+  await page.emulateMedia({reducedMotion: 'reduce'});
   let successfulListings = 0;
   page.on('websocket', socket => {
     const listings = new Set();
@@ -48,6 +49,28 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
     const entries = snapshot.events.filter(event => event[2] === kind);
     return entries.length >= count && entries;
   }, `Expected ${count} ${kind} incidents`, timeout);
+  const traced = (id, kind) => eventually(async () => {
+    const result = await (await request('snapshot')).json();
+    return result.events.find(row => row[2] === kind && row[4] === id);
+  }, `Missing ${kind} for ${id}`);
+  const closeSettings = async () => {
+    await page.keyboard.press('Escape');
+    await eventually(async () => !(await page.locator('#options').evaluate(el => el.open)), 'Settings did not close');
+  };
+  const probe = async () => {
+    const checked = page.waitForResponse(response =>
+      response.url().endsWith('/api/diagnostics') &&
+      response.request().postDataJSON()?.action === 'check' && response.ok());
+    await page.evaluate(() => dispatchEvent(new Event('online')));
+    await checked;
+  };
+  const gear = page.locator('#app-gear');
+  const attention = () => page.locator('#incidents-attention').textContent();
+  const emitException = line => page.evaluate(({origin, canary, line}) => {
+    window.dispatchEvent(new ErrorEvent('error', {
+      filename: `${origin}/ui.js`, lineno: line, colno: 7, message: canary
+    }));
+  }, {origin, canary, line});
   const settings = async () => {
     if (!(await button(page, 'App settings').isVisible()))
       await page.goto(`${origin}/#/topics`);
@@ -69,6 +92,11 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
 
   await createTopic(page, 'Monitoring fixture');
   const bookmark = page.url();
+  await page.goto(`${origin}/#/topics`);
+  await page.locator('#app[data-page="topics"]').waitFor();
+  await gear.waitFor();
+  await page.locator('#topics-title').focus();
+  await screenshot('before-attention');
   await settings();
   assert.equal(await build(), undefined);
   assert.equal(await page.locator('#incidents').count(), 0);
@@ -77,6 +105,12 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
 
   await release(context, 'candidate');
   assert.equal(await page.locator('#incidents').count(), 0, 'Pre-instrumentation tab did not gain a detector');
+  const coldWithOldTab = await context.newPage();
+  await coldWithOldTab.goto(`${origin}/#/diagnostics`);
+  await coldWithOldTab.getByRole('heading', {name: 'Diagnostics', level: 1}).waitFor();
+  await coldWithOldTab.getByText(/No incidents recorded/).waitFor();
+  assert.equal(await page.locator('#incidents').count(), 0);
+  await coldWithOldTab.close();
   await page.addInitScript(() => {
     // This run substitutes both the browser notification permission and the transport.
     // Headless Chromium denies notifications on this loopback HTTP origin.
@@ -86,8 +120,13 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
     });
   });
   await page.goto(bookmark);
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.register('/push-worker.js');
+    await navigator.serviceWorker.ready;
+  });
   await page.reload();
   await status(page, 'Ready');
+  assert.equal(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL), `${origin}/push-worker.js`);
   let clientBuild = await build();
   assert.match(clientBuild, /^[0-9a-f]{16}\.[0-9a-f]{32}$/);
   const initialBuild = clientBuild.split('.')[0];
@@ -129,6 +168,24 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   await button(page, 'Check again').click();
   await eventually(async () => /No incidents recorded/.test(await page.locator('#incidents-status').textContent()),
     'Routine offline/reconnect produced an incident');
+  await closeSettings();
+  await page.goto(`${origin}/#/topics`);
+  await page.locator('#app[data-page="topics"]').waitFor();
+  await gear.waitFor();
+  await page.locator('#topics-title').focus();
+  const gearGeometry = await gear.boundingBox();
+  await emitException(17);
+  await eventually(async () => (await attention()) === 'Incidents need attention.',
+    'A browser-only failure did not reach the normal settings gear');
+  assert.deepEqual(await gear.boundingBox(), gearGeometry);
+  assert.equal(await gear.getAttribute('aria-describedby'), 'incidents-attention');
+  assert.equal(await gear.getAttribute('title'), 'App settings: Incidents need attention.');
+  await screenshot('attention');
+  await showIncidents();
+  await eventually(async () => (await attention()) === '', 'Viewed alert did not clear');
+  await probe();
+  assert.equal(await attention(), '');
+  assert.deepEqual(await readRows('push-sink.jsonl'), []);
 
   const legacyRequest = data => context.request.post(`${origin}/api/notifications`, {headers: {Origin: origin}, data});
   const subscription = kind => ({endpoint: `https://fcm.googleapis.com/fcm/send/${kind}`,
@@ -249,7 +306,7 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
     error.stack = `Error: ${canary}\n at secret(${origin}/ui.js:42:8)\n at bad(https://other.invalid/${canary}:9:7)`;
     void Promise.reject(error);
   }, {origin, canary});
-  const js = await incidents('js-exception', 3);
+  const js = await incidents('js-exception', 4);
   assert.equal(js.filter(event => event[6] === '[["ui.js",31,7]]').length, 2);
   assert.equal((await incidents('unhandled-rejection'))[0][6], '[["ui.js",42,8]]');
   await button(page, 'Check again').click();
@@ -279,22 +336,56 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
     assert.ok(!contents.includes(text), 'Ledger leaked a privacy canary');
   }
 
-  await page.keyboard.press('Escape');
-  await eventually(async () => !(await page.locator('#options').evaluate(el => el.open)), 'Settings did not close');
+  await closeSettings();
   if (page.url() !== bookmark) await page.goto(bookmark);
   await draft(page).fill(`Unsent ${canary}`);
+  const resume = () => page.evaluate(() => localStorage.getItem('channels.webapp.resume.v1'));
+  const lastChat = await eventually(async () => {
+    const value = await resume();
+    return JSON.parse(value)?.id === new URL(bookmark).hash.slice(7) && value;
+  }, 'The ordinary app did not save its chat resume state');
+  await button(page, 'Topic actions').click();
+  await button(page, 'Topic settings').click();
+  const dialog = page.locator('#topic-settings');
+  assert.equal(await dialog.isVisible(), true);
+  const dedicated = await context.newPage();
+  for (const route of ['/#/diagnostics', '/diagnostics']) {
+    await dedicated.goto(origin + route);
+    await dedicated.getByRole('heading', {name: 'Diagnostics', level: 1}).waitFor();
+    await dedicated.locator('#incident-groups summary').first().waitFor();
+    assert.equal(await dedicated.locator('#options, #topic-settings, #feed').count(), 0);
+    if (route === '/diagnostics') {
+      await dedicated.screenshot({path: join(process.env.CHANNELS_TEST_ARTIFACTS,
+        `incident-monitor-${process.argv[2]}-dedicated.png`)});
+    }
+  }
+  assert.equal(await dialog.isVisible(), true);
+  assert.equal(await resume(), lastChat);
+  await dedicated.getByRole('link', {name: 'Open Wings'}).click();
+  await status(dedicated, 'Ready');
+  assert.equal(dedicated.url(), bookmark);
+  await dedicated.close();
+  await page.locator('#topic-settings-back').click();
+  await eventually(async () => !(await dialog.isVisible()), 'Original topic dialog did not close');
+  assert.equal(await draft(page).inputValue(), `Unsent ${canary}`);
   const liveDocument = await page.evaluate(() => performance.timeOrigin);
   await release(context, 'update');
+  if (!(await gear.isVisible())) await page.goto(`${origin}/#/topics`);
+  await probe();
+  await eventually(async () => (await attention()).includes('Wings update available.'),
+    'Stale build did not reach the normal gear');
   await showIncidents();
   assert.match(await page.locator('#incidents-status').textContent(), /Wings now serves/);
+  assert.ok(!(await attention()).includes('Wings update available.'));
+  await probe();
+  assert.ok(!(await attention()).includes('Wings update available.'), 'The same acknowledged update was announced again');
   const update = (await incidents('outdated'))[0];
   assert.equal(update[5], initialBuild);
   assert.notEqual(update[7], initialBuild);
   assert.equal(await page.evaluate(() => performance.timeOrigin), liveDocument);
   await position();
   await screenshot('stale');
-  await page.keyboard.press('Escape');
-  await eventually(async () => !(await page.locator('#options').evaluate(el => el.open)), 'Settings did not close');
+  await closeSettings();
   if (page.url() !== bookmark) await page.goto(bookmark);
   assert.equal(await draft(page).inputValue(), `Unsent ${canary}`);
   await page.reload();
@@ -304,6 +395,37 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   assert.equal(await draft(page).inputValue(), `Unsent ${canary}`);
   await showIncidents();
   assert.match(await page.locator('#incidents-status').textContent(), /is current/);
+
+  await closeSettings();
+  if (page.url() !== bookmark) await page.goto(bookmark);
+  await page.addInitScript(() => {
+    Object.defineProperty(PerformanceNavigationTiming.prototype, 'serverTiming', {get: () => []});
+  });
+  await page.reload();
+  await status(page, 'Ready');
+  assert.equal(await build(), undefined);
+  assert.equal(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL), `${origin}/push-worker.js`);
+  await emitException(99);
+  const unknownJS = await eventually(async () => {
+    const response = await (await request('snapshot')).json();
+    return response.events.find(row => row[2] === 'js-exception' && row[6] === '[[\"ui.js\",99,7]]');
+  }, 'Controlled page without Server-Timing did not report its exception');
+  assert.equal(unknownJS[5], null);
+  await showIncidents();
+  assert.match(await page.locator('#incidents-status').textContent(), /Client version unavailable/);
+  const priorHTTP = (await readRows('stock-boundary.jsonl')).filter(x => x.method === 'scheduled-jobs').length;
+  await fault('http-invalid');
+  await jobs.click();
+  const unknownHTTP = await boundary('scheduled-jobs', priorHTTP);
+  assert.equal((await traced(unknownHTTP.id, 'http-failed'))[5], null);
+  assert.equal((await traced(unknownHTTP.id, 'proxy-http-error'))[5], null);
+  await jobs.click();
+  const priorSocket = (await readRows('stock-boundary.jsonl')).filter(x => x.method === 'session.active_list').length;
+  await fault('rpc-disconnect');
+  const unknownRPC = await boundary('session.active_list', priorSocket);
+  await fault('');
+  assert.equal((await traced(unknownRPC.id.split(':')[0], 'rpc-disconnected'))[5], null);
+  assert.equal((await traced(unknownRPC.id.split(':')[0], 'stock-disconnected'))[5], null);
 
   // Roll back app code only, leaving the real topic registry and sidecar intact.
   await release(context, 'baseline');
@@ -336,5 +458,7 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
     httpTrace: firstHTTP.id, rpcTrace, stockWireId: rpcRequest.id,
     alerts: [{scope: 'separate diagnostics registration', payload: sent[0][1]}],
     healthySend: true, healthyOfflineReconnect: true, draftPreserved: true,
+    installedWorkerControlled: true, unknownBuildCollected: ['javascript', 'http', 'websocket'],
+    dedicatedColdLink: 'Opened both paths without changing the original stock chat or dialog',
     privacy: 'snapshot and raw sidecar canaries absent; second verified stock account has no records'};
 });

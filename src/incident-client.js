@@ -13,6 +13,7 @@ const allowedSources = new Set([
 ]);
 const pending = [];
 let lease, flushTimer, flushing, checking, epoch = 0, latest, pendingSince;
+let noticed = 0, seen = 0, viewedBuild, noticeTimer, dedicated = false;
 
 export const incidentId = () => crypto.randomUUID?.();
 
@@ -24,7 +25,7 @@ function request(action, fields) {
     redirect: 'error',
     headers: {'Content-Type': 'application/json'},
     signal: AbortSignal.timeout(8000),
-    body: JSON.stringify({action, build, ...fields})
+    body: JSON.stringify({action, build: version ? build : null, ...fields})
   });
 }
 
@@ -34,24 +35,46 @@ function schedule(delay = 1200) {
 }
 
 export function reportIncident(kind, operation, trace, frames) {
-  if (!version || !navigator.onLine || (operation !== 'script' && !trace)) return;
+  if (!navigator.onLine || (operation !== 'script' && !trace)) return;
   if (pending.length === 16) return;
   if (!pending.length) pendingSince = performance.now();
   pending.push({kind, operation, trace, frames});
   schedule();
 }
 
-function accept(result) {
-  if (lease && result.lease !== lease) pending.length = 0;
+function paintAttention() {
+  const incidents = noticed > seen;
+  const stale = version && latest && latest !== version && latest !== viewedBuild;
+  const message = [stale && 'Wings update available.', incidents && 'Incidents need attention.']
+    .filter(Boolean).join(' ');
+  if (attention && attention.textContent !== message) {
+    attention.textContent = message;
+    gear.toggleAttribute('data-diagnostics-attention', Boolean(message));
+    gear.title = message ? `App settings: ${message}` : 'App settings';
+  }
+}
+
+function accept(result, viewed = false) {
+  if (lease && result.lease !== lease) {
+    pending.length = 0;
+    noticed = seen = 0;
+  }
   lease = result.lease;
   latest = result.version;
+  if (result.attention) {
+    noticed = result.attention[0] ?? 0;
+    // A poll that started before a view cannot resurrect its dismissed alert.
+    seen = Math.max(seen, result.attention[1] ?? 0);
+  }
+  if (viewed && version && latest !== version) viewedBuild = latest;
+  paintAttention();
   if (summary)
-    summary.textContent = latest !== version ? 'Update available'
+    summary.textContent = version && latest !== version ? 'Update available'
       : result.alertCount ? `${result.alertCount} recent ${result.alertCount === 1 ? 'alert' : 'alerts'}` : '';
 }
 
 function check() {
-  if (!version || !navigator.onLine || document.hidden) return;
+  if (!navigator.onLine || document.hidden) return;
   if (checking) return checking;
   const generation = epoch;
   const run = (async () => {
@@ -60,6 +83,7 @@ function check() {
       if (generation !== epoch) return;
       if (response.status === 401 || response.status === 403) {
         resetIncidents();
+        if (dedicated) signIn();
         return;
       }
       if (response.ok) {
@@ -98,7 +122,16 @@ async function flush() {
     if (generation !== epoch || pending[0] !== events[0]) return;
     if (response.status === 401 || response.status === 403) resetIncidents();
     else if (response.status >= 500) retry = true;
-    else pending.splice(0, events.length);
+    else {
+      pending.splice(0, events.length);
+      if (response.ok && noticeTimer === undefined) {
+        // The writer batches off the request path. Refresh after it has had a chance to publish.
+        noticeTimer = setTimeout(() => {
+          noticeTimer = undefined;
+          void check();
+        }, 1800);
+      }
+    }
   } catch {
     retry = true;
   } finally {
@@ -108,11 +141,10 @@ async function flush() {
 }
 
 export function incidentFetch(operation, input, options, trace) {
-  if (!version) return fetch(input, options);
   trace ??= incidentId();
   const headers = new Headers(options.headers);
   if (trace) headers.set('X-Wings-Trace', trace);
-  headers.set('X-Wings-Build', build);
+  if (version) headers.set('X-Wings-Build', build);
   return fetch(input, {...options, headers}).then(response => {
     if (response.status >= 500 && !(operation === 'voice-session' && response.status === 503))
       reportIncident('http-failed', operation, trace);
@@ -153,7 +185,7 @@ function stackFrames(error, first) {
   return frames;
 }
 
-if (version) {
+if (typeof window !== 'undefined') {
   window.addEventListener('error', event => {
     if (!(event instanceof ErrorEvent)) return;
     reportIncident('js-exception', 'script', undefined,
@@ -185,6 +217,8 @@ const refresh = select('#incidents-refresh');
 const toggle = select('#incident-push');
 const pushStatus = select('#incident-push-status');
 const pushSetting = select('#incident-push-setting');
+const gear = select('#app-gear');
+const attention = select('#incidents-attention');
 const labels = {
   'js-exception': 'JavaScript exception',
   'unhandled-rejection': 'Unhandled rejection',
@@ -253,10 +287,11 @@ function paint(events) {
     }
   }
   list.replaceChildren();
-  const stale = latest !== version;
+  const stale = version && latest !== version;
+  const client = version ? `Client ${version} is current.` : 'Client version unavailable.';
   status.textContent = stale
     ? `This tab is on ${version}. Wings now serves ${latest}. Reopen when ready to update. Wings won’t reload this tab.`
-    : events.length ? `Client ${version} is current.` : `No incidents recorded. Client ${version} is current.`;
+    : events.length ? client : `No incidents recorded. ${client}`;
   const results = [...groups.values()];
   for (const group of results) {
     const [latestEvent] = group;
@@ -347,21 +382,21 @@ async function activeWorker(worker) {
 }
 
 async function load() {
-  if (!version) {
-    status.textContent = 'This tab can’t check incidents. Reopen Wings to try again.';
-    return;
-  }
   const generation = epoch;
   const attempt = (snapshot = {});
   const current = () => generation === epoch && snapshot === attempt && panel.open;
   refresh.disabled = true;
   status.textContent = 'Checking recent incidents…';
   try {
-    const response = await request('snapshot');
+    const response = await request('view');
+    if (response.status === 401 && dedicated && current()) {
+      signIn();
+      return;
+    }
     if (!response.ok) throw new Error('Incidents unavailable');
     const result = await response.json();
     if (!current()) return;
-    accept(result);
+    accept(result, true);
     paint(result.events);
     await loadPush(result.pushKey, current);
   } catch {
@@ -378,6 +413,11 @@ async function load() {
 export function resetIncidents() {
   epoch++;
   lease = latest = undefined;
+  noticed = seen = 0;
+  viewedBuild = undefined;
+  clearTimeout(noticeTimer);
+  noticeTimer = undefined;
+  paintAttention();
   pending.length = 0;
   if (summary) summary.textContent = '';
   closeIncidents();
@@ -393,8 +433,35 @@ export function closeIncidents() {
   refresh.disabled = false;
 }
 
-export function openIncidents() {
-  if (panel) panel.open = true;
+function signIn() {
+  location.replace(`/login?${new URLSearchParams({next: '/diagnostics'})}`);
+}
+
+export function startIncidentView() {
+  dedicated = true;
+  const section = panel.closest('section');
+  const title = section.querySelector('#diagnostics-title');
+  const heading = node('h1', title.textContent);
+  heading.id = title.id;
+  title.replaceWith(heading);
+  section.querySelector('p').textContent = 'Private incident records for up to 7 days. No messages or credentials.';
+  section.querySelector('#send-diagnostics').remove();
+  const page = node('main');
+  page.id = 'incident-page';
+  page.className = 'settings-measure';
+  const home = node('a', 'Open Wings');
+  home.href = location.pathname === '/' ? '/index.html' : '/';
+  page.append(home, section);
+  document.body.replaceChildren(page);
+  document.title = 'Diagnostics · Wings';
+  panel.open = true;
+  const accounts = new BroadcastChannel('channels.account');
+  accounts.onmessage = ({data}) => {
+    if (!['signing-out', 'signed-out', 'identity-changed'].includes(data)) return;
+    resetIncidents();
+    if (data === 'signed-out') signIn();
+    else if (data === 'identity-changed') panel.open = true;
+  };
 }
 
 export function forgetIncidentDevice() {

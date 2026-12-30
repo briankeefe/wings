@@ -610,18 +610,8 @@ self.addEventListener('push', event => {
 self.addEventListener('notificationclick', event => {
   if (incidentWorker && event.notification.data?.diagnostics === true && !event.action) {
     event.notification.close();
-    event.waitUntil((async () => {
-      const windows = await clients.matchAll({type: 'window', includeUncontrolled: true});
-      const open = windows.find(window => {
-        const current = new URL(window.url);
-        return current.origin === self.location.origin && ['/', '/index.html'].includes(current.pathname);
-      });
-      if (open) {
-        open.postMessage('open-diagnostics');
-        return open.focus();
-      }
-      return clients.openWindow('/#/diagnostics');
-    })());
+    // An ordinary Wings window may hold a live call, draft, or unfinished dialog.
+    event.waitUntil(clients.openWindow('/diagnostics'));
     return;
   }
   const topic = event.notification.data?.topic;

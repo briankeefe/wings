@@ -311,6 +311,18 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
   min-height: 44px;
   margin-block: 8px;
 }
+#incident-page > a {
+  color: var(--link);
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  margin-block-end: 12px;
+}
+#incident-page h1 {
+  font: normal 1.75rem/1.2 var(--serif);
+  color: var(--heading);
+  margin: 0;
+}
 #incidents :is(p, li, time, code, summary span) {
   font-size: 0.875rem;
   line-height: 1.45;
@@ -626,7 +638,7 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
 #options p:empty {
   display: none;
 }
-#options .appearance-toggle {
+:is(#options, #incident-page) .appearance-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -817,6 +829,20 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
   padding: 0;
   color: var(--muted);
   border-radius: 5px;
+}
+#app-gear {
+  position: relative;
+}
+#app-gear[data-diagnostics-attention]::after {
+  content: '';
+  position: absolute;
+  inset-block-start: 7px;
+  inset-inline-end: 7px;
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--accent);
+  transform: rotate(45deg);
+  pointer-events: none;
 }
 body:has(dialog[open]) {
   overflow: hidden;

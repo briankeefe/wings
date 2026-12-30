@@ -52,7 +52,6 @@ import {
   closeIncidents,
   forgetIncidentDevice,
   incidentFetch,
-  openIncidents,
   resetIncidents
 } from './incident-client.js';
 import {fitPhoto} from './photo.js';
@@ -6616,20 +6615,5 @@ $('#app-gear').onclick = () => {
   void loadPushSettings();
 };
 $('#app-back').onclick = backFromAppSettings;
-function showIncidentSettings() {
-  if (!settings.open) $('#app-gear').click();
-  openIncidents();
-  const summary = $('#incidents > summary');
-  summary?.focus({preventScroll: true});
-  summary?.scrollIntoView({block: 'start'});
-}
-if (location.hash === '#/diagnostics') {
-  history.replaceState(history.state, '', '#/topics');
-  showIncidentSettings();
-}
-navigator.serviceWorker?.addEventListener('message', event => {
-  if (event.data === 'open-diagnostics' && event.source?.scriptURL === `${location.origin}/push-worker.js`)
-    showIncidentSettings();
-});
 if (navigator.onLine) void connect();
 else controls();

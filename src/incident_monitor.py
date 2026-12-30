@@ -193,14 +193,14 @@ class IncidentMonitor:
             if action == 'delivery' and body.keys() == {'action', 'subscription'}:
                 return await self.deliver(request, body['subscription'], authenticate, alert)
             version = self.build_version(body.get('build'))
-            if not version:
+            if body.get('build') is not None and not version:
                 raise ValueError
             events = []
             if action == 'report' and body.keys() == {'action', 'build', 'lease', 'events'}:
                 if not isinstance(body['events'], list) or not 1 <= len(body['events']) <= BATCH:
                     raise ValueError
                 events = [self.validate_event(event) for event in body['events']]
-            elif action in ('check', 'snapshot') and body.keys() == {'action', 'build'}:
+            elif action in ('check', 'snapshot', 'view') and body.keys() == {'action', 'build'}:
                 pass
             elif action == 'alerts' and body.keys() == {'action', 'build', 'subscription', 'enabled'}:
                 if type(body['enabled']) not in (bool, type(None)) or not isinstance(body['subscription'], dict):
@@ -235,17 +235,19 @@ class IncidentMonitor:
                 raise web.HTTPBadRequest() from None
         else:
             result = {'version': self.version, 'lease': lease}
-            if version != self.version:
+            if version is not None and version != self.version:
                 self.enqueue(owner, 'browser', 'outdated', 'app', None, version, step=self.version)
             try:
-                rows, count = await asyncio.to_thread(self.snapshot, owner, action == 'snapshot')
-                result['alertCount'] = count
+                rows, count, attention = await asyncio.to_thread(
+                    self.snapshot, owner, action != 'check', action == 'view'
+                )
+                result.update(alertCount=count, attention=attention)
                 if rows is not None:
                     result['events'] = rows
                     if alert:
                         result['pushKey'] = alert.public
             except (OSError, sqlite3.Error):
-                if action == 'snapshot':
+                if action != 'check':
                     raise web.HTTPServiceUnavailable() from None
         return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
@@ -275,17 +277,20 @@ class IncidentMonitor:
         db.execute('PRAGMA secure_delete=ON')
         return db
 
-    def snapshot(self, owner, include_events=True):
+    def snapshot(self, owner, include_events=True, acknowledge=False):
         now = time.time()
-        with closing(self.db()) as db:
+        with closing(self.db()) as db, db:
             self.schema(db)
-            count = db.execute('''SELECT count(*) FROM incidents
-                WHERE owner=? AND stamp>=? AND notice IS NOT NULL''',
-                (owner, now - COOLDOWN)).fetchone()[0]
+            if acknowledge:
+                db.execute('UPDATE incident_notices SET seen=1 WHERE owner=? AND seen=0', (owner,))
+            count, last, seen = db.execute('''SELECT coalesce(sum(stamp>=?),0),
+                max(stamp), max(CASE WHEN seen=1 THEN stamp END)
+                FROM incident_notices WHERE owner=? AND stamp>=?''',
+                (now - COOLDOWN, owner, now - DAYS)).fetchone()
             rows = db.execute('''SELECT stamp,source,kind,operation,trace,version,frames,step,status,notice
                 FROM incidents WHERE owner=? AND stamp>=? ORDER BY id DESC''',
                 (owner, now - DAYS)).fetchall() if include_events else None
-            return rows, count
+            return rows, count, (last, seen)
 
     @staticmethod
     def schema(db):
@@ -299,6 +304,11 @@ class IncidentMonitor:
         db.execute('''CREATE TABLE IF NOT EXISTS incident_alerts (
             owner TEXT PRIMARY KEY, stamp REAL NOT NULL
         )''')
+        db.execute('''CREATE TABLE IF NOT EXISTS incident_notices (
+            owner TEXT NOT NULL, group_id TEXT NOT NULL, browser INTEGER NOT NULL,
+            stamp REAL NOT NULL, seen INTEGER NOT NULL,
+            PRIMARY KEY (owner, group_id)
+        )''')
 
     def write(self, batch, now):
         alerts = []
@@ -306,6 +316,7 @@ class IncidentMonitor:
             self.schema(db)
             db.execute('DELETE FROM incidents WHERE stamp<?', (now - DAYS,))
             db.execute('DELETE FROM incident_alerts WHERE stamp<=?', (now - COOLDOWN,))
+            db.execute('DELETE FROM incident_notices WHERE stamp<?', (now - DAYS,))
             for row in batch:
                 owner, stamp, source, kind, operation, trace, version, frames, step, status = row
                 location = json.loads(frames)[:1] if kind in ('js-exception', 'unhandled-rejection') else []
@@ -313,11 +324,20 @@ class IncidentMonitor:
                 if trace and db.execute('''SELECT 1 FROM incidents
                     WHERE owner=? AND trace=? AND group_id=?''', (owner, trace, group)).fetchone():
                     continue
-                prior = db.execute('''SELECT count(*),max(stamp),max(CASE WHEN notice IS NOT NULL THEN stamp END)
+                first, last, previous_notice = db.execute('''SELECT min(stamp),max(stamp),
+                    max(CASE WHEN notice IS NOT NULL THEN stamp END)
                     FROM incidents WHERE owner=? AND group_id=?''', (owner, group)).fetchone()
-                if kind == 'outdated' and prior[1] is not None and stamp - prior[1] < COOLDOWN:
+                past = db.execute('SELECT stamp FROM incident_notices WHERE owner=? AND group_id=?',
+                                  (owner, group)).fetchone()
+                baseline = past[0] if past else (previous_notice if previous_notice is not None else first)
+                if kind == 'outdated' and last is not None and stamp - last < COOLDOWN:
                     continue
-                notice = 'new' if not prior[0] else 'recurring' if stamp - (prior[2] or prior[1]) >= COOLDOWN else None
+                notice = ('new' if baseline is None else
+                          'recurring' if stamp - baseline >= COOLDOWN else None)
+                if notice and kind != 'outdated':
+                    db.execute('''INSERT INTO incident_notices VALUES (?,?,?,?,0)
+                        ON CONFLICT(owner,group_id) DO UPDATE SET stamp=excluded.stamp, seen=0''',
+                        (owner, group, source == 'browser', stamp))
                 db.execute('''INSERT INTO incidents(owner,stamp,source,kind,operation,trace,version,frames,step,status,group_id,notice)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''', (*row, group, notice))
                 if notice and source != 'browser' and db.execute(
@@ -333,6 +353,9 @@ class IncidentMonitor:
                 db.execute('''DELETE FROM incidents WHERE id IN
                     (SELECT id FROM incidents WHERE (source='browser')=?
                      ORDER BY id DESC LIMIT -1 OFFSET ?)''', (browser, TOTAL_LIMIT // 2))
+                db.execute('''DELETE FROM incident_notices WHERE rowid IN
+                    (SELECT rowid FROM incident_notices WHERE browser=?
+                     ORDER BY stamp DESC, rowid DESC LIMIT -1 OFFSET ?)''', (browser, TOTAL_LIMIT // 2))
         return alerts
 
     async def run(self):

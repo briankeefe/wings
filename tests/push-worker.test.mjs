@@ -110,8 +110,8 @@ test('only the separate diagnostics worker checks opt-in and posts a content-fre
   assert.deepEqual(diagnostics.counts, []);
   assert.ok(diagnostics.requests.every(request => request.path === '/api/diagnostics' && request.action === 'delivery'));
   await diagnostics.dispatch('notificationclick', {notification: {...card, close: () => events.push('close')}});
-  assert.deepEqual(events, ['close', 'open-diagnostics', 'focus']);
-  assert.deepEqual(diagnostics.opened, []);
+  assert.deepEqual(events, ['close']);
+  assert.deepEqual(diagnostics.opened, ['/diagnostics']);
 });
 
 test('only failed app navigations get a no-store, network-isolated blank editor', async () => {

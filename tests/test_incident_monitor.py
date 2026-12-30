@@ -42,7 +42,7 @@ class IncidentStorageTest(unittest.TestCase):
             self.assertEqual(monitor.write([
                 received(later, 'hermes', 'stock-timeout', str(uuid4())),
             ], later), [(owner, later)])
-            events, _ = monitor.snapshot(owner)
+            events, _, _ = monitor.snapshot(owner)
             self.assertEqual([row[9] for row in events], ['recurring', 'new', None, 'new', 'new'])
             self.assertEqual([row[4] for row in events if row[4] == trace], [trace, trace])
             self.assertEqual(monitor.snapshot(monitor.owner('other'))[0], [])
@@ -62,6 +62,38 @@ class IncidentStorageTest(unittest.TestCase):
             self.assertNotEqual(newer.version, monitor.version)
             self.assertEqual(newer.build_version(monitor.build), monitor.version)
             self.assertIsNone(newer.build_version(f'{monitor.version}.{"0" * 32}'))
+
+    def test_notice_survives_occurrence_eviction_and_view_does_not_reset_cadence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'index.html').write_text('<title>Wings</title>')
+            monitor = IncidentMonitor(root / 'ledger', root, {'index.html'}, {'topic.list'}, b'k' * 32, '/p')
+            owner = monitor.owner('test')
+            now = time.time()
+            first = now - COOLDOWN - 5
+
+            def failure(stamp):
+                return (owner, stamp, 'browser', 'rpc-timeout', 'topic.list', str(uuid4()),
+                        None, '[]', None, None)
+
+            self.assertEqual(monitor.write([failure(first)], first), [])
+            noise = first + COOLDOWN - 1
+            monitor.write([failure(noise) for _ in range(OWNER_LIMIT)], noise)
+            retained, _, attention = monitor.snapshot(owner, acknowledge=True)
+            self.assertEqual(len(retained), OWNER_LIMIT // 2)
+            self.assertTrue(all(row[9] is None for row in retained))
+            self.assertEqual(attention, (first, first))
+            self.assertEqual(monitor.snapshot(owner)[2], (first, first))
+
+            # A new event just seconds after the burst is due from the last notice,
+            # not either of the recently retained occurrences. Browser never pushes.
+            self.assertEqual(monitor.write([failure(now)], now), [])
+            retained, _, attention = monitor.snapshot(owner)
+            self.assertEqual(retained[0][9], 'recurring')
+            self.assertEqual(attention, (now, None))
+            self.assertEqual(monitor.snapshot(owner, acknowledge=True)[2], (now, now))
+            monitor.write([failure(now + 1)], now + 1)
+            self.assertEqual(monitor.snapshot(owner)[2], (now, now))
 
 
 class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
@@ -142,6 +174,15 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
             ('hermes', 'stock-http-error', trace), ('browser', 'http-failed', trace),
         })
         self.assertEqual((await (await self.request('snapshot', 'account-two')).json())['events'], [])
+        last, seen = snapshot['attention']
+        self.assertIsNone(seen)
+        self.assertIsNotNone(last)
+        self.assertEqual((await (await self.request('view', 'account-two')).json())['attention'],
+                         [None, None])
+        self.assertEqual((await (await self.request('view')).json())['attention'], [last, last])
+        self.assertEqual((await (await self.request('check')).json())['attention'], [last, last])
+        self.assertEqual((await self.request('report', lease=first['lease'], build=None,
+                                             events=[browser])).status, 429)
         raw = (self.folder / 'topics.sqlite.diagnostics').read_bytes()
         for private in ('private-response-canary', 'private-message-canary', 'account-one', 'private-org',
                         first['lease'], self.build, self.origin, '/api/cron/jobs'):
@@ -160,3 +201,20 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
         path.mkdir()
         self.assertEqual((await self.request('snapshot')).status, 503)
         self.assertEqual((await self.app.get('/api/auth/me', headers=self.headers())).status, 200)
+
+    async def test_unknown_build_collects_without_faking_version_or_outdated_incident(self):
+        self.assertEqual((await self.request('check', 'signed-out', build=None)).status, 401)
+        check = await (await self.request('check', build=None)).json()
+        report = await self.request('report', lease=check['lease'], build=None, events=[
+            {'kind': 'js-exception', 'operation': 'script', 'frames': [['ui.js', 42, 9]]},
+        ])
+        self.assertEqual(report.status, 200)
+        self.assertEqual((await self.request('report', lease=check['lease'], build='',
+                                             events=[{'kind': 'js-exception', 'operation': 'script'}])).status, 400)
+        async with asyncio.timeout(5):
+            while True:
+                events = (await (await self.request('snapshot', build=None)).json())['events']
+                if events:
+                    break
+                await asyncio.sleep(.05)
+        self.assertEqual([(row[2], row[5]) for row in events], [('js-exception', None)])

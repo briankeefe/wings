@@ -50,6 +50,7 @@ ICONS = {
 }
 ASSETS = {
     'index.html',
+    'start.js',
     'ui.js',
     'channels-view.js',
     'hermes-client.js',
@@ -2751,7 +2752,7 @@ def application(
         if req.method == 'POST' or path == '/api/ws':
             if req.headers.getall('Origin', []) != [origin]:
                 raise web.HTTPForbidden()
-        asset = 'index.html' if path == '/' else path[1:]
+        asset = 'index.html' if path in ('/', '/diagnostics') else path[1:]
         query = req.rel_url.raw_query_string
         # Installed Chromium apps skip icon downloads if the manifest entries are unchanged.
         static_query = not query or (asset in ICONS and query == 'v=compact-stack')

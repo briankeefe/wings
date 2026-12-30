@@ -34,8 +34,7 @@
     <link rel="stylesheet" href="./margin-notes.css" />
     <link rel="stylesheet" href="./channel-drawer.css" />
     <link rel="stylesheet" href="./channels-shell.css" />
-    <script type="module" src="./incident-client.js"></script>
-    <script type="module" src="./ui.js"></script>
+    <script type="module" src="./start.js"></script>
   </head>
   <body>
     <svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -160,10 +159,12 @@
           id="app-gear"
           title="App settings"
           aria-label="App settings"
+          aria-describedby="incidents-attention"
           aria-haspopup="dialog"
           aria-controls="options"
           ><svg class="icon" aria-hidden="true"><use href="#i-gear" /></svg
         ></button>
+        <span id="incidents-attention" class="sr" role="status"></span>
       </header>
       <nav id="topics" aria-labelledby="topics-title">
         <h2 id="topics-title" class="sr" tabindex="-1">Topics</h2>
