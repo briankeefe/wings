@@ -40,6 +40,7 @@ from multidict import CIMultiDict
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))  # Trusted release, including when Python runs with -I.
+from inbox_preview import excerpt as inbox_excerpt
 from incident_monitor import BUILD_HEADER, ROUTE, TRACE_HEADER, IncidentMonitor, trace_id
 
 ICONS = {
@@ -153,6 +154,7 @@ STAGING = ('cache/images', 'image_cache')
 RPC = {
     'runtime.describe': set(),
     'topic.list': set(),
+    'topic.preview': {'session_id', 'target'},
     'topic.model-options': set(),
     'app.model-default': {'family', 'effort', 'previous'},
     'topic.create': {'title', 'request_id'},
@@ -1120,6 +1122,10 @@ class Topics:
                   AND thread NOT IN (SELECT thread FROM deleted_topics WHERE thread IS NOT NULL)
             ''')
             self.install_unread_bridge()
+            self.db.execute('''
+                CREATE INDEX IF NOT EXISTS topic_activity
+                ON topic_unread_events(topic,stamp DESC,event DESC)
+            ''')
             key = self.db.execute(
                 'SELECT secret FROM image_authority WHERE singleton=1'
             ).fetchone()
@@ -1289,6 +1295,8 @@ class Topics:
                 name_source=source,
                 pinned=bool(pin),
                 last_active_at=recent,
+                activity_event=event,
+                activity_at=max(recent, stamp or 0),
                 **unread_summary(unread.get(root, ())),
                 instructions=instructions,
                 model_family=family,
@@ -1297,18 +1305,23 @@ class Topics:
                 history_target=target,
                 running=target in running,
             )
-            for root, title, source, pin, recent, instructions, family, effort, emoji, target in self.db.execute(
+            for root, title, source, pin, recent, instructions, family, effort, emoji, target, event, stamp in self.db.execute(
                 '''
                     SELECT id,title,name_source,pinned,MAX(recent,COALESCE(
                         (SELECT MAX(s.recent) FROM segments s WHERE s.topic=t.id),0)),
                         COALESCE(i.text,''),
                         COALESCE(m.family,''), COALESCE(m.effort,''), COALESCE(e.emoji,''),
                         COALESCE((SELECT s.segment FROM segments s WHERE s.topic=t.id ORDER BY s.rowid DESC LIMIT 1),
-                                 t.empty_target)
+                                 t.empty_target), a.event, a.stamp
                     FROM topics t
                     LEFT JOIN topic_instructions i ON i.topic=t.id
                     LEFT JOIN topic_models m ON m.topic=t.id
                     LEFT JOIN topic_emoji e ON e.topic=t.id
+                    -- A read acknowledgement must not roll activity back.
+                    LEFT JOIN topic_unread_events a ON a.rowid=(
+                        SELECT rowid FROM topic_unread_events
+                        WHERE topic=t.id ORDER BY stamp DESC,event DESC LIMIT 1
+                    )
                 '''
             )
         ]
@@ -1490,6 +1503,8 @@ class ChannelSocket:
         self.listed = set()
         self.children = {}
         self.seq = 0
+        self.preview_pending = None
+        self.preview_id = None
         self.pending = None
         self.profile = None
         self.guided_context = None
@@ -1547,6 +1562,10 @@ class ChannelSocket:
                     await self.browser.send_str(msg.data)
                     if changed:
                         await self.topics.changed(changed)
+            elif self.preview_pending and frame.get('id') == self.preview_id:
+                pending, self.preview_pending = self.preview_pending, None
+                if not pending.done():
+                    pending.set_result(frame)
             elif (
                 self.pending
                 and not self.pending.done()
@@ -2312,6 +2331,63 @@ class ChannelSocket:
             self.topics.images.output_files(result, sid, params.get('admission_id'))
         return result
 
+    async def preview(self, params):
+        if not isinstance(params, dict) or params.keys() != RPC['topic.preview']:
+            raise Refusal('invalid_params')
+        root, target = params['session_id'], params['target']
+        if not isinstance(root, str) or not isinstance(target, str):
+            raise Refusal('invalid_params')
+        if self.profile != self.topics.profile:
+            raise Refusal('profile_mismatch')
+        if root not in self.listed or self.children.get(root, root) != root:
+            raise Refusal('topic_not_listed')
+        if not LOCAL.fullmatch(target) or self.topics.current(root) != target:
+            raise Refusal('binding_changed')
+        if self.preview_pending:
+            raise Refusal('preview_busy')
+        # Stock has a concurrent lane for stored reads. Keep this one slot
+        # separate from the serial Wings request and its diagnostics.
+        self.seq += 1
+        self.preview_id = f'inbox:{self.seq}'
+        pending = self.preview_pending = asyncio.get_running_loop().create_future()
+        await self.stock.send_json(
+            {
+                'jsonrpc': '2.0',
+                'id': self.preview_id,
+                'method': 'session.transcript',
+                'params': {
+                    'session_id': target,
+                    'order': 'latest',
+                    'limit': 6,
+                    'inline_images': False,
+                },
+            }
+        )
+        # Keep this optional request parked in its own lane until stock
+        # retires it. An early timeout would only release the browser, not
+        # the stock slot, and succeeding rows would be falsely refused.
+        frame = await pending
+        if self.profile != self.topics.profile:
+            raise Refusal('profile_mismatch')
+        if root not in self.listed or self.topics.current(root) != target:
+            raise Refusal('binding_changed')
+        result = frame.get('result')
+        if (
+            not isinstance(result, dict)
+            or result.get('session_id') != target
+            or not isinstance(result.get('rows'), list)
+        ):
+            raise Refusal('preview_unavailable')
+        return {'text': inbox_excerpt(result['rows'])}
+
+    async def reply_preview(self, frame):
+        answer = {'jsonrpc': '2.0', 'id': frame['id']}
+        try:
+            answer['result'] = await self.preview(frame.get('params'))
+        except Refusal as exc:
+            answer['error'] = exc.error
+        await self.browser.send_json(answer)
+
     async def reply(self, frame):
         answer = {'jsonrpc': '2.0', 'id': frame['id']}
         method = frame['method']
@@ -2331,21 +2407,41 @@ class ChannelSocket:
         await self.browser.send_json(answer)
 
     async def read_browser(self):
-        async for msg in self.browser:
-            if msg.type != WSMsgType.TEXT:
-                break
-            try:
-                frame = json.loads(msg.data)
-            except (ValueError, RecursionError):
-                break
-            if (
-                not isinstance(frame, dict)
-                or frame.get('jsonrpc') != '2.0'
-                or not isinstance(frame.get('method'), str)
-                or not isinstance(frame.get('id'), (str, int))
-            ):
-                break
-            await self.reply(frame)
+        preview = None
+        try:
+            async for msg in self.browser:
+                if msg.type != WSMsgType.TEXT:
+                    break
+                try:
+                    frame = json.loads(msg.data)
+                except (ValueError, RecursionError):
+                    break
+                if (
+                    not isinstance(frame, dict)
+                    or frame.get('jsonrpc') != '2.0'
+                    or not isinstance(frame.get('method'), str)
+                    or not isinstance(frame.get('id'), (str, int))
+                ):
+                    break
+                if preview and preview.done():
+                    await preview
+                    preview = None
+                if frame['method'] != 'topic.preview':
+                    await self.reply(frame)
+                elif preview is None:
+                    preview = asyncio.create_task(self.reply_preview(frame))
+                else:
+                    await self.browser.send_json(
+                        {
+                            'jsonrpc': '2.0',
+                            'id': frame['id'],
+                            'error': Refusal('preview_busy').error,
+                        }
+                    )
+        finally:
+            if preview:
+                preview.cancel()
+                await asyncio.gather(preview, return_exceptions=True)
 
 
 async def websocket(request, client, upstream, headers, topics, monitor=None):

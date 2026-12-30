@@ -681,10 +681,15 @@ export class HermesClient {
     }
     const id = incidentId() ?? String(++link.id);
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reportIncident('rpc-timeout', method, id);
-        this.#drop(link, new Error(`Hermes ${method} timed out.`));
-      }, TIMEOUT);
+      // An optional Inbox read owns only its read slot. It must not time out
+      // the authenticated socket or cause a second read behind the first.
+      const timeout =
+        method === 'topic.preview'
+          ? undefined
+          : setTimeout(() => {
+              reportIncident('rpc-timeout', method, id);
+              this.#drop(link, new Error(`Hermes ${method} timed out.`));
+            }, TIMEOUT);
       const cleanup = () => {
         clearTimeout(timeout);
         signal?.removeEventListener('abort', abort);
@@ -878,7 +883,7 @@ export class HermesClient {
       .sort(
         (a, b) =>
           b.pinned - a.pinned ||
-          b.recent - a.recent ||
+          b.activityAt - a.activityAt ||
           byName.compare(a.name, b.name) ||
           a.id.localeCompare(b.id)
       );
@@ -890,6 +895,8 @@ export class HermesClient {
     pinned,
     name_source: nameSource,
     last_active_at: recent,
+    activity_at: activityAt = recent,
+    activity_event: activityEvent,
     unread,
     unread_count: unreadCount = 0,
     unread_events: unreadEvents = unread ? [unread] : [],
@@ -909,6 +916,8 @@ export class HermesClient {
       pinned,
       nameSource,
       recent,
+      activityAt,
+      activityEvent,
       unread,
       unreadCount,
       unreadEvents: new Set(unreadEvents),
@@ -920,6 +929,16 @@ export class HermesClient {
       backgroundRunning: backgroundRunning === true,
       model: JSON.stringify([family, effort])
     };
+  }
+
+  async inboxPreview(id, target, signal) {
+    const {text} = await this.#call(
+      await this.#connected(),
+      'topic.preview',
+      {session_id: id, target},
+      signal
+    );
+    return typeof text === 'string' && text.length <= 280 ? text : '';
   }
 
   async readTopic(id, event, signal) {

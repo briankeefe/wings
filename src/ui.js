@@ -96,6 +96,8 @@ const title = $('#title'),
   topicsBack = $('#topics-back'),
   topicRows = $('#topic-rows');
 const pinnedToggle = $('#pinned-topics');
+const recentHeading = $('#inbox-recent'),
+  inboxToggle = $('#inbox-previews');
 const topicRowsState = $('#topics-rows-state');
 const dockLight = $('.background-work .dock-light');
 const replyComet = $('#reply-comet');
@@ -590,8 +592,7 @@ function markDraft(id) {
   if (!button) return;
   const visible = drafts.has(id) && !drafts.get(id).mayHaveSteered;
   button.querySelector('.draft-mark').hidden = !visible;
-  if (visible) button.setAttribute('aria-description', 'Draft');
-  else button.removeAttribute('aria-description');
+  describeInboxRow(button);
 }
 
 function readDevice() {
@@ -1992,6 +1993,210 @@ function renderTopicEmoji(element, emoji, fallback) {
   text(element, emoji || fallback);
   element.classList.toggle('topic-emoji', Boolean(emoji));
 }
+
+const inboxPreference = 'channels.inbox-previews';
+let inboxEnabled = true;
+try {
+  inboxEnabled = localStorage.getItem(inboxPreference) !== 'off';
+} catch {}
+
+const visibleInboxRows = new Set();
+const inboxObserver = new IntersectionObserver(
+  entries => {
+    for (const entry of entries) {
+      if (entry.intersectionRatio > 0) visibleInboxRows.add(entry.target);
+      else visibleInboxRows.delete(entry.target);
+    }
+    scheduleInbox();
+  },
+  {root: topicsPane}
+);
+
+function describeInboxRow(button) {
+  const draft = !button.querySelector('.draft-mark').hidden;
+  const preview = button.querySelector('.topic-preview').textContent;
+  const description = [draft ? 'Draft' : '', preview]
+    .filter(Boolean)
+    .join('. ');
+  if (description) {
+    if (button.getAttribute('aria-description') !== description)
+      button.setAttribute('aria-description', description);
+  } else button.removeAttribute('aria-description');
+}
+
+function paintInboxPreview(button, value = '') {
+  if (button.querySelector('.topic-preview').textContent === value) return;
+  text(button.querySelector('.topic-preview'), value);
+  describeInboxRow(button);
+}
+
+function clearInbox(owner) {
+  owner?.inbox?.clear();
+  for (const button of topicButtons.values()) paintInboxPreview(button);
+}
+
+function paintInboxPreference() {
+  inboxToggle.ariaPressed = String(inboxEnabled);
+  text(
+    inboxToggle.querySelector('span'),
+    inboxEnabled ? 'Previews on' : 'Previews off'
+  );
+  topicRows.toggleAttribute('data-previews-off', !inboxEnabled);
+  if (!inboxEnabled) clearInbox(connection);
+  else scheduleInbox();
+}
+
+inboxToggle.onclick = () => {
+  inboxEnabled = !inboxEnabled;
+  try {
+    if (inboxEnabled) localStorage.removeItem(inboxPreference);
+    else localStorage.setItem(inboxPreference, 'off');
+  } catch {}
+  paintInboxPreference();
+};
+window.addEventListener('storage', event => {
+  if (event.key !== inboxPreference && event.key !== null) return;
+  inboxEnabled = event.newValue !== 'off';
+  paintInboxPreference();
+});
+
+function inboxAllowed(owner) {
+  return (
+    owner &&
+    owner === connection &&
+    phase === 'ready' &&
+    !topicsNote &&
+    navigator.onLine &&
+    inboxEnabled
+  );
+}
+
+function sameInboxActivity(previous, current) {
+  return (
+    current &&
+    !current.running &&
+    previous.historyTarget === current.historyTarget &&
+    previous.activityAt === current.activityAt &&
+    previous.activityEvent === current.activityEvent
+  );
+}
+
+function invalidateInboxTopic(owner, id) {
+  owner?.inbox?.delete(id);
+  const button = topicButtons.get(id);
+  if (button) paintInboxPreview(button);
+}
+
+function scheduleInbox() {
+  const owner = connection;
+  if (
+    !inboxAllowed(owner) ||
+    owner.inboxTimer ||
+    owner.inboxReading ||
+    owner.listing ||
+    document.hidden ||
+    !topicFilter.hidden ||
+    !visibleInboxRows.size
+  )
+    return;
+  owner.inboxTimer = setTimeout(() => {
+    owner.inboxTimer = undefined;
+    void readVisibleInbox(owner);
+  }, 100);
+}
+
+async function readVisibleInbox(owner) {
+  if (
+    !inboxAllowed(owner) ||
+    owner.listing ||
+    document.hidden ||
+    !topicFilter.hidden
+  )
+    return;
+  const bounds = topicsPane.getBoundingClientRect();
+  const top = Math.max(
+    bounds.top,
+    topicListTools.getBoundingClientRect().bottom
+  );
+  const inbox = (owner.inbox ??= new Map());
+  for (const button of visibleInboxRows) {
+    const id = button.dataset.topicId;
+    const topic = topics.get(id);
+    if (
+      !topic?.historyTarget?.startsWith('local-') ||
+      topic.running ||
+      inbox.has(id)
+    )
+      continue;
+    const row = button.getBoundingClientRect();
+    if (
+      !row.width ||
+      !row.height ||
+      row.bottom <= top ||
+      row.top >= bounds.bottom
+    )
+      continue;
+    const entry = {topic};
+    inbox.set(id, entry);
+    owner.inboxReading = true;
+    try {
+      const value = await owner.client.inboxPreview(
+        id,
+        topic.historyTarget,
+        owner.auth.signal
+      );
+      if (
+        inboxAllowed(owner) &&
+        inbox.get(id) === entry &&
+        sameInboxActivity(topic, topics.get(id))
+      ) {
+        entry.value = value;
+        if (!owner.listing) paintInboxPreview(button, value);
+      }
+    } catch {
+      // Only this topic was attempted; the proxy still owns the read slot
+      // until stock answers. Do not retry a terminal refusal.
+    } finally {
+      owner.inboxReading = false;
+      scheduleInbox();
+    }
+    return;
+  }
+}
+
+const inboxWeekday = new Intl.DateTimeFormat(undefined, {weekday: 'short'});
+const inboxDate = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric'
+});
+const inboxAbsolute = new Intl.DateTimeFormat(undefined, {
+  dateStyle: 'medium',
+  timeStyle: 'short'
+});
+function paintInboxTime(element, seconds, now) {
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 8.64e12) {
+    element.hidden = true;
+    return;
+  }
+  const time = seconds * 1000;
+  const minutes = Math.floor((now - time) / 60000);
+  const date = new Date(time);
+  let label;
+  if (minutes === 0) label = 'Now';
+  else if (minutes > 0 && minutes < 60) label = `${minutes}m`;
+  else if (minutes >= 60 && minutes < 1440) label = `${Math.floor(minutes / 60)}h`;
+  else if (minutes >= 1440 && minutes < 10080) label = inboxWeekday.format(date);
+  else label = inboxDate.format(date);
+  text(element, label);
+  const stamp = date.toISOString();
+  if (element.dateTime !== stamp) {
+    element.dateTime = stamp;
+    element.title = inboxAbsolute.format(date);
+  }
+  element.hidden = false;
+}
+paintInboxPreference();
+
 const recentLimit = 10;
 text($('#recent-limit'), `Up to ${recentLimit} from loaded topics`);
 
@@ -2075,15 +2280,21 @@ let unfilteredScroll = 0;
 function renderTopicVisibility(query = '') {
   const showPinned = pinnedToggle.ariaExpanded === 'true' || Boolean(query);
   let hasPins = false;
+  let firstRecent;
   let matches = 0;
   for (const [id, topic] of topics) {
     hasPins ||= topic.pinned;
     const match = !query || topic.name.toLowerCase().includes(query);
-    topicButtons.get(id).parentElement.hidden =
-      !match || (topic.pinned && !showPinned);
+    const row = topicButtons.get(id).parentElement;
+    row.hidden = !match || (topic.pinned && !showPinned);
+    if (!topic.pinned) firstRecent ??= row;
     if (match) matches++;
   }
   pinnedToggle.hidden = !hasPins || Boolean(query);
+  recentHeading.hidden = pinnedToggle.hidden || !firstRecent;
+  if (!recentHeading.hidden && recentHeading.nextElementSibling !== firstRecent)
+    topicRows.insertBefore(recentHeading, firstRecent);
+  scheduleInbox();
   return matches;
 }
 
@@ -2147,6 +2358,7 @@ function setTopicFilter(open, restoreFocus = true) {
     renderTopicFilter();
     topicsPane.scrollTop = unfilteredScroll;
     if (restoreFocus) topicFilterToggle.focus({preventScroll: true});
+    scheduleInbox();
   }
 }
 function applyTopicFilter() {
@@ -2459,11 +2671,15 @@ function renderTopics() {
     : null;
   for (const [id, button] of topicButtons) {
     if (!topics.has(id)) {
+      inboxObserver.unobserve(button);
+      visibleInboxRows.delete(button);
+      connection?.inbox?.delete(id);
       button.parentElement.remove();
       topicButtons.delete(id);
     }
   }
   let cursor = topicRows.firstElementChild;
+  const now = Date.now();
   for (const [id, topic] of topics) {
     let button = topicButtons.get(id);
     if (!button) {
@@ -2472,10 +2688,17 @@ function renderTopics() {
       button.dataset.topicId = id;
       button.onclick = () => visit(id);
       topicButtons.set(id, button);
+      inboxObserver.observe(button);
     }
     text(button.querySelector('.topic-name'), topic.name);
     markDraft(id);
     renderTopicEmoji(button.querySelector('.topic-glyph'), topic.emoji, '#');
+    paintInboxTime(button.querySelector('.topic-time'), topic.activityAt, now);
+    const entry = connection?.inbox?.get(id);
+    if (entry && !sameInboxActivity(entry.topic, topic))
+      invalidateInboxTopic(connection, id);
+    else
+      paintInboxPreview(button, inboxAllowed(connection) ? entry?.value : '');
     const source = button.querySelector('.name-source');
     const label =
       topic.nameSource === 'fallback'
@@ -2499,6 +2722,7 @@ function renderTopics() {
     if (unread)
       text(badge.querySelector('.sr'), count ? `${count} unread` : 'Unread');
     const row = button.parentElement;
+    if (cursor === recentHeading) cursor = cursor.nextElementSibling;
     if (row === cursor) cursor = cursor.nextElementSibling;
     else topicRows.insertBefore(row, cursor);
   }
@@ -2518,6 +2742,7 @@ function renderTopics() {
   updateCurrentRow();
   if (!topicSettings.hidden) syncTopicFields();
   controls();
+  scheduleInbox();
 }
 let switchingTopic = false;
 function setTopicSwitch(active) {
@@ -2565,7 +2790,7 @@ app.addEventListener('focusin', event => {
 });
 
 function visibleTopicRow(row, direction) {
-  while (row?.hidden) row = row[direction];
+  while (row && (row.hidden || row === recentHeading)) row = row[direction];
   return row;
 }
 
@@ -3146,6 +3371,7 @@ async function loadTopicList(owner) {
         return;
       }
       topicsNote = 'Could not refresh Topics. The list may be out of date.';
+      clearInbox(owner);
       owner.topicJobsVerified = false;
       updateRecentMessages();
       for (const button of topicButtons.values())
@@ -3154,6 +3380,7 @@ async function loadTopicList(owner) {
     }
   } finally {
     owner.listing = undefined;
+    if (connection === owner) scheduleInbox();
     scheduleHistory(owner);
   }
 }
@@ -4419,6 +4646,8 @@ function closeConnection() {
   cancelAttachmentWork();
   const owner = connection;
   connection = null;
+  clearTimeout(owner?.inboxTimer);
+  clearInbox(owner);
   owner?.reading?.abort();
   if (current) {
     clearTimeout(current.historyCheck);
@@ -4599,6 +4828,7 @@ async function connect(manual = false) {
       const active = new HermesClient({
         onChange(id, readAck = false, target, deleted = false) {
           if (connection?.client !== active) return;
+          if (!readAck) invalidateInboxTopic(connection, id);
           if (
             !readAck &&
             connection.searchable.delete(cachedTopicHistory(cacheScope, id))

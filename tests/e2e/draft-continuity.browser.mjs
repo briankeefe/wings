@@ -363,7 +363,7 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await peer.close();
   if (phone) await page.locator('#topics-back').click();
   const row = button(page, a);
-  assert.equal(await row.getAttribute('aria-description'), 'Draft');
+  assert.match(await row.getAttribute('aria-description'), /^Draft(?:\.|$)/);
   assert.ok(await row.getByText('Draft', {exact: true}).isVisible());
   assert.doesNotMatch(await row.innerText(), /Planning line/);
   await screenshot('draft-marker');

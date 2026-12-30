@@ -210,7 +210,7 @@ await run('keyboard', async ({page}) => {
 
     const back = button(page, 'Back to Topics');
     const list = page.getByRole('navigation', {name: 'Topics'});
-    const heading = list.getByRole('heading', {name: 'Topics'});
+    const heading = list.getByRole('heading', {name: 'Inbox'});
     const row = button(page, 'Research notes 12');
     const scrollTop = () => list.evaluate(el => el.scrollTop);
     const returnedByPointer = async topic => {
@@ -228,6 +228,8 @@ await run('keyboard', async ({page}) => {
     assert.equal(await outlined(back), true);
     await back.tap();
     await returnedByPointer(middle);
+    await press('Tab');
+    assert.equal(await focused(button(page, 'Inbox previews')), true);
     await press('Tab');
     assert.equal(await focused(first), true);
     assert.equal(await outlined(first), true);
@@ -310,6 +312,7 @@ await run('keyboard', async ({page}) => {
 
   await gear.focus();
   for (const [key, target] of [
+    ['Tab', button(page, 'Inbox previews')],
     ['Tab', first],
     ['Tab', middle],
     ['Shift+Tab', first],
@@ -403,6 +406,8 @@ await run('keyboard', async ({page}) => {
     false,
     'Escape dismisses App settings'
   );
+  await press('Tab');
+  assert.equal(await focused(button(page, 'Inbox previews')), true);
   await press('Tab');
   await press('ArrowDown');
   await press('Enter');

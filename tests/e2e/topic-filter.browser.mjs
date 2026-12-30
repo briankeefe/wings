@@ -156,7 +156,7 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   await draft(page).fill('Draft in Research notes 23');
   await goBack();
   if (phone) {
-    const heading = list.getByRole('heading', {name: 'Topics'});
+    const heading = list.getByRole('heading', {name: 'Inbox'});
     assert.equal(await focused(heading), true);
   }
   await activate(other);
