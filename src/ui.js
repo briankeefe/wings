@@ -2143,7 +2143,7 @@ async function readVisibleInbox(owner) {
       const value = await owner.client.inboxPreview(
         id,
         topic.historyTarget,
-        AbortSignal.any([owner.auth.signal, AbortSignal.timeout(6000)])
+        owner.auth.signal
       );
       if (
         inboxAllowed(owner) &&
@@ -2154,7 +2154,8 @@ async function readVisibleInbox(owner) {
         if (!owner.listing) paintInboxPreview(button, value);
       }
     } catch {
-      // No retries or fallback to old copy on an unchanged listing.
+      // Only this topic was attempted; the proxy still owns the read slot
+      // until stock answers. Do not retry a terminal refusal.
     } finally {
       owner.inboxReading = false;
       scheduleInbox();

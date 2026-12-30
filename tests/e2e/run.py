@@ -418,7 +418,11 @@ for path, colors in zip(sys.argv[1:], (
                         )
                         return
                 elif 'Steering late turn' in last_user:
-                    reply = 'The original reply finished.'
+                    reply = (
+                        '**Build finished.** Checked file_name, 2 * 3 and ~5.'
+                        if suite == 'inbox'
+                        else 'The original reply finished.'
+                    )
                 elif 'Late steering guidance' in last_user:
                     reply = 'Stock Hermes ran a follow-up.'
                 elif suite == 'topic-instructions' and any(

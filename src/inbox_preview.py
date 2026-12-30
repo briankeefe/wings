@@ -12,13 +12,18 @@ _CRON_ENVELOPE = re.compile(
 )
 _PRIVATE = re.compile(
     r'\b(?:MEDIA|file|data|https?):|::preview\b|@(?:file|image):|\[\[|\[SILENT\]'
-    r'|(?:^|\s)(?:[/~]|[a-z]:\\)\S|[<>`{}\[\]\\|]',
+    r'|(?:^|\s)(?:/|[a-z]:\\)\S|(?:^|\s)~[\w.-]*/|[<>`{}\[\]\\|]',
     re.IGNORECASE,
 )
 _INTERNAL = re.compile(
     r'\[?(?:System note:|Topic instructions:|Cronjob Response:|\(job_id:'
     r'|To stop or manage this job,|Planning state preserved|ASYNC DELEGATION|OUT-OF-BAND)',
     re.IGNORECASE,
+)
+_EMPHASIS = re.compile(
+    r'(?<![\w*_~])(?P<mark>\*{1,3}|_{1,3}|~~)(?![\s*_~])'
+    r'(?P<prose>(?:[^*_~]|(?<=\w)_(?=\w)|(?<=\s)[*~](?=\s))+?)'
+    r'(?<!\s)(?P=mark)(?![\w*_~])'
 )
 
 
@@ -74,13 +79,13 @@ def excerpt(rows):
             ):
                 return ''
             line = re.sub(r'^\s*(?:#{1,6}|[-+*]|\d+[.)])\s+', '', line)
-            line = re.sub(r'[~*_]+', '', ' '.join(line.split()))
+            line = _EMPHASIS.sub(r'\g<prose>', ' '.join(line.split()))
             line = ''.join(
                 char
                 for char in line
                 if unicodedata.category(char) not in ('Cc', 'Cf', 'Cs')
             )
-            if _INTERNAL.match(line):
+            if _INTERNAL.match(line) or _PRIVATE.search(line):
                 return ''
             if any(char.isalnum() for char in line):
                 return line if len(line) <= 140 else line[:139].rstrip() + '…'

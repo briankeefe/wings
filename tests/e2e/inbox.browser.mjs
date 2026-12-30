@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process';
 import {readFile, rename, writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {dirname, join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {
   button,
   draft,
@@ -35,6 +36,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   const refused = new Map();
   let wire;
   let lists = 0;
+  let listed;
   await page.routeWebSocket('**/api/ws?*', browser => {
     wire = browser.connectToServer();
     const stock = wire;
@@ -45,7 +47,10 @@ await run('inbox', async ({context, page, screenshot}) => {
     });
     stock.onMessage(raw => {
       const frame = JSON.parse(raw);
-      if (frame.result?.topics) lists++;
+      if (frame.result?.topics) {
+        listed = frame.result.topics;
+        lists++;
+      }
       if (typeof frame.id === 'string' && frame.id.startsWith('fixture:'))
         refused.set(frame.id, frame.error?.data?.reason);
       else browser.send(raw);
@@ -109,6 +114,8 @@ await run('inbox', async ({context, page, screenshot}) => {
       inline_images: false
     }
   });
+  const heldSocket = wire;
+  const heldSince = performance.now();
   assert.equal(previewRequests().length, 1);
   assert.equal(await excerpt(1).textContent(), '');
   assert.equal(await preference.getAttribute('aria-pressed'), 'true');
@@ -124,6 +131,16 @@ await run('inbox', async ({context, page, screenshot}) => {
     () => lists > beforeList,
     'Listing still completes while preview is held'
   );
+  // This must outlast both old deadlines while real stock's answer is parked.
+  await delay(6500);
+  const heldMs = Math.round(performance.now() - heldSince);
+  assert.equal(wire, heldSocket, 'A slow preview must not replace the socket');
+  assert.equal(
+    previewRequests().length,
+    1,
+    'No other preview queues behind it'
+  );
+  assert.equal(await excerpt(1).textContent(), '');
   await writeFile(fault, '');
   await matches(1, 'Three options made the shortlist.');
   await matches(2, 'Tray 2: Letter, not A4.');
@@ -133,6 +150,9 @@ await run('inbox', async ({context, page, screenshot}) => {
   await matches(7, 'Review tacit, laconic, and equivocal.');
   await matches(8, '08:42 train: no transfer.');
   await matches(9, 'Restore drill is the last step.');
+  assert.equal(wire, heldSocket, 'Excerpts recover on the original socket');
+  const ids = previewRequests().map(frame => frame.params.session_id);
+  assert.equal(new Set(ids).size, ids.length, 'No preview retries on recovery');
   assert.equal(await unread(4).isVisible(), true);
   assert.match(await row(4).ariaSnapshot(), /1 unread/);
   assert.equal(
@@ -286,6 +306,18 @@ await run('inbox', async ({context, page, screenshot}) => {
     'No empty headings after the last pin is removed'
   );
   await row(1).locator('.draft-mark').waitFor();
+  await matches(1, 'Three options made the shortlist.');
+  assert.equal(
+    await row(1)
+      .locator('.draft-mark')
+      .evaluate(
+        el =>
+          el.getBoundingClientRect().height <=
+          Math.ceil(parseFloat(getComputedStyle(el).lineHeight))
+      ),
+    true,
+    'Draft stays on one line beside its excerpt'
+  );
   assert.doesNotMatch(await nav.innerHTML(), /private-unsent-draft/);
 
   if (phone) await page.setViewportSize({width: 320, height: 615});
@@ -357,6 +389,91 @@ await run('inbox', async ({context, page, screenshot}) => {
     {session_id: topic(4), target: session(4)},
     'binding_changed'
   );
+
+  const modelGate = async path => {
+    const response = await fetch(`${process.env.CHANNELS_TEST_MODEL}/${path}`, {
+      method: 'POST'
+    });
+    assert.equal(response.status, 204);
+  };
+  const firstRecent = () =>
+    nav.locator('#topic-rows button').first().getAttribute('data-topic-id');
+  const lastListing = number =>
+    listed.find(row => row.session_id === topic(number));
+  await row(3).click();
+  await status(page, 'Ready');
+  await draft(page).fill('Steering late turn');
+  await button(page, 'Send').click();
+  await modelGate('wait-late');
+  if (phone) await button(page, 'Back to Topics').click();
+  await row(6).click();
+  await status(page, 'Ready');
+  await draft(page).fill('Submit a later Inbox topic');
+  await button(page, 'Send').click();
+  await page
+    .locator('#thread')
+    .getByText('Fixture reply', {exact: true})
+    .waitFor();
+  if (phone) await button(page, 'Back to Topics').click();
+  await eventually(
+    async () => (await firstRecent()) === topic(6),
+    'Later submission leads while Build is running'
+  );
+  await modelGate('release');
+  await eventually(
+    async () => (await firstRecent()) === topic(3),
+    'Older submission moves up when its regular reply arrives'
+  );
+  await matches(3, 'Build finished. Checked file_name, 2 * 3 and ~5.');
+  const {
+    activity_at: completedAt,
+    activity_event: event,
+    last_active_at: submittedAt
+  } = lastListing(3);
+  const {activity_at: otherActivityAt, last_active_at: otherSubmittedAt} =
+    lastListing(6);
+  assert.ok(
+    submittedAt < otherSubmittedAt,
+    'Cache freshness still reflects submission order'
+  );
+  assert.ok(
+    completedAt > otherActivityAt,
+    'Displayed activity reflects completion order'
+  );
+  assert.match(event, /^reply:\d+$/);
+  assert.equal(await time(3).textContent(), 'Now');
+  await unread(3).waitFor();
+  await screenshot('reply-activity');
+  await row(3).click();
+  await status(page, 'Ready');
+  if (phone) await button(page, 'Back to Topics').click();
+  await eventually(
+    () =>
+      lastListing(3).unread_count === 0 &&
+      request.some(
+        frame =>
+          frame.method === 'topic.read' &&
+          frame.params.session_id === topic(3) &&
+          frame.params.event === event
+      ),
+    'Stock acknowledged the exact Inbox reply'
+  );
+  assert.equal(lastListing(3).activity_at, completedAt);
+  assert.equal(lastListing(3).activity_event, event);
+  assert.equal(
+    await firstRecent(),
+    topic(3),
+    'Acknowledging does not move the topic down'
+  );
+  if (phone)
+    await page.waitForFunction(
+      () =>
+        document.querySelector('#app[data-page="topics"]') &&
+        !document.documentElement.matches(
+          ':active-view-transition-type(chat-return)'
+        )
+    );
+  await screenshot('activity-acknowledged');
   await page.locator('#app-gear').click();
   await button(page, 'Sign out').click();
   await eventually(
@@ -367,8 +484,20 @@ await run('inbox', async ({context, page, screenshot}) => {
   return {
     viewport,
     rail: phone ? null : 220,
+    heldMs,
+    delayedReply: {
+      submittedAt,
+      completedAt,
+      otherSubmittedAt,
+      otherActivityAt,
+      event,
+      unreadAfterRead: lastListing(3).unread_count
+    },
     checked: [
       'cold cron and replies',
+      'single stock preview held past both former deadlines; same-socket recovery',
+      'delayed regular reply order and exact receipt without changing freshness',
+      'literal prose next to matched emphasis',
       'privacy and reload',
       'new projected event',
       'binding refusals',

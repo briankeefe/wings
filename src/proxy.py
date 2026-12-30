@@ -1563,8 +1563,9 @@ class ChannelSocket:
                     if changed:
                         await self.topics.changed(changed)
             elif self.preview_pending and frame.get('id') == self.preview_id:
-                self.preview_pending.set_result(frame)
-                self.preview_pending = None
+                pending, self.preview_pending = self.preview_pending, None
+                if not pending.done():
+                    pending.set_result(frame)
             elif (
                 self.pending
                 and not self.pending.done()
@@ -2362,12 +2363,10 @@ class ChannelSocket:
                 },
             }
         )
-        try:
-            frame = await asyncio.wait_for(asyncio.shield(pending), 4)
-        except TimeoutError:
-            # Do not admit another stock read until this one returns or the
-            # socket closes, even though the browser no longer needs it.
-            raise Refusal('preview_unavailable') from None
+        # Keep this optional request parked in its own lane until stock
+        # retires it. An early timeout would only release the browser, not
+        # the stock slot, and succeeding rows would be falsely refused.
+        frame = await pending
         if self.profile != self.topics.profile:
             raise Refusal('profile_mismatch')
         if root not in self.listed or self.topics.current(root) != target:

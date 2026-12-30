@@ -681,10 +681,15 @@ export class HermesClient {
     }
     const id = incidentId() ?? String(++link.id);
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reportIncident('rpc-timeout', method, id);
-        this.#drop(link, new Error(`Hermes ${method} timed out.`));
-      }, TIMEOUT);
+      // An optional Inbox read owns only its read slot. It must not time out
+      // the authenticated socket or cause a second read behind the first.
+      const timeout =
+        method === 'topic.preview'
+          ? undefined
+          : setTimeout(() => {
+              reportIncident('rpc-timeout', method, id);
+              this.#drop(link, new Error(`Hermes ${method} timed out.`));
+            }, TIMEOUT);
       const cleanup = () => {
         clearTimeout(timeout);
         signal?.removeEventListener('abort', abort);
@@ -878,7 +883,7 @@ export class HermesClient {
       .sort(
         (a, b) =>
           b.pinned - a.pinned ||
-          b.recent - a.recent ||
+          b.activityAt - a.activityAt ||
           byName.compare(a.name, b.name) ||
           a.id.localeCompare(b.id)
       );

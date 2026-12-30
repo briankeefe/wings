@@ -173,6 +173,10 @@ Wings, the browser history cache, or diagnostics. The only new device preference
 is whether to show Inbox previews; offline consent and notification previews are
 separate.
 
+An outstanding stock read occupies only its Inbox slot until it returns or
+the authenticated socket closes. It cannot block foreground RPCs or cause
+Inbox to queue more reads while stock is still working.
+
 The existing listing and exact activity metadata invalidate an excerpt when its
 binding, reply state or activity changes. The Matrix index supplies activity
 that Wings did not observe on a mounted connection, including scheduled results.
