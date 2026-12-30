@@ -136,6 +136,10 @@ validation, and restores the draft if validation fails. It also checks offline
 Send, proven self-initialization, and recovery with held or lost
 acknowledgement and stale history. It reloads before and after stock admission,
 checks tab isolation and attachment omission, and counts actual Send frames.
+The same suite holds the actual submission before forwarding it to stock and
+checks that a newer identical draft survives the acknowledgement and history.
+`active-steering` checks the equivalent editor handoff for Steer, including
+separate recovery after a lost acknowledgement and no automatic retry.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and control when the real metadata projection is published. A verified reply seen before publication must not flash an unread badge after a follow-up or topic switch. A reply first rendered offscreen, in Search or Files, or behind a menu stays unread until revealed. Neither prefetch nor repeated projection should mark or count an event twice.
 

@@ -89,12 +89,18 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const attempts = [];
   let fault;
   let refuse, releaseAck, readGate;
+  let holdInitialize, releaseSubmit;
   const holdRead = (method, sessionId) => (readGate = {method, sessionId});
   await page.routeWebSocket('**/api/ws?*', browser => {
     const stock = browser.connectToServer();
     const pending = new Map();
     browser.onMessage(raw => {
       const frame = JSON.parse(raw);
+      if (holdInitialize && frame.method === 'topic.initialize') {
+        holdInitialize(() => stock.send(raw));
+        holdInitialize = undefined;
+        return;
+      }
       if (
         readGate &&
         readGate.method === frame.method &&
@@ -132,6 +138,10 @@ await run('accepted-history', async ({context, page, screenshot}) => {
           return;
         }
         pending.set(frame.id, attempt);
+        if (fault?.holdSubmit) {
+          releaseSubmit = () => stock.send(raw);
+          return;
+        }
       }
       stock.send(raw);
     });
@@ -235,19 +245,39 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   });
 
   async function submit(title, text, {dropAck, holdAck, nextDraft} = {}) {
-    fault = {mode: 'hide', dropAck, holdAck, filtered: 0};
+    fault = {
+      mode: 'hide',
+      dropAck,
+      holdAck,
+      holdSubmit: Boolean(nextDraft),
+      filtered: 0
+    };
     await createTopic(page, title);
     const initialization =
       nextDraft && holdRead('topic.initialize', page.url().split('/').at(-1));
     await draft(page).fill(text);
     await send.click();
+    assert.equal(
+      await draft(page).inputValue(),
+      '',
+      'Send immediately clears the field'
+    );
     if (initialization) {
       await eventually(
         () => initialization.release,
         'Stock initialized while its reply is held'
       );
+      assert.equal(await user.count(), 0);
+      await screenshot('send-cleared-before-stock');
       await draft(page).fill(nextDraft);
       initialization.release();
+      const forward = await eventually(
+        () => releaseSubmit,
+        'The actual prompt.submit is held before forwarding to stock'
+      );
+      assert.equal(await draft(page).inputValue(), nextDraft);
+      forward();
+      releaseSubmit = undefined;
     }
     const attempt = await eventually(
       () => attempts.find(entry => entry.fault === fault && entry.admission),
@@ -293,14 +323,14 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     await status(page, 'Ready');
   }
 
-  const delayed = await submit(
-    'Accepted delayed history',
-    'Accepted turn with delayed history',
-    {holdAck: true, nextDraft: 'Do not replay this next draft'}
-  );
+  const repeatedText = 'Accepted turn with delayed history';
+  const delayed = await submit('Accepted delayed history', repeatedText, {
+    holdAck: true,
+    nextDraft: repeatedText
+  });
   const delayedBookmark = page.url();
   assert.ok(releaseAck, 'A real Hermes acknowledgement is held');
-  assert.equal(await draft(page).inputValue(), 'Do not replay this next draft');
+  assert.equal(await draft(page).inputValue(), repeatedText);
   assert.equal(
     await draft(page).evaluate(element => element === document.activeElement),
     true
@@ -357,7 +387,7 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     false
   );
   assert.equal(await notice.textContent(), '');
-  assert.equal(await draft(page).inputValue(), 'Do not replay this next draft');
+  assert.equal(await draft(page).inputValue(), repeatedText);
   assert.equal(await send.isEnabled(), true);
   assert.equal(attempts.length, 1);
   assert.deepEqual(
@@ -564,9 +594,42 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   await reconnect();
   assert.equal(await draft(page).inputValue(), nextDraft);
   assert.equal(await attempts.length, beforeRefresh + 1);
+
+  // Leave the topic before stock initializes the first Send's binding.
+  await createTopic(page, 'Switch during first Send');
+  const firstBookmark = page.url();
+  const prior = attempts.length;
+  const initializing = new Promise(resolve => {
+    holdInitialize = resolve;
+  });
+  const firstText = 'First Send while switching';
+  await draft(page).fill(firstText);
+  await send.click();
+  const initialize = await initializing;
+  await draft(page).fill(firstText);
+  await page.goto(delayedBookmark);
+  await status(page, 'Ready');
+  assert.equal(await draft(page).inputValue(), nextDraft);
+  initialize();
+  const first = await eventually(
+    () => attempts.slice(prior).find(entry => entry.admission),
+    'Stock admitted the first Send while a different topic was open'
+  );
+  const switched = await evidence(first);
+  assert.equal(await draft(page).inputValue(), nextDraft);
+  await page.goto(firstBookmark);
+  await user.getByText(firstText, {exact: true}).waitFor();
+  await status(page, 'Ready');
+  assert.equal(await draft(page).inputValue(), firstText);
+  assert.ok(
+    await send.isEnabled(),
+    'A newer first-context draft is ready to send'
+  );
+  assert.equal(attempts.length, prior + 1);
   return {
     delayed: delayedProof,
     uncertain: uncertainProof,
+    switched,
     submittedFrames: attempts.length
   };
 });

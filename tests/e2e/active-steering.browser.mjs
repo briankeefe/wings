@@ -205,13 +205,10 @@ await run('active-steering', async ({context, page, screenshot}) => {
     assert.equal(steers.length, 2, 'Return cannot issue new guidance');
     await steer.tap();
   }
-  await eventually(
-    async () => (await message.inputValue()) === '',
-    'Confirmed steering clears the draft'
-  );
-  assert.equal(replies.at(-1), 'queued');
   const guidance = user.getByText('Change the tool turn answer', {exact: true});
   await guidance.waitFor();
+  assert.equal(await message.inputValue(), '');
+  assert.equal(replies.at(-1), 'queued');
   assert.deepEqual(await page.locator('#thread article').allTextContents(), [
     'Steering tool turn',
     'Change the tool turn answer'
@@ -408,25 +405,17 @@ await run('active-steering', async ({context, page, screenshot}) => {
   };
   await startLate('Late steering guidance, confirmed');
   await steer.click();
-  await eventually(
-    async () => (await message.inputValue()) === '',
-    'Confirmed late steering clears the draft'
-  );
-  assert.equal(replies.at(-1), 'queued');
-  assert.equal(await notice.textContent(), '');
+  assert.equal(await message.inputValue(), '');
   const late = user.getByText('Late steering guidance, confirmed', {
     exact: true
   });
-  assert.equal(await late.count(), 1);
+  await late.waitFor();
+  assert.equal(replies.at(-1), 'queued');
+  assert.equal(await notice.textContent(), '');
   await message.fill('Late steering guidance, confirmed');
   await steer.click();
   await eventually(
-    async () => (await message.inputValue()) === '',
-    'The second confirmed steer clears the draft'
-  );
-  assert.equal(
-    await late.count(),
-    2,
+    async () => (await late.count()) === 2,
     'Two deliberate identical steers each appear live'
   );
   holdIdle = true;
@@ -498,7 +487,11 @@ await run('active-steering', async ({context, page, screenshot}) => {
     'Lost acknowledgment is explicit after reconnect'
   );
   const preservedDraft = await message.inputValue();
-  assert.equal(preservedDraft, 'Late steering guidance');
+  assert.equal(
+    preservedDraft,
+    '',
+    'An unconfirmed steer is not an editable draft'
+  );
   assert.deepEqual(
     (await assistant.locator('.reply-copy').allTextContents()).map(text =>
       text.trim()
@@ -518,12 +511,46 @@ await run('active-steering', async ({context, page, screenshot}) => {
   );
   assert.equal(await steer.isVisible(), false);
   await screenshot('steer-unconfirmed');
+  const recover = button(page, 'Recover unconfirmed guidance');
+  await recover.waitFor();
+  await message.fill('Separate draft after lost acknowledgement');
+  assert.ok(await recover.isDisabled());
+  await page.reload();
+  await status(page, 'Ready');
+  assert.equal(
+    await message.inputValue(),
+    'Separate draft after lost acknowledgement'
+  );
+  assert.ok(await recover.isDisabled());
+  await message.fill('');
+  await recover.click();
+  assert.equal(await message.inputValue(), 'Late steering guidance');
+  assert.equal(steers.length, 6, 'Explicit recovery only restores the text');
+  await message.fill('');
   await startLate('Late steering guidance, transcript first');
   fault = 'hold';
   await steer.click();
   await eventually(
     () => resumeAcknowledgement,
     'Stock acknowledged before releasing the RPC response'
+  );
+  assert.equal(
+    await message.inputValue(),
+    '',
+    'Steer clears before acknowledgement'
+  );
+  await message.fill('Late steering guidance, transcript first');
+  const nextFile = await attachmentPicker(page);
+  await nextFile.setFiles({
+    name: 'next-draft.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('A separate attachment')
+  });
+  const nextAttachment = button(page, 'Remove next-draft.txt');
+  await nextAttachment.waitFor();
+  assert.ok(
+    await page.locator('#send').isDisabled(),
+    'A new draft cannot repeat an in-flight steer'
   );
   await release('release');
   const transcriptFirst = user.getByText(
@@ -533,8 +560,16 @@ await run('active-steering', async ({context, page, screenshot}) => {
   await transcriptFirst.waitFor();
   resumeAcknowledgement();
   await eventually(
-    async () => (await message.inputValue()) === '',
-    'Delayed acknowledgement clears the draft'
+    () => send.isEnabled(),
+    'The delayed acknowledgement settled'
+  );
+  assert.equal(
+    await message.inputValue(),
+    'Late steering guidance, transcript first'
+  );
+  assert.ok(
+    await nextAttachment.isVisible(),
+    'Acknowledgement leaves the newer attachment'
   );
   assert.equal(
     await transcriptFirst.count(),

@@ -517,15 +517,23 @@ function text(element, value) {
 function operationKey(id) {
   return JSON.stringify([account, id]);
 }
+
+// Stock steering has no submission receipt. Only ordinary sends use the
+// optimistic timeline and exact history reconciliation.
+const pendingSend = entry => !entry.steer && entry.state !== 'failed';
+
 function marker(id) {
   for (const entry of outbox.values())
-    if (entry.id === id && entry.state !== 'failed' && !entry.savedRow)
-      return entry;
+    if (entry.id === id && pendingSend(entry) && !entry.savedRow) return entry;
 }
 
-function unsent(id) {
+function recoverableDraft(id) {
   for (const entry of outbox.values())
-    if (entry.id === id && entry.state === 'failed') return entry;
+    if (
+      entry.id === id &&
+      (entry.state === 'failed' || entry.state === 'unconfirmed')
+    )
+      return entry;
 }
 
 function removeDelivery(entry) {
@@ -536,7 +544,7 @@ function removeDelivery(entry) {
   saveTabDrafts();
 }
 
-function restoreUnsent(entry) {
+function restoreSubmittedDraft(entry) {
   const {id, composition, submissionId} = entry;
   outbox.delete(submissionId);
   if (
@@ -549,15 +557,18 @@ function restoreUnsent(entry) {
     rememberDraft(id, composition);
     showDraft(id);
   }
-  saveTabDrafts();
 }
 
 function failDelivery(entry) {
   if (entry.voice) return removeDelivery(entry);
   if (outbox.get(entry.submissionId) !== entry) return;
   entry.state = 'failed';
-  if (drafts.has(entry.id)) saveTabDrafts();
-  else restoreUnsent(entry);
+  if (
+    !drafts.has(entry.id) &&
+    !(current?.id === entry.id && (pickerOwner || photoConversion))
+  )
+    restoreSubmittedDraft(entry);
+  saveTabDrafts();
 }
 
 function draftFlags({omitted, reply, images, sendOnly}) {
@@ -591,7 +602,7 @@ function releaseDraft(composition) {
 function markDraft(id) {
   const button = topicButtons.get(id);
   if (!button) return;
-  const visible = drafts.has(id) && !drafts.get(id).mayHaveSteered;
+  const visible = drafts.has(id);
   button.querySelector('.draft-mark').hidden = !visible;
   describeInboxRow(button);
 }
@@ -673,9 +684,7 @@ function saveDeviceDraft(id, deleting = false) {
   if (!deviceGeneration || (!deleting && tabOnlyTopics.has(id))) return;
   const composition = drafts.get(id);
   const keep =
-    composition?.value &&
-    !composition.mayHaveSteered &&
-    composition.value.length <= tabDraftTextLimit;
+    composition?.value && composition.value.length <= tabDraftTextLimit;
   const row = keep && [
     id,
     composition.fence,
@@ -699,9 +708,7 @@ function saveDeviceDraft(id, deleting = false) {
       else draftVersions.delete(id);
     }
     if (composition && drafts.get(id) === composition) {
-      const error =
-        !saved ||
-        Boolean(composition.value && !keep && !composition.mayHaveSteered);
+      const error = !saved || Boolean(composition.value && !keep);
       if (Boolean(composition.deviceError) !== error) {
         composition.deviceError = error;
         if (current?.id === id) controls();
@@ -973,7 +980,7 @@ function saveTabDrafts(leaving = false) {
       id,
       fence,
       submissionId,
-      state,
+      entry.steer && state !== 'failed' ? 'steer' : state,
       admission,
       time,
       draftFlags(composition)
@@ -998,13 +1005,8 @@ function saveTabDrafts(leaving = false) {
     for (const id of pendingDraftWrites.keys())
       if (!drafts.has(id)) active.push([id]);
   for (const [id, composition] of active.reverse()) {
-    const {value = '', fence, mayHaveSteered} = composition ?? {};
-    if (
-      (composition && !fence) ||
-      value.length > tabDraftTextLimit ||
-      mayHaveSteered
-    )
-      continue;
+    const {value = '', fence} = composition ?? {};
+    if ((composition && !fence) || value.length > tabDraftTextLimit) continue;
     // Only journal an interrupted device edit or clear on teardown. Never
     // leave a second editable copy of a successfully saved device draft.
     const pending = leaving && pendingDraftWrites.has(id);
@@ -1099,12 +1101,16 @@ function loadTabDrafts() {
       if (!Array.isArray(entry)) continue;
       const [id, fence, submissionId, status, admission, time, flags, value] =
         entry;
+      const steer = status === 'steer';
       if (
         !topics.has(id) ||
-        (topics.get(id).historyTarget !== fence && status !== 'failed') ||
+        (topics.get(id).historyTarget !== fence &&
+          status !== 'failed' &&
+          !steer) ||
         !bindingPattern.test(fence) ||
         !submissionPattern.test(submissionId) ||
-        !['prepared', 'attempted', 'accepted', 'failed'].includes(status) ||
+        (!steer &&
+          !['prepared', 'attempted', 'accepted', 'failed'].includes(status)) ||
         (admission !== null && !submissionPattern.test(admission)) ||
         !Number.isSafeInteger(time) ||
         time > Date.now() ||
@@ -1122,9 +1128,14 @@ function loadTabDrafts() {
         admission,
         time,
         composition,
+        steer,
         // An opener can copy sessionStorage while the original tab is still
         // sending. Only a completed pagehide or explicit refusal proves unsent.
-        state: status === 'prepared' ? 'attempted' : status,
+        state: steer
+          ? 'unconfirmed'
+          : status === 'prepared'
+            ? 'attempted'
+            : status,
         checks: 0,
         textUnavailable: value === null
       };
@@ -1134,8 +1145,7 @@ function loadTabDrafts() {
         !delivery.textUnavailable &&
         !drafts.has(id)
       ) {
-        outbox.delete(submissionId);
-        if (composition.value || omitted) rememberDraft(id, composition);
+        restoreSubmittedDraft(delivery);
         notices.set(operationKey(id), 'Not sent. Your draft is intact.');
       }
     }
@@ -1201,13 +1211,14 @@ function clearDraft(id, deleting = false) {
 
 function discardTopicDrafts(id, confirmed = true) {
   clearDraft(id, confirmed);
-  discardTopicDeliveries(id);
+  discardTopicDeliveries(id, {deleting: true});
 }
 
-function discardTopicDeliveries(id, except, keepPreparing = false) {
+function discardTopicDeliveries(id, {except, keepPreparing, deleting} = {}) {
   for (const entry of outbox.values())
     if (
       entry.id === id &&
+      (deleting || !entry.steer) &&
       entry.fence !== except &&
       !(keepPreparing && entry.state === 'prepared')
     )
@@ -1653,7 +1664,7 @@ function controls() {
   voiceChoices.hidden = !choosingVoice;
   voiceControls.hidden = !voiceSession;
   draft.disabled = !editingFence(topic);
-  draft.readOnly = op === 'steer' || inVoice;
+  draft.readOnly = inVoice;
   addImage.disabled = !attachmentFence();
   if (addImage.disabled) attachmentOptions.hidePopover();
   if (pickerOwner && !ownsAttachmentContext(pickerOwner))
@@ -1692,6 +1703,7 @@ function controls() {
     !composition ||
     staleDraft ||
     Boolean(omitted) ||
+    outbox.size >= outboxLimit ||
     (steering
       ? !active ||
         Boolean(op) ||
@@ -1703,7 +1715,6 @@ function controls() {
       : !canSend ||
         busy ||
         Boolean(delivery) ||
-        outbox.size >= outboxLimit ||
         images.some(item => item.invalid) ||
         (!draft.value.trim() && (reply || !images.length)));
   review.hidden = inVoice || !confirmed || !(staleDraft || omitted);
@@ -1718,7 +1729,7 @@ function controls() {
     Boolean(photoConversion) ||
     !confirmed ||
     !offlineNote ||
-    Boolean(composition || delivery || unsent(topic.id));
+    Boolean(composition || delivery || recoverableDraft(topic.id));
   stop.hidden = !running;
   search.disabled = files.disabled =
     !topic?.snapshot || topic.snapshot.partial || topic.notification !== undefined;
@@ -1901,7 +1912,8 @@ function controls() {
       ? 'Hermes accepted the message, but it isn’t in history yet.'
       : 'Delivery wasn’t confirmed.'
     : '';
-  const failed = topic && unsent(topic.id);
+  const earlierDraft = topic && recoverableDraft(topic.id);
+  const uncertainSteer = earlierDraft?.state === 'unconfirmed';
   text(
     $('#notice'),
     [
@@ -1920,10 +1932,16 @@ function controls() {
         'This send can only be recovered in this open tab.',
       delivery?.composition.omitted &&
         `${omittedDraftParts[delivery.composition.omitted]} not restored.`,
-      failed?.textUnavailable &&
-        'An earlier message was not sent. Its text wasn’t saved on this device.',
-      failed && !failed.textUnavailable && composition
-        ? 'Send or clear the current draft to recover the earlier draft.'
+      uncertainSteer &&
+        'Steering wasn’t confirmed. Check the conversation before using the guidance again.',
+      earlierDraft?.textUnavailable &&
+        (uncertainSteer
+          ? 'The guidance text wasn’t saved in this tab.'
+          : 'An earlier message was not sent. Its text wasn’t saved on this device.'),
+      earlierDraft?.localOnly &&
+        'This text can only be recovered in this open tab.',
+      earlierDraft && !earlierDraft.textUnavailable && composition
+        ? 'Send or clear the current draft to recover the earlier text.'
         : '',
       delivery?.reviewing && 'Checking delivery…',
       !delivery &&
@@ -1946,12 +1964,21 @@ function controls() {
       .filter(Boolean)
       .join(' ')
   );
-  recoverDraft.hidden = inVoice || !failed;
+  recoverDraft.hidden = inVoice || !earlierDraft;
   recoverDraft.disabled =
-    !fence || Boolean(composition || photoConversion) || draft.readOnly;
+    !fence ||
+    (!earlierDraft?.textUnavailable &&
+      Boolean(composition || pickerOwner || photoConversion)) ||
+    draft.readOnly;
   text(
     recoverDraft,
-    failed?.textUnavailable ? 'Dismiss unsent message' : 'Recover unsent draft'
+    uncertainSteer
+      ? earlierDraft.textUnavailable
+        ? 'Dismiss unconfirmed guidance'
+        : 'Recover unconfirmed guidance'
+      : earlierDraft?.textUnavailable
+        ? 'Dismiss unsent message'
+        : 'Recover unsent draft'
   );
   $('#resume-sending').hidden =
     !ready ||
@@ -4105,7 +4132,7 @@ async function readCurrent(owner) {
                 entry =>
                   entry.id === target.id &&
                   entry.fence === segment &&
-                  entry.state !== 'failed'
+                  pendingSend(entry)
               ))
           ) {
             // A cursor reset invalidates cached rows, not the authorized
@@ -4257,6 +4284,7 @@ function turnDelivery(id, fence, turn) {
   if (
     delivery?.id === id &&
     delivery.fence === fence &&
+    pendingSend(delivery) &&
     (delivery.state === 'attempted' || delivery.state === 'accepted')
   )
     return delivery;
@@ -4337,7 +4365,7 @@ function renderTopicMessages(target, live, settlingCache, sent) {
     if (
       delivery.id !== id ||
       delivery.fence !== fence ||
-      delivery.state === 'failed'
+      !pendingSend(delivery)
     )
       continue;
     const saved = messages.findIndex(
@@ -4566,10 +4594,10 @@ function pruneDeliveries() {
     const topic = topics.get(entry.id);
     if (
       !topic ||
-      (entry.fence !== topic.historyTarget &&
+      (pendingSend(entry) &&
+        entry.fence !== topic.historyTarget &&
         !(entry.id === current?.id && entry.fence === current.initialized) &&
-        operations.get(operationKey(entry.id)) !== 'send' &&
-        entry.state !== 'failed')
+        operations.get(operationKey(entry.id)) !== 'send')
     )
       removeDelivery(entry);
   }
@@ -4582,7 +4610,7 @@ function reconcileSavedRows(id, fence, rows) {
     if (
       entry.id === id &&
       entry.fence === fence &&
-      entry.state !== 'failed' &&
+      pendingSend(entry) &&
       rows.some(
         (row, i) =>
           i >= start &&
@@ -4884,7 +4912,7 @@ async function connect(manual = false) {
               (cachedId, entry) => cachedId !== id || entry.target === target,
               true
             );
-            discardTopicDeliveries(id, target, true);
+            discardTopicDeliveries(id, {except: target, keepPreparing: true});
             if (current?.id === id) showRoute(id);
           }
           if (!readAck && current?.id === id) {
@@ -5868,17 +5896,21 @@ async function chatAction(action, voice) {
   const intent = action === 'send' && new AbortController();
   const deferred =
     intent && !view.fresh && !(active && !active.busy && view.terminalGap);
-  const delivery = intent && {
+  const submission = (intent || action === 'steer') && {
     id,
     fence,
     submissionId: requestId(),
     composition,
     voice: Boolean(voice),
+    steer: action === 'steer',
     state: 'prepared',
     admission: null,
     time: Date.now(),
     checks: 0
   };
+  const delivery = intent && submission;
+  const ownsSubmission = () =>
+    sameDraftAccount() && outbox.get(submission.submissionId) === submission;
   const timing =
     started !== undefined &&
     sendDiagnostics.start(delivery.submissionId, started);
@@ -5893,18 +5925,15 @@ async function chatAction(action, voice) {
   notices.delete(key);
   if (action !== 'stop' && document.activeElement === send)
     draft.focus({preventScroll: true});
-  if (delivery) {
-    delete view.unreadLanding;
+  if (submission) {
+    if (delivery) delete view.unreadLanding;
     rememberDraftView();
-    outbox.set(delivery.submissionId, delivery);
+    outbox.set(submission.submissionId, submission);
     if (!voice) drafts.delete(id);
     saveTabDrafts();
     if (!voice) showDraft(id);
-  } else if (action === 'steer') {
-    composition.mayHaveSteered = true;
-    saveTabDrafts();
   }
-  const consumed = !voice && action !== 'stop' && saveDeviceDraft(id);
+  const consumed = submission && !voice && saveDeviceDraft(id);
   controls();
   try {
     if (delivery) {
@@ -5999,9 +6028,16 @@ async function chatAction(action, voice) {
           timing,
           voice: voice?.params,
           onInitialize(target) {
-            if (!sameDraftAccount() || outbox.get(submissionId) !== delivery)
-              return;
+            if (!ownsSubmission()) return;
             delivery.fence = composition.fence = message.fence = target;
+            const next = drafts.get(id);
+            if (
+              next?.fence === fence &&
+              [fence, target].includes(topics.get(id)?.historyTarget)
+            ) {
+              next.fence = target;
+              void saveDeviceDraft(id);
+            }
             if (
               current === view &&
               [fence, target].includes(view.topic.historyTarget)
@@ -6011,11 +6047,6 @@ async function chatAction(action, voice) {
                 voiceCall.initializedFrom = fence;
                 voiceCall.fence = target;
                 delete voiceCall.subscription;
-              }
-              const next = drafts.get(id);
-              if (next?.fence === fence) {
-                next.fence = target;
-                void saveDeviceDraft(id);
               }
               renderTopicMessages(view, false);
               controls();
@@ -6033,7 +6064,7 @@ async function chatAction(action, voice) {
           }
         }
       );
-      if (sameDraftAccount() && outbox.get(submissionId) === delivery) {
+      if (ownsSubmission()) {
         if (admission) {
           delivery.state = 'accepted';
           delivery.admission = admission;
@@ -6054,29 +6085,30 @@ async function chatAction(action, voice) {
         }
       }
     } else if (action === 'steer') {
+      const claimed = !consumed || (await consumed);
+      if (!ownsSubmission()) return;
       if (
-        consumed &&
-        (!(await consumed) || !sameDraftAccount() || connection !== owner)
+        !claimed ||
+        connection !== owner ||
+        phase !== 'ready' ||
+        !navigator.onLine
       ) {
-        if (sameDraftAccount() && drafts.get(id) === composition) {
-          delete composition.mayHaveSteered;
-          rememberDraft(id, composition);
-          saveTabDrafts();
-        }
+        failDelivery(submission);
         return;
       }
+      submission.state = 'attempted';
+      saveTabDrafts();
       const text = composition.value.trim();
       const accepted = await owner.client.steer(id, fence, generation, text);
-      if (sameDraftAccount()) {
+      if (ownsSubmission()) {
         if (!accepted) {
-          delete composition.mayHaveSteered;
-          void saveDeviceDraft(id);
-          saveTabDrafts();
+          failDelivery(submission);
           notices.set(
             key,
             'Hermes didn’t accept the steering request. Your draft is intact.'
           );
         } else {
+          removeDelivery(submission);
           let group = acknowledgedSteers.get(id);
           if (group?.fence !== fence || group.generation !== generation) {
             group = {
@@ -6100,7 +6132,6 @@ async function chatAction(action, voice) {
             after
           });
           if (current?.id === id) renderTopicMessages(current, true);
-          if (drafts.get(id) === composition) clearDraft(id);
         }
       }
     } else {
@@ -6143,7 +6174,7 @@ async function chatAction(action, voice) {
       finishVoice(
         'Voice delivery wasn’t confirmed. Check delivery before continuing.'
       );
-    } else if (action === 'steer' && sameDraftAccount()) {
+    } else if (action === 'steer' && ownsSubmission()) {
       const refused = [
         'stale_generation',
         'stale_topic',
@@ -6151,16 +6182,15 @@ async function chatAction(action, voice) {
         'unsupported_control'
       ].includes(error.reason);
       if (refused) {
-        delete composition.mayHaveSteered;
-        void saveDeviceDraft(id);
+        failDelivery(submission);
+        notices.set(
+          key,
+          'Hermes couldn’t steer this reply. Your draft is intact.'
+        );
+      } else {
+        submission.state = 'unconfirmed';
         saveTabDrafts();
       }
-      notices.set(
-        key,
-        refused
-          ? 'Hermes couldn’t steer this reply. Your draft is intact.'
-          : 'Steering wasn’t confirmed. Your draft is intact. Check the conversation before trying again.'
-      );
     } else if (action === 'stop' && account === actor) {
       notices.set(
         key,
@@ -6286,7 +6316,7 @@ $('#thread').addEventListener('message-edit', event => {
   const key = operationKey(id);
   const notice = photoConversion
     ? 'Wait for the photos to finish preparing before editing a sent message.'
-    : drafts.has(id) || draft.value || unsent(id)
+    : drafts.has(id) || draft.value || recoverableDraft(id)
       ? 'Clear or send your draft before editing a sent message.'
       : execution(current)?.busy !== false ||
           operations.has(key) ||
@@ -6503,7 +6533,6 @@ draft.oninput = () => {
       fence: editingFence(current),
       images: []
     };
-    if (composition.value !== draft.value) delete composition.mayHaveSteered;
     composition.value = draft.value;
     rememberDraft(current.id, composition);
     rememberDraftView();
@@ -6611,9 +6640,17 @@ $('#dismiss-delivery').onclick = () => {
 };
 recoverDraft.onclick = () => {
   if (recoverDraft.hidden || recoverDraft.disabled) return;
-  const failed = unsent(current.id);
-  if (failed.textUnavailable) removeDelivery(failed);
-  else restoreUnsent(failed);
+  const recovery = recoverableDraft(current.id);
+  if (recovery.textUnavailable) removeDelivery(recovery);
+  else {
+    if (recovery.state === 'unconfirmed')
+      notices.set(
+        operationKey(current.id),
+        'Steering wasn’t confirmed. Check the conversation before using the guidance again.'
+      );
+    restoreSubmittedDraft(recovery);
+    saveTabDrafts();
+  }
   controls();
   draft.focus({preventScroll: true});
 };
