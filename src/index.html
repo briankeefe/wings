@@ -67,10 +67,6 @@
           <circle cx="10.5" cy="10.5" r="6.5" />
           <path d="m16 16 5 5" />
         </symbol>
-        <symbol id="i-eye" viewBox="0 0 24 24">
-          <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
-          <circle cx="12" cy="12" r="2.5" />
-        </symbol>
         <symbol id="i-clock" viewBox="0 0 24 24">
           <circle cx="12" cy="12" r="9" />
           <path d="M12 7.5V12l3 2" />
@@ -170,20 +166,8 @@
         ></button>
         <span id="incidents-attention" class="sr" role="status"></span>
       </header>
-      <nav id="topics" aria-label="Topics">
-        <div class="inbox-head">
-          <h2 id="topics-title" tabindex="-1">Inbox</h2>
-          <button
-            id="inbox-previews"
-            type="button"
-            aria-label="Inbox previews"
-            aria-pressed="true"
-            ><svg class="icon" aria-hidden="true">
-              <use href="#i-eye" />
-              <path class="preview-slash" d="m3 3 18 18" /></svg
-            ><span>Previews on</span></button
-          >
-        </div>
+      <nav id="topics" aria-label="Topics" tabindex="-1">
+        <h2 class="sr">Topics</h2>
         <div id="topic-list-tools">
           <div id="topic-filter" role="search" aria-label="Topics" hidden>
             <div class="topic-filter-field">
@@ -272,13 +256,12 @@
               ><span class="channel-item"><i></i><i></i></span
             ></div>
           </div>
-          <button id="pinned-topics" type="button" aria-expanded="true" hidden>
+          <h3 id="pinned-topics" hidden>
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M8 3h8l-1 7 3 3v2H6v-2l3-3zM12 15v6" />
             </svg>
             Pinned
-            <svg class="icon" aria-hidden="true"><use href="#i-right" /></svg>
-          </button>
+          </h3>
           <div id="topic-rows">
             <h3 id="inbox-recent" hidden>Recent</h3>
           </div>
@@ -1121,6 +1104,14 @@
                   <span aria-hidden="true"></span>
                 </button>
                 <p id="appearance-status" role="status"></p>
+                <button
+                  type="button"
+                  class="appearance-toggle"
+                  id="show-topic-previews"
+                  role="switch"
+                  aria-checked="true"
+                  >Show topic previews<span aria-hidden="true"></span
+                ></button>
               </div>
             </section>
             <section class="settings-row">
@@ -1338,11 +1329,10 @@
                 >
                 <p
                   >In desktop Chat, press <kbd>Esc</kbd> on its own to focus the
-                  current Topic or its collapsed Pinned section, even if the
-                  Topics sidebar is hidden. Press <kbd>Enter</kbd> to open a
-                  focused topic, or <kbd>Esc</kbd> again to return to your
-                  draft. Open menus, dialogs, and controls that use Escape take
-                  precedence.</p
+                  current topic, even if the Topics sidebar is hidden. Press
+                  <kbd>Enter</kbd> to open a focused topic, or
+                  <kbd>Esc</kbd> again to return to your draft. Open menus,
+                  dialogs, and controls that use Escape take precedence.</p
                 >
               </div>
             </section>

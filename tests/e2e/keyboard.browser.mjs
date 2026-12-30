@@ -136,9 +136,11 @@ await run('keyboard', async ({page}) => {
   const gear = button(page, 'App settings');
   const first = button(page, 'Release planning');
   const middle = button(page, 'Project notes');
-  const last = page.getByRole('button', {name: /^Fixture Matrix topic\b/});
-  const unread = last.getByText('1 unread', {exact: true});
-  await last.waitFor();
+  const last = button(page, 'Research notes 33');
+  const unread = page
+    .getByRole('button', {name: /^Fixture Matrix topic\b/})
+    .getByText('1 unread', {exact: true});
+  await unread.waitFor();
   assert.equal(await unread.isVisible(), true);
   const press = key => page.keyboard.press(key);
   const focused = target =>
@@ -210,12 +212,11 @@ await run('keyboard', async ({page}) => {
 
     const back = button(page, 'Back to Topics');
     const list = page.getByRole('navigation', {name: 'Topics'});
-    const heading = list.getByRole('heading', {name: 'Inbox'});
     const row = button(page, 'Research notes 12');
     const scrollTop = () => list.evaluate(el => el.scrollTop);
     const returnedByPointer = async topic => {
       await page.waitForURL(`${origin}/#/topics`);
-      assert.equal(await focused(heading), true);
+      assert.equal(await focused(list), true);
       assert.equal(await outlined(topic), false);
       assert.equal(await topic.getAttribute('aria-current'), null);
       assert.equal(await unread.isVisible(), true);
@@ -228,8 +229,6 @@ await run('keyboard', async ({page}) => {
     assert.equal(await outlined(back), true);
     await back.tap();
     await returnedByPointer(middle);
-    await press('Tab');
-    assert.equal(await focused(button(page, 'Inbox previews')), true);
     await press('Tab');
     assert.equal(await focused(first), true);
     assert.equal(await outlined(first), true);
@@ -312,7 +311,6 @@ await run('keyboard', async ({page}) => {
 
   await gear.focus();
   for (const [key, target] of [
-    ['Tab', button(page, 'Inbox previews')],
     ['Tab', first],
     ['Tab', middle],
     ['Shift+Tab', first],
@@ -377,13 +375,13 @@ await run('keyboard', async ({page}) => {
   await press('PageUp');
   assert.equal(await focused(last), false);
   await press('PageDown');
-  assert.equal(await focused(last), true, 'PageDown focuses the unread Topic');
+  assert.equal(await focused(last), true, 'PageDown returns to the last Topic');
   assert.equal(
     await unread.isVisible(),
     true,
     'Focusing the Topic must not clear unread'
   );
-  assert.equal(page.url(), topicsPage, 'Paging must not open the unread Topic');
+  assert.equal(page.url(), topicsPage, 'Paging must not open a Topic');
 
   await gear.click();
   const settings = page.getByRole('dialog', {name: 'App settings'});
@@ -407,8 +405,7 @@ await run('keyboard', async ({page}) => {
     'Escape dismisses App settings'
   );
   await press('Tab');
-  assert.equal(await focused(button(page, 'Inbox previews')), true);
-  await press('Tab');
+  assert.equal(await focused(first), true);
   await press('ArrowDown');
   await press('Enter');
   await status(page, 'Ready');

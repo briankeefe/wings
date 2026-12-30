@@ -50,7 +50,7 @@ await run('background-work', async ({page, context, screenshot}) => {
     page.locator('#topic-rows button').filter({hasText: name});
   const job = name => row(name).locator('.topic-job');
   const survey = row('Survey notes');
-  const pins = button(page, 'Pinned');
+  const pins = page.getByRole('heading', {name: 'Pinned', exact: true});
   const topicNames = () =>
     page
       .locator('#topic-rows .topic-row:not([hidden]) .topic-name')
@@ -63,7 +63,7 @@ await run('background-work', async ({page, context, screenshot}) => {
   await createTopic(page, 'Unrelated notes');
   if (phone) await back.click();
   await row('Unrelated notes').waitFor();
-  assert.equal(await pins.isVisible(), false, 'No pins, no disclosure');
+  assert.equal(await pins.isVisible(), false, 'No pins, no heading');
   await createTopic(page, 'Survey notes');
   await button(page, 'Topic actions').click();
   await button(page, 'Pin topic').click();
@@ -207,27 +207,24 @@ await run('background-work', async ({page, context, screenshot}) => {
       /Background work running 1 unread Pinned/
     );
     await stableTopics();
-    await screenshot('process-unread-draft');
-    await pins.press('Space');
+    await button(page, 'Search topics').click();
+    await page.getByRole('searchbox').fill('Unrelated');
     await processRow.waitFor({state: 'hidden'});
-    await row('Unrelated notes').waitFor();
-    await screenshot('collapsed');
-    await page.reload();
-    await row('Unrelated notes').waitFor();
-    assert.equal(await pins.getAttribute('aria-expanded'), 'false');
-    assert.equal(await processRow.isVisible(), false);
-    await pins.press('Enter');
-    await unread.waitFor();
+    const hiddenArrivals = await arrivals('topics');
+    await button(page, 'Close topic search').click();
     await processJob.waitFor();
     assert.equal(
-      await processJob.evaluate(el => el.getAnimations({subtree: true}).length),
-      0
-    );
-    assert.equal(
       await arrivals('topics'),
-      0,
-      'Reopening a confirmed row keeps it still'
+      hiddenArrivals,
+      'Showing a confirmed row does not replay its glint'
     );
+    await screenshot('process-unread-draft');
+    await page.reload();
+    await row('Unrelated notes').waitFor();
+    await pins.waitFor();
+    await processRow.waitFor();
+    await unread.waitFor();
+    await processJob.waitFor();
     const beforeReentry = await arrivals();
     await processRow.click();
     assert.equal(page.url(), processChat);
@@ -244,15 +241,12 @@ await run('background-work', async ({page, context, screenshot}) => {
       'Keep this unsent process note'
     );
     if (!phone) {
-      await pins.press('Space');
       await draft(page).press('Escape');
       const focused = locator =>
         locator.evaluate(el => el === document.activeElement);
-      assert.equal(await focused(pins), true);
-      assert.equal(await pins.getAttribute('aria-expanded'), 'false');
+      assert.equal(await focused(processRow), true);
       await page.keyboard.press('Escape');
       assert.equal(await focused(draft(page)), true);
-      await pins.press('Enter');
     }
     await eventually(
       async () =>
@@ -345,7 +339,7 @@ await run('background-work', async ({page, context, screenshot}) => {
   await pins.waitFor({state: 'hidden'});
   await survey.waitFor();
   return {
-    pinned: 'ordered; collapsed over reload; unread, draft and job preserved',
+    pinned: 'ordered and visible over reload; unread, draft and job preserved',
     background:
       'real stock delegate and terminal; fixed column; one glint; no stale work',
     composer:

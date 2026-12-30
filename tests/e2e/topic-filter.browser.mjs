@@ -9,7 +9,10 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   const open = button(page, 'Search topics');
   const close = button(page, 'Close topic search');
   const clear = button(page, 'Clear topic search');
-  const disclosure = button(page, 'Pinned');
+  const pinnedHeading = list.getByRole('heading', {
+    name: 'Pinned',
+    exact: true
+  });
   const field = page.getByRole('searchbox', {
     name: 'Search topics by name or recent message'
   });
@@ -54,20 +57,15 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   assert.equal(await field.isVisible(), false);
   const unfiltered = await names();
   assert.equal(unfiltered[0], 'Research notes 13');
-  assert.equal(await disclosure.getAttribute('aria-expanded'), 'true');
-  await activate(disclosure);
-  assert.equal(await pinned.isVisible(), false);
-  assert.deepEqual(await names(), unfiltered.slice(1));
+  assert.equal(await pinnedHeading.isVisible(), true);
   await activate(open);
   await field.fill('13');
   assert.deepEqual(await names(), ['Research notes 13']);
   assert.equal(await pinned.isVisible(), true);
-  assert.equal(await disclosure.isVisible(), false);
+  assert.equal(await pinnedHeading.isVisible(), false);
   await activate(clear);
-  assert.equal(await pinned.isVisible(), false);
-  assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
+  assert.equal(await pinnedHeading.isVisible(), true);
   await activate(close);
-  await activate(disclosure);
   assert.deepEqual(await names(), unfiltered);
   await screenshot('closed');
   await list.evaluate(el => (el.scrollTop = 360));
@@ -155,10 +153,7 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   const targetChat = page.url();
   await draft(page).fill('Draft in Research notes 23');
   await goBack();
-  if (phone) {
-    const heading = list.getByRole('heading', {name: 'Inbox'});
-    assert.equal(await focused(heading), true);
-  }
+  if (phone) assert.equal(await focused(list), true);
   await activate(other);
   await status(page, 'Ready');
   assert.equal(await draft(page).inputValue(), '');

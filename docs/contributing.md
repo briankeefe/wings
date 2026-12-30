@@ -52,8 +52,9 @@ For changes to Topics reply progress, run `--suite topic-running` on phone and d
 Use `--suite inbox --previous-app /path/to/unchanged-wings` for matched phone
 and desktop captures against the same disposable stock Hermes. The check covers
 cold saved and scheduled excerpts, the 220px rail and 320px phone, non-reading
-previews, current binding, pins, filtering, and the device privacy switch
-through reload, new activity, disconnect and sign-out.
+previews, current binding, static pinned grouping, filtering, and the Appearance
+switch through reload, new activity, disconnect and sign-out. Compare loaded,
+empty and pending preview rows with the centered single-line rows.
 
 For unread changes, run `topic-open-unread`, `visible-unread`, `fast-switch-unread`, `unread-read-queue`, `unread-read-retry`, and `unread-landing` on phone and desktop. They cover quick opens and returns, saved completions and late publication, legacy batches, same-socket retry, mixed contexts, explicit targets, and draft and scroll continuity.
 
@@ -79,7 +80,7 @@ Use `--suite send-diagnostics` to measure controlled preparation, acknowledgemen
 
 Use `--suite incident-monitor --previous-app /path/to/unchanged-wings` for the matched phone and desktop Diagnostics checks. Install `pywebpush==2.2.0` in the test environment, or point `CHANNELS_TEST_PUSH_DEPS` at a local dependency directory. The suite uses a disposable signed-in stock Hermes, a loopback stock transport fixture, and an inert push sink. It restarts Wings to check an old tab, a changed app build and a code-only rollback while keeping stock state and the origin fixed. It never contacts a push provider. The focused server and worker regressions are `PYTHONPATH=src:tests python3 -B -m unittest test_incident_monitor` and `node --test tests/push-worker.test.mjs`.
 
-Use `--suite background-work` to check a real detached stock Hermes delegation and a real background terminal process, foreground priority, topic isolation, Send, Start fresh, reconnect, and completion on both layouts. Detached work lights the fixed Dock Light slots in Chat and Topics, not the reply Comet. The suite also covers collapsing and reopening active pinned rows, including unread and draft state.
+Use `--suite background-work` to check a real detached stock Hermes delegation and a real background terminal process, foreground priority, topic isolation, Send, Start fresh, reconnect, and completion on both layouts. Detached work lights the fixed Dock Light slots in Chat and Topics, not the reply Comet. The suite also covers pinned rows across reload, including unread and draft state.
 
 Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to check JPEG and PNG previews, original download names and bytes, reload, and Files Jump through authenticated stock receipts. A steered turn exercises two attachments on a receipt that identifies the committed reply without proving the whole turn. The suite also checks ordinary links and file downloads, and that Markdown images, scratch paths, and Desktop preview directives don't become attachments.
 
@@ -146,7 +147,7 @@ Use `--suite background-outbox` to switch away from twelve separate deliberate
 Sends before stock receives them. The exact background completions free the
 outbox slots without opening or acknowledging those topics.
 
-Use `--suite topic-filter` to check local topic and recent-message matches on phone and desktop. It checks pin order, pinned matches while collapsed, unread status, zero requests while filtering, offline names, clear and Escape restoration, draft isolation, fit at 320 CSS px, and jumping only after the exact result is verified, including a second client starting fresh.
+Use `--suite topic-filter` to check local topic and recent-message matches on phone and desktop. It checks pin order, hiding group labels while filtering, unread status, zero requests while filtering, offline names, clear and Escape restoration, draft isolation, fit at 320 CSS px, and jumping only after the exact result is verified, including a second client starting fresh.
 
 Use `--suite topic-create` on phone and desktop to check the compact sheet and desktop inline editor: focus and dismissal, keyboard viewport and breakpoint changes, scrolled and filtered lists, active Chat and drafts, stock validation and retry, a single creation under repeated submission, and a reconnect after a lost acknowledgement.
 

@@ -169,9 +169,9 @@ time against a six-row newest-first stock transcript page with no inline media.
 This check never resumes or subscribes to a session. The proxy takes only a
 listed topic's current binding and returns only a bounded plain-text excerpt.
 Absent, unverified or unsafe copy is blank. The Inbox does not persist text in
-Wings, the browser history cache, or diagnostics. The only new device preference
-is whether to show Inbox previews; offline consent and notification previews are
-separate.
+Wings, the browser history cache, or diagnostics. **App settings → Appearance →
+Show topic previews** controls display in this browser. Offline reading and
+notification settings are separate.
 
 An outstanding stock read occupies only its Inbox slot until it returns or
 the authenticated socket closes. It cannot block foreground RPCs or cause

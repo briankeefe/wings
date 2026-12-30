@@ -95,7 +95,6 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   await page.goto(`${origin}/#/topics`);
   await page.locator('#app[data-page="topics"]').waitFor();
   await gear.waitFor();
-  await page.locator('#topics-title').focus();
   await screenshot('before-attention');
   await settings();
   assert.equal(await build(), undefined);
@@ -172,7 +171,6 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   await page.goto(`${origin}/#/topics`);
   await page.locator('#app[data-page="topics"]').waitFor();
   await gear.waitFor();
-  await page.locator('#topics-title').focus();
   const gearGeometry = await gear.boundingBox();
   await emitException(17);
   await eventually(async () => (await attention()) === 'Incidents need attention.',

@@ -27,9 +27,15 @@ await run('inbox', async ({context, page, screenshot}) => {
   const excerpt = number => row(number).locator('.topic-preview');
   const time = number => row(number).locator('time');
   const unread = number => row(number).locator('.unread-mark');
-  const nav = page.locator('#topics');
-  const preference = button(page, 'Inbox previews');
-  const pins = button(page, 'Pinned');
+  const nav = page.getByRole('navigation', {name: 'Topics', exact: true});
+  const gear = button(page, 'App settings');
+  const appearance = page.locator('.settings-row').filter({
+    has: page.getByRole('heading', {name: 'Appearance', exact: true})
+  });
+  const preference = appearance.getByRole('switch', {
+    name: 'Show topic previews'
+  });
+  const pins = nav.getByRole('heading', {name: 'Pinned', exact: true});
   const recent = nav.getByRole('heading', {name: 'Recent', exact: true});
   const start = `${origin}/#/topics`;
   const request = [];
@@ -70,12 +76,66 @@ await run('inbox', async ({context, page, screenshot}) => {
       /shortlist|brief|nearby|digest is ready/
     );
   };
+  const openAppearance = async () => {
+    await gear.click();
+    await preference.scrollIntoViewIfNeeded();
+  };
+  const closeSettings = () => page.locator('#app-back').click();
+  const checked = () => preference.getAttribute('aria-checked');
+  const titles = () =>
+    nav.locator('.topic-row:not([hidden]) > button').evaluateAll(rows =>
+      rows.map(row => {
+        const rect = row.getBoundingClientRect();
+        const title = row.querySelector('.topic-name').getBoundingClientRect();
+        const glyph = row
+          .querySelector('[data-channel-icon]')
+          .getBoundingClientRect();
+        return {
+          height: rect.height,
+          titleX: title.left - rect.left,
+          titleY: title.top - rect.top,
+          titleCenter: (title.top + title.bottom) / 2 - rect.top,
+          glyphX: glyph.left - rect.left,
+          glyphCenter: (glyph.top + glyph.bottom) / 2 - rect.top
+        };
+      })
+    );
+  const assertAligned = async (expanded, off) => {
+    const geometry = await titles();
+    assert.equal(geometry.length, expanded.length);
+    for (const [i, row] of geometry.entries()) {
+      assert.equal(row.titleX, expanded[i].titleX);
+      assert.equal(row.glyphX, expanded[i].glyphX);
+      assert.ok(Math.abs(row.glyphCenter - row.height / 2) < 1);
+      if (off) {
+        assert.equal(row.height, 44);
+        assert.ok(Math.abs(row.titleCenter - row.height / 2) < 2);
+      } else {
+        assert.equal(row.titleY, expanded[0].titleY);
+        assert.ok(row.titleCenter < row.height / 2);
+      }
+    }
+  };
+  const captures = async name => {
+    await screenshot(name);
+    if (phone) {
+      await page.setViewportSize({...viewport, width: 320});
+      await screenshot(`${name}-320`);
+      await page.setViewportSize(viewport);
+    }
+  };
   const matched = process.env.CHANNELS_INBOX_MATCHED === '1';
   if (matched) {
     await page.goto(start);
-    await row(1).waitFor();
+    await matches(1, 'Three options made the shortlist.');
+    await matches(4, 'Morning brief is ready.');
+    await matches(9, 'Restore drill is the last step.');
     await page.evaluate(() => document.fonts.ready);
-    await screenshot('before');
+    await captures('before');
+    await button(page, 'Inbox previews').click();
+    await assertPrivate();
+    await captures('before-off');
+    await button(page, 'Inbox previews').click();
     await page.goto('about:blank');
     const response = await fetch(
       `${process.env.CHANNELS_TEST_MODEL}/wings-release/candidate`
@@ -93,7 +153,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   request.length = 0;
   await writeFile(fault, 'inbox-hold');
   await page.goto(start);
-  await nav.getByRole('heading', {name: 'Inbox'}).waitFor();
+  await nav.waitFor();
   await row(4).waitFor();
   const held = await eventually(async () => {
     try {
@@ -118,13 +178,23 @@ await run('inbox', async ({context, page, screenshot}) => {
   const heldSince = performance.now();
   assert.equal(previewRequests().length, 1);
   assert.equal(await excerpt(1).textContent(), '');
-  assert.equal(await preference.getAttribute('aria-pressed'), 'true');
+  assert.equal(await nav.getByRole('heading', {name: 'Inbox'}).count(), 0);
+  assert.equal(
+    await nav.getByRole('button', {name: 'Inbox previews'}).count(),
+    0
+  );
+  assert.equal(
+    await nav.getByRole('button', {name: 'Pinned', exact: true}).count(),
+    0
+  );
   assert.equal(await pins.isVisible(), true);
   assert.equal(await recent.isVisible(), true);
   await eventually(
     async () => (await unread(4).textContent()).trim() === '1 unread',
     'Cold cron unread state'
   );
+  const loadingTitles = await titles();
+  await assertAligned(loadingTitles, false);
   const beforeList = lists;
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await eventually(
@@ -184,7 +254,8 @@ await run('inbox', async ({context, page, screenshot}) => {
     phone ? viewport.width : 220
   );
   await page.evaluate(() => document.fonts.ready);
-  await screenshot('after');
+  await assertAligned(loadingTitles, false);
+  await captures('after');
 
   const verifyDenied = async (name, params, reason) => {
     const id = `fixture:${name}`;
@@ -216,13 +287,29 @@ await run('inbox', async ({context, page, screenshot}) => {
     await eventually(() => lists > previous, 'Authoritative listing arrived');
   };
   const cronTime = await time(4).getAttribute('datetime');
-  await preference.click();
+  await openAppearance();
+  assert.equal(await checked(), 'true');
+  await screenshot('appearance-on');
+  await preference.press('Space');
+  assert.equal(await checked(), 'false');
+  assert.equal(
+    await page
+      .getByRole('switch', {name: 'Read recent conversations offline'})
+      .getAttribute('aria-checked'),
+    'false'
+  );
+  await screenshot('appearance-off');
+  await closeSettings();
+  await assertAligned(loadingTitles, true);
+  await captures('after-off');
   await assertPrivate();
   assert.equal(await time(4).getAttribute('datetime'), cronTime);
   request.length = 0;
   await page.reload();
   await row(4).waitFor();
-  assert.equal(await preference.getAttribute('aria-pressed'), 'false');
+  await openAppearance();
+  assert.equal(await checked(), 'false');
+  await closeSettings();
   await assertPrivate();
   assert.equal(await time(4).getAttribute('datetime'), cronTime);
 
@@ -258,7 +345,10 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.equal(await time(4).getAttribute('datetime'), newCronTime);
   await assertPrivate();
   assert.equal(previewRequests().length, 0);
+  await openAppearance();
   await preference.click();
+  assert.equal(await checked(), 'true');
+  await closeSettings();
   await matches(4, 'New digest is ready.');
   assert.match(await unread(4).textContent(), /2 unread/);
   assert.equal(await time(4).getAttribute('datetime'), newCronTime);
@@ -267,11 +357,14 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.match(await unread(4).textContent(), /3 unread/);
   assert.equal(await time(4).getAttribute('datetime'), latestCronTime);
 
-  await pins.click();
-  assert.equal(await row(1).isVisible(), false);
   await page.reload();
   await row(4).waitFor();
-  assert.equal(await pins.getAttribute('aria-expanded'), 'false');
+  await openAppearance();
+  assert.equal(await checked(), 'true');
+  await closeSettings();
+  assert.equal(await pins.isVisible(), true);
+  assert.equal(await row(1).isVisible(), true);
+  await assertAligned(loadingTitles, false);
   await button(page, 'Search topics').click();
   const search = page.getByRole('searchbox', {
     name: 'Search topics by name or recent message'
@@ -281,9 +374,9 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.equal(await pins.isVisible(), false);
   assert.equal(await recent.isVisible(), false);
   await search.press('Escape');
-  assert.equal(await row(2).isVisible(), false);
-  assert.equal(await pins.getAttribute('aria-expanded'), 'false');
-  await pins.click();
+  assert.equal(await row(1).isVisible(), true);
+  assert.equal(await row(2).isVisible(), true);
+  assert.equal(await pins.isVisible(), true);
   if (!phone) {
     await row(2).focus();
     await row(2).press('ArrowDown');
@@ -330,6 +423,34 @@ await run('inbox', async ({context, page, screenshot}) => {
     };
   });
   assert.deepEqual(geometry, {truncated: true, scrolls: false});
+  await openAppearance();
+  await preference.click();
+  await closeSettings();
+  await assertPrivate();
+  const compactDraft = row(1).locator('.draft-mark');
+  assert.equal(await compactDraft.isVisible(), true);
+  assert.equal(await row(1).getAttribute('aria-description'), 'Draft');
+  assert.ok(
+    Math.abs(
+      (await compactDraft.boundingBox()).y -
+        (await row(1).locator('.topic-name').boundingBox()).y
+    ) < 5,
+    'Draft shares the compact title line'
+  );
+  assert.deepEqual(
+    await row(8).evaluate(el => {
+      const title = el.querySelector('.topic-name');
+      return {
+        truncated: title.scrollWidth > title.clientWidth,
+        scrolls: el.scrollWidth > el.clientWidth
+      };
+    }),
+    geometry
+  );
+  await screenshot(phone ? '320-off' : '220-off');
+  await openAppearance();
+  await preference.click();
+  await closeSettings();
   if (phone) await screenshot('320');
   await page.emulateMedia({forcedColors: 'active', reducedMotion: 'reduce'});
   await screenshot(phone ? '320-forced-colors' : '220-forced-colors');
