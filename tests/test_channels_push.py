@@ -606,6 +606,33 @@ class ReceiptUnreadTest(IsolatedAsyncioTestCase):
         socket.children[SID] = self.root
         return socket
 
+    async def test_full_receipt_window_only_evicts_the_oldest_finished_check(self):
+        checks = self.topics.reply_checks
+        keys = [(SID, f'{i:032x}') for i in range(256)]
+        checks.update(dict.fromkeys(keys, True))
+        event = {
+            'admission_id': ADMISSION,
+            'payload': {
+                'admission_id': ADMISSION,
+                'status': 'complete',
+                'outcome': 'completed',
+                'text': 'Correct.',
+            },
+            **self.fence,
+        }
+        stock = SimpleNamespace(send_json=AsyncMock())
+        socket = self.socket(stock=stock)
+        await socket.request_reply_receipt(SID, event)
+        stock.send_json.assert_not_awaited()
+        self.assertEqual(list(checks), keys)
+
+        checks[keys[2]] = checks[keys[1]] = False
+        await socket.request_reply_receipt(SID, event)
+        stock.send_json.assert_awaited_once()
+        self.assertEqual(list(checks), [keys[0], *keys[2:], (SID, ADMISSION)])
+        await self.socket(stock=stock).request_reply_receipt(SID, event)
+        stock.send_json.assert_awaited_once()
+
     async def test_live_no_proof_uses_one_receipt_without_blocking_the_reader(self):
         requests = asyncio.Queue()
         inbound = [asyncio.Queue(), asyncio.Queue()]

@@ -1726,10 +1726,12 @@ class ChannelSocket:
         # One optional RPC per socket and one check per admission across all viewers.
         # If the bounded window is busy, the publisher still covers missed replies.
         if len(checks) == 256:
-            oldest = next(iter(checks))
-            if checks[oldest]:
+            oldest_finished = next(
+                (prior for prior, pending in checks.items() if not pending), None
+            )
+            if oldest_finished is None:
                 return
-            checks.pop(oldest)
+            checks.pop(oldest_finished)
         checks[key] = True
         self.seq += 1
         rpc_id = f'unread:{self.seq}'
