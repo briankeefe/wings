@@ -19,15 +19,15 @@
 }
 #topics-rows-state {
   --topic-list-gap: 4px;
+  --topic-start: max(14px, env(safe-area-inset-left));
+  --topic-end: max(14px, env(safe-area-inset-right));
 }
 #topic-rows {
-  --topics-start: max(14px, env(safe-area-inset-left));
-  --topics-end: max(14px, env(safe-area-inset-right));
-  margin: var(--topic-list-gap) var(--topics-end) 0 var(--topics-start);
+  margin-block-start: var(--topic-list-gap);
 }
 :is(#pinned-topics, #inbox-recent) {
   margin: 5px 0 0;
-  padding: 5px 7px 4px;
+  padding: 5px var(--topic-end) 4px var(--topic-start);
   color: var(--muted);
   font: 630 0.6875rem/1.2 var(--sans);
 }
@@ -35,8 +35,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-inline: max(14px, env(safe-area-inset-left))
-    max(14px, env(safe-area-inset-right));
 }
 #pinned-topics .icon {
   inline-size: 13px;
@@ -133,8 +131,10 @@
     text-overflow: ellipsis;
   }
   #topic-rows {
-    --topics-start: 8px;
-    --topics-end: 8px;
+    margin-inline: 8px;
+  }
+  :is(#pinned-topics, #inbox-recent) {
+    padding-inline: 7px;
   }
   #pinned-topics {
     margin-inline: 8px;
@@ -216,15 +216,15 @@
 #topic-rows .channel-item {
   --inbox-row-height: 50px;
   --inbox-status-width: 25px;
-  --status-inset: 8px;
+  --status-inset: var(--topic-end);
   --topic-status-center: calc(50% + 0.55rem);
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr);
   gap: 9px;
   position: relative;
   min-height: var(--inbox-row-height);
-  padding: 4px var(--status-inset);
-  border-radius: 7px;
+  padding: 4px var(--status-inset) 4px var(--topic-start);
+  background: var(--topic-fill, transparent);
   overflow: hidden;
   text-align: start;
 }
@@ -243,6 +243,7 @@
     --status-inset: 6px;
     grid-template-columns: 19px minmax(0, 1fr);
     gap: 7px;
+    padding-inline-start: var(--status-inset);
     border-radius: 5px;
   }
   #topic-rows .channel-item [data-channel-icon] {
@@ -594,7 +595,7 @@ dialog .scope-bar button:not(.primary) {
   }
 }
 .channel-item[aria-current='true'] {
-  background: var(--selected);
+  --topic-fill: var(--selected);
 }
 .channel-item [data-channel-icon] {
   flex: none;
@@ -860,6 +861,11 @@ dialog .scope-bar button:not(.primary) {
   .app[data-page='topics'] .brand {
     display: inline-flex;
   }
+  #topics-skeleton .channel-item {
+    /* Center the 18px placeholder in the 24px glyph slot. */
+    padding-inline: calc(var(--topic-start) + 3px) var(--topic-end);
+    gap: 12px;
+  }
 }
 
 /* Keep the live Topics list stationary and interactive under the departing Chat. */
@@ -895,8 +901,66 @@ dialog .scope-bar button:not(.primary) {
 .archive-meta {
   font-variant-numeric: tabular-nums;
 }
-button.channel-item:is(:hover, :active) {
-  background: var(--hover);
+@media (hover: hover) {
+  button.channel-item:hover {
+    --topic-fill: var(--hover);
+  }
+}
+button.channel-item:active {
+  --topic-fill: var(--hover);
+}
+@media (min-width: 741px) and (min-height: 601px) and (hover: hover) and (pointer: fine) and (forced-colors: none),
+  (min-width: 741px) and (orientation: portrait) and (hover: hover) and (pointer: fine) and (forced-colors: none) {
+  #topic-rows {
+    --topic-selection: var(--selected);
+    --topic-hover: color-mix(
+      in oklch,
+      var(--panel),
+      var(--topic-selection) 59%
+    );
+  }
+  :root:is(
+      [data-palette='parchment'],
+      [data-palette='mist'],
+      [data-palette='lilac'],
+      [data-palette='citrus']
+    )
+    #topic-rows {
+    --topic-hover: color-mix(
+      in oklch,
+      var(--panel),
+      var(--heading) var(--topic-hover-ink, 7%)
+    );
+    --topic-selection: color-mix(
+      in oklch,
+      var(--panel),
+      var(--heading) var(--topic-selection-ink, 13%)
+    );
+  }
+  :root[data-palette='parchment'] #topic-rows {
+    /* Keep the warmer palette's muted timestamps and excerpts legible. */
+    --topic-hover-ink: 5%;
+    --topic-selection-ink: 8%;
+  }
+  #topic-rows .channel-item {
+    --topic-fill: transparent;
+    isolation: isolate;
+  }
+  /* Inset the paint, not the hit area or the Comet track. */
+  #topic-rows .channel-item::before {
+    content: '';
+    position: absolute;
+    inset: 2px 0;
+    z-index: -1;
+    pointer-events: none;
+    border-radius: inherit;
+  }
+  #topic-rows .channel-item:is([aria-current='true'], :active)::before {
+    background: var(--topic-selection);
+  }
+  #topic-rows .channel-item:hover:not([aria-current='true'], :active)::before {
+    background: var(--topic-hover);
+  }
 }
 #topics :is(.channel-item, #recent-topics):focus-visible,
 #topic-rows[data-keyboard-switch] .channel-item:focus {
