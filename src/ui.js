@@ -499,6 +499,7 @@ let retryTimer,
   retryDelay = 1000,
   failedAttempts = 0,
   failureStatus = '';
+const loadingGraceMs = 150;
 let topicsSkeletonTimer;
 let freshIntent,
   settingsSave,
@@ -1823,7 +1824,7 @@ function controls() {
     topicsSkeletonTimer = setTimeout(() => {
       topicsSkeletonTimer = undefined;
       topicsSkeleton.hidden = false;
-    }, 150);
+    }, loadingGraceMs);
   }
   topicRowsState.setAttribute('aria-busy', String(!ready));
   topicRows.toggleAttribute(
@@ -6770,20 +6771,17 @@ jobsPanel.ontoggle = async () => {
   }
 };
 
+const appModelNote = appModel.status.firstElementChild;
 function paintAppModelStatus(options) {
+  appModelNote.classList.toggle('sr', !options);
   text(
-    appModel.status,
+    appModelNote,
     options?.families.length
       ? ''
       : options
         ? 'No supported families available. Check provider sign-in in Hermes.'
         : 'Checking signed-in providers…'
   );
-}
-function showUncheckedAppModel(label) {
-  appModel.field.replaceChildren();
-  text($('#app-family-current'), label);
-  appModel.effort.replaceChildren(new Option(label, ''));
 }
 function applyAppModelRefresh() {
   const view = appModelView;
@@ -6804,11 +6802,19 @@ function applyAppModelRefresh() {
 async function loadAppModelOptions(view) {
   view.saved = appModel.options?.app_default;
   if (!view.saved) {
-    showUncheckedAppModel('Checking…');
-    paintAppModelStatus();
+    appModel.field.replaceChildren();
+    text($('#app-family-current'), '');
+    appModel.effort.replaceChildren();
   } else if (readModel(appModel) !== JSON.stringify(view.saved)) {
     renderModel(appModel, JSON.stringify(view.saved));
   }
+  paintAppModelStatus(appModel.options);
+  const reveal = !view.saved
+    ? setTimeout(() => {
+        if (view === appModelView && settings.open)
+          appModelNote.classList.remove('sr');
+      }, loadingGraceMs)
+    : undefined;
   const owner = connection;
   try {
     const options = await owner?.client?.modelOptions();
@@ -6823,11 +6829,13 @@ async function loadAppModelOptions(view) {
     applyAppModelRefresh();
   } catch {
     if (view !== appModelView || !settings.open) return;
-    if (!appModel.options) showUncheckedAppModel('Unavailable');
+    appModelNote.classList.remove('sr');
     text(
-      appModel.status,
+      appModelNote,
       'Couldn’t check signed-in providers. Reopen settings to try again.'
     );
+  } finally {
+    clearTimeout(reveal);
   }
 }
 appModel.field.addEventListener('toggle', applyAppModelRefresh);
@@ -6933,6 +6941,7 @@ $('#app-gear').onclick = () => {
   dismissSettingsToast($('#settings-toast'));
   dismissSettingsToast($('#app-settings-toast'));
   const view = (appModelView = {});
+  text(appModelNote, '');
   settings.showModal();
   void loadAppModelOptions(view);
   controls();

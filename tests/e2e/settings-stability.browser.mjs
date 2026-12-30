@@ -1,15 +1,26 @@
 import assert from 'node:assert/strict';
-import {rename, symlink, writeFile} from 'node:fs/promises';
+import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {button, eventually, origin, run} from './browser.mjs';
 
 await run('settings-stability', async ({context, page}) => {
   const {
-    CHANNELS_PREVIOUS_ASSETS: before,
-    CHANNELS_CURRENT_ASSETS: after,
-    CHANNELS_ACTIVE_ASSETS: active,
+    CHANNELS_SETTINGS_MATCHED: matched,
     CHANNELS_TEST_ARTIFACTS: artifacts
   } = process.env;
+  const waitReply = (reply, name) => {
+    const signal = AbortSignal.timeout(12_000);
+    return Promise.race([
+      reply,
+      new Promise((_, reject) => {
+        signal.addEventListener(
+          'abort',
+          () => reject(new Error(`No settings reply: ${name}`)),
+          {once: true}
+        );
+      })
+    ]);
+  };
   let holdModel, holdSave;
   await context.routeWebSocket('**/api/ws?*', browser => {
     const stock = browser.connectToServer();
@@ -17,6 +28,15 @@ await run('settings-stability', async ({context, page}) => {
     browser.onMessage(raw => {
       const {id, method} = JSON.parse(raw);
       if (holdModel && method === 'topic.model-options') {
+        if (holdModel.result) {
+          const {result, resolve} = holdModel;
+          holdModel = undefined;
+          resolve({
+            send: () =>
+              browser.send(JSON.stringify({jsonrpc: '2.0', id, result}))
+          });
+          return;
+        }
         holds.set(id, holdModel);
         holdModel = undefined;
       } else if (holdSave && method === 'app.model-default') {
@@ -47,6 +67,7 @@ await run('settings-stability', async ({context, page}) => {
           const focus = document.activeElement;
           const effort = get('app-effort');
           const scroll = document.querySelector('#options .settings-scroll');
+          const status = get('app-model-status');
           frames.push({
             now,
             family: get('app-family-current').textContent,
@@ -56,7 +77,10 @@ await run('settings-stability', async ({context, page}) => {
             radioCount: family.elements.length,
             effort: effort.selectedOptions[0]?.textContent,
             effortDisabled: effort.matches(':disabled'),
-            modelStatus: get('app-model-status').textContent,
+            modelStatus: status.textContent,
+            paintedStatus: status.firstElementChild?.matches('.sr')
+              ? ''
+              : status.textContent,
             appearanceY: Math.round(
               get('follow-system').getBoundingClientRect().top +
                 scroll.scrollTop
@@ -77,6 +101,7 @@ await run('settings-stability', async ({context, page}) => {
       requestAnimationFrame(frame);
     });
   const scenario = async (target, label) => {
+    target.on('pageerror', error => console.error(`${label}: ${error}`));
     const shot = name =>
       target.screenshot({
         path: join(
@@ -126,7 +151,7 @@ await run('settings-stability', async ({context, page}) => {
     holdModel = Promise.withResolvers();
     const coldReply = holdModel.promise;
     await open();
-    const {frame, send} = await coldReply;
+    const {frame, send} = await waitReply(coldReply, `${label} cold open`);
     const sonnet = frame.result.families.find(family => family.id === 'sonnet');
     assert.ok(
       sonnet?.levels.includes('low'),
@@ -140,12 +165,16 @@ await run('settings-stability', async ({context, page}) => {
         : target.mouse.click.bind(target.mouse);
     await method(x + width / 2, y + height / 2);
     await settle();
+    await target.waitForFunction(() => {
+      const status = document.getElementById('app-model-status');
+      return status.textContent && !status.querySelector('.sr');
+    });
     await shot('cold-pending');
     const coldPending = await read();
     send();
-    await modelStatus
-      .locator('xpath=self::*[not(text())]')
-      .waitFor({state: 'attached'});
+    await target.waitForFunction(
+      () => !document.getElementById('app-model-status').textContent
+    );
     await settle();
     await shot('cold-ready');
     const coldReady = await read();
@@ -245,6 +274,53 @@ await run('settings-stability', async ({context, page}) => {
       true
     );
     await timings.press('Enter');
+
+    // Replay the latest real stock response within the short visual grace.
+    await close();
+    await target.reload();
+    await target.getByText('Fixture Matrix topic', {exact: true}).waitFor();
+    holdModel = {...Promise.withResolvers(), result: warm.frame.result};
+    const fastReply = holdModel.promise;
+    await open();
+    const fast = await waitReply(fastReply, `${label} fast cold open`);
+    await target.waitForFunction(() => window.settingsFrames.length > 0);
+    fast.send();
+    await whenLabel('Claude Sonnet');
+    await settle();
+    assert.equal(await effort.inputValue(), 'low');
+    const coldFast = await read();
+
+    await close();
+    holdModel = Promise.withResolvers();
+    const failedReply = holdModel.promise;
+    await open();
+    const failed = await failedReply;
+    failed.send({
+      jsonrpc: '2.0',
+      id: failed.frame.id,
+      error: {code: -32000, message: 'model options unavailable'}
+    });
+    await modelStatus
+      .getByText('Couldn’t check signed-in providers.', {exact: false})
+      .waitFor();
+    if (label === 'after') await whenLabel('Claude Sonnet');
+    await close();
+    await read();
+
+    holdModel = Promise.withResolvers();
+    const retryReply = holdModel.promise;
+    await open();
+    const retry = await retryReply;
+    await settle();
+    await shot('retry-pending');
+    const retryPending = await read();
+    retry.send();
+    await target.waitForFunction(
+      () => !document.getElementById('app-model-status').textContent
+    );
+    await settle();
+    const retryReady = await read();
+
     if (label === 'after') {
       await close();
       holdModel = Promise.withResolvers();
@@ -279,21 +355,7 @@ await run('settings-stability', async ({context, page}) => {
       assert.equal(await effort.inputValue(), 'low');
       await close();
 
-      holdModel = Promise.withResolvers();
-      const failedReply = holdModel.promise;
-      await open();
-      const failed = await failedReply;
-      failed.send({
-        jsonrpc: '2.0',
-        id: failed.frame.id,
-        error: {code: -32000, message: 'model options unavailable'}
-      });
-      await modelStatus
-        .getByText('Couldn’t check signed-in providers.', {exact: false})
-        .waitFor();
-      await whenLabel('Claude Sonnet');
-      await close();
-
+      await read();
       holdModel = Promise.withResolvers();
       const closedReply = holdModel.promise;
       await open();
@@ -327,6 +389,9 @@ await run('settings-stability', async ({context, page}) => {
     const evidence = {
       coldPending,
       coldReady,
+      coldFast,
+      retryPending,
+      retryReady,
       saving,
       warmPending,
       warmReady,
@@ -351,20 +416,32 @@ await run('settings-stability', async ({context, page}) => {
     return evidence;
   };
 
-  if (before) {
+  if (matched === '1') {
     const baseline = await context.newPage();
     try {
       await scenario(baseline, 'before');
     } finally {
       await baseline.close();
     }
-    await symlink(after, `${active}.next`);
-    await rename(`${active}.next`, active);
+    const released = await fetch(
+      `${process.env.CHANNELS_TEST_MODEL}/wings-release/candidate`
+    );
+    assert.equal(released.status, 204);
+    await eventually(async () => {
+      try {
+        return (await context.request.get(`${origin}/api/auth/me`)).ok();
+      } catch {
+        return false;
+      }
+    }, 'Candidate proxy serves the same signed-in origin');
   }
   const evidence = await scenario(page, 'after');
   const {
     coldPending,
     coldReady,
+    coldFast,
+    retryPending,
+    retryReady,
     saving,
     warmPending,
     warmReady,
@@ -382,10 +459,32 @@ await run('settings-stability', async ({context, page}) => {
       frame =>
         frame.triggerDisabled &&
         !frame.popover &&
-        frame.family !== 'Hermes default'
+        frame.family === '' &&
+        !frame.effort &&
+        frame.modelStatus === 'Checking signed-in providers…'
     )
   );
   assert.equal(coldPending.at(-1).focus, 'app-family');
+  assert.equal(coldPending[0].paintedStatus, '');
+  assert.equal(
+    coldPending.at(-1).paintedStatus,
+    'Checking signed-in providers…'
+  );
+  const fastPending = coldFast.filter(frame => frame.triggerDisabled);
+  const fastReady = coldFast.find(frame => !frame.triggerDisabled);
+  assert.ok(fastPending.length && fastReady);
+  assert.ok(fastReady.now - fastPending[0].now < 150);
+  assert.ok(fastPending.every(frame => !frame.family && !frame.effort));
+  assert.ok(coldFast.every(frame => !frame.paintedStatus));
+  assert.ok(retryPending.length && retryReady.length);
+  assert.ok(
+    [...retryPending, ...retryReady].every(
+      frame =>
+        !frame.modelStatus &&
+        frame.family === 'Claude Sonnet' &&
+        frame.effort === 'Low'
+    )
+  );
   assert.ok(coldReady.every(frame => frame.focus === 'app-family'));
   if (process.argv[2] === 'phone')
     assert.equal(
