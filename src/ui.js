@@ -2035,11 +2035,23 @@ function clearInbox(owner) {
   for (const button of topicButtons.values()) paintInboxPreview(button);
 }
 
+function stopInbox(owner) {
+  const read = owner?.inboxReading;
+  if (!read || read.stopped) return;
+  read.stopped = true;
+  for (const [id, entry] of read.entries)
+    if (owner.inbox.get(id) === entry) owner.inbox.delete(id);
+  void owner.client.inboxPreviews([], owner.auth.signal).catch(() => {});
+}
+
 function paintInboxPreference() {
   inboxToggle.ariaChecked = String(inboxEnabled);
   topicRows.toggleAttribute('data-previews-off', !inboxEnabled);
-  if (!inboxEnabled) clearInbox(connection);
-  else scheduleInbox();
+  const owner = connection;
+  if (!inboxEnabled) stopInbox(owner);
+  for (const [id, button] of topicButtons)
+    paintInboxPreview(button, inboxValue(owner, id, topics.get(id)));
+  scheduleInbox();
 }
 
 inboxToggle.onclick = () => {
@@ -2077,13 +2089,19 @@ function sameInboxActivity(previous, current) {
   );
 }
 
+function inboxValue(owner, id, topic) {
+  if (!inboxAllowed(owner)) return;
+  const entry = owner.inbox?.get(id);
+  if (entry && sameInboxActivity(entry.topic, topic)) return entry.value;
+}
+
 function invalidateInboxTopic(owner, id) {
   owner?.inbox?.delete(id);
   const button = topicButtons.get(id);
   if (button) paintInboxPreview(button);
 }
 
-function scheduleInbox() {
+function scheduleInbox(delay = 100) {
   const owner = connection;
   if (
     !inboxAllowed(owner) ||
@@ -2098,7 +2116,7 @@ function scheduleInbox() {
   owner.inboxTimer = setTimeout(() => {
     owner.inboxTimer = undefined;
     void readVisibleInbox(owner);
-  }, 100);
+  }, delay);
 }
 
 async function readVisibleInbox(owner) {
@@ -2115,6 +2133,8 @@ async function readVisibleInbox(owner) {
     topicListTools.getBoundingClientRect().bottom
   );
   const inbox = (owner.inbox ??= new Map());
+  const entries = new Map();
+  const targets = [];
   for (const button of visibleInboxRows) {
     const id = button.dataset.topicId;
     const topic = topics.get(id);
@@ -2134,29 +2154,29 @@ async function readVisibleInbox(owner) {
       continue;
     const entry = {topic};
     inbox.set(id, entry);
-    owner.inboxReading = true;
-    try {
-      const value = await owner.client.inboxPreview(
-        id,
-        topic.historyTarget,
-        owner.auth.signal
-      );
+    entries.set(id, entry);
+    targets.push([id, topic.historyTarget]);
+    if (targets.length === 32) break;
+  }
+  if (!targets.length) return;
+  const read = (owner.inboxReading = {entries});
+  try {
+    const values = await owner.client.inboxPreviews(targets, owner.auth.signal);
+    if (read.stopped || !inboxAllowed(owner)) return;
+    for (const [id, entry] of entries) {
       if (
-        inboxAllowed(owner) &&
         inbox.get(id) === entry &&
-        sameInboxActivity(topic, topics.get(id))
+        sameInboxActivity(entry.topic, topics.get(id))
       ) {
-        entry.value = value;
-        if (!owner.listing) paintInboxPreview(button, value);
+        entry.value = values.get(id);
+        if (!owner.listing) paintInboxPreview(topicButtons.get(id), entry.value);
       }
-    } catch {
-      // Only this topic was attempted; the proxy still owns the read slot
-      // until stock answers. Do not retry a terminal refusal.
-    } finally {
-      owner.inboxReading = false;
-      scheduleInbox();
     }
-    return;
+  } catch {
+    // A terminal refusal stays blank until the listing invalidates its entry.
+  } finally {
+    owner.inboxReading = undefined;
+    scheduleInbox(0);
   }
 }
 
@@ -2330,6 +2350,7 @@ function setTopicFilter(open, restoreFocus = true) {
   topicFilterToggle.title = open ? 'Close topic search' : 'Search topics';
   topicFilterToggle.ariaLabel = topicFilterToggle.title;
   if (open) {
+    stopInbox(connection);
     topicsPane.scrollTop = 0;
     topicFilterName.focus({preventScroll: true});
   } else {
@@ -2675,9 +2696,8 @@ function renderTopics() {
     paintInboxTime(button.querySelector('.topic-time'), topic.activityAt, now);
     const entry = connection?.inbox?.get(id);
     if (entry && !sameInboxActivity(entry.topic, topic))
-      invalidateInboxTopic(connection, id);
-    else
-      paintInboxPreview(button, inboxAllowed(connection) ? entry?.value : '');
+      connection.inbox.delete(id);
+    paintInboxPreview(button, inboxValue(connection, id, topic));
     const source = button.querySelector('.name-source');
     const label =
       topic.nameSource === 'fallback'
@@ -3341,6 +3361,7 @@ async function loadTopicList(owner) {
         return;
       }
       topicsNote = 'Could not refresh Topics. The list may be out of date.';
+      stopInbox(owner);
       clearInbox(owner);
       owner.topicJobsVerified = false;
       updateRecentMessages();
@@ -4996,6 +5017,7 @@ document.addEventListener('visibilitychange', () => {
     refreshTopics();
     refreshCurrent();
   } else {
+    stopInbox(connection);
     finishForegroundUnread(current);
     stopVoice();
     if (current) delete current.diagnosticView;

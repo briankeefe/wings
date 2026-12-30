@@ -1099,6 +1099,11 @@ server.run()'''
                         registry.execute('INSERT INTO segments VALUES (?,?,?)', (root, session, stamp))
                         if emoji:
                             registry.execute('INSERT INTO topic_emoji VALUES (?,?)', (root, emoji))
+                    sid, submission, refs = inbox_fixture['file']
+                    registry.execute(
+                        'INSERT INTO file_inputs VALUES (?,?,?)',
+                        (sid, submission, json.dumps(refs)),
+                    )
                 staged = index.with_suffix('.next')
                 staged.write_text(json.dumps({
                     **json.loads(index.read_text()),

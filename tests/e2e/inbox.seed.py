@@ -11,8 +11,18 @@ from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
 
 TOPICS = (
-    ('General', '💬', 'Three options made the shortlist.', 2),
-    ('Printer', '🖨️', 'Tray 2: Letter, not A4.', 8),
+    (
+        'General',
+        '💬',
+        'Three options [private shortlist](https://example.invalid/personal(a)) made the shortlist.',
+        2,
+    ),
+    (
+        'Printer',
+        '🖨️',
+        'Tray 2: Letter, not A4. [private settings](file:/private/printer.conf)',
+        8,
+    ),
     ('Build', '🛠️', 'Linux passed. macOS is next.', 12),
     ('Digests', '🗞️', '', 36),
     ('Shopping', '🛒', 'Kettle in stock nearby.', 59),
@@ -66,6 +76,8 @@ with open_persistence(profile_scope()) as db:
     else:
         rows = []
         replies, cron = [], []
+        file_ref = '@file:/private/preview-fixture-report.pdf'
+        submission = 'd' * 32
         for number, (title, emoji, reply, age) in enumerate(TOPICS, 1):
             sid = session(number)
             db.sessions.create(NewSession(session_id=sid, source='api'))
@@ -90,9 +102,29 @@ with open_persistence(profile_scope()) as db:
                     ),
                 )
                 db.messages.append(sid, NewMessage('assistant', '[SILENT]'))
+            if number == 11:
+                db.messages.append(
+                    sid,
+                    NewMessage(
+                        'user', file_ref, display_metadata={'submission_id': submission}
+                    ),
+                )
             rows.append([f'topic-{number:032x}', sid, title, emoji, stamp, number < 3])
         sid = session(99)
         db.sessions.create(NewSession(session_id=sid, source='api'))
         db.sessions.set_hidden(sid, True)
         db.messages.append(sid, NewMessage('assistant', 'unregistered-hidden-private'))
-        print(json.dumps({'rows': rows, 'replies': replies, 'cron': cron}))
+        print(
+            json.dumps(
+                {
+                    'rows': rows,
+                    'replies': replies,
+                    'cron': cron,
+                    'file': [
+                        session(11),
+                        submission,
+                        {file_ref: 'Private fixture document.pdf'},
+                    ],
+                }
+            )
+        )

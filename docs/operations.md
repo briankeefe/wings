@@ -174,15 +174,16 @@ Show topic previews** controls display in this browser. Offline reading and
 notification settings are separate.
 
 An outstanding stock read occupies only its Inbox slot until it returns or
-the authenticated socket closes. It cannot block foreground RPCs or cause
-Inbox to queue more reads while stock is still working.
+the authenticated socket closes. It cannot block foreground RPCs. Turning
+off previews drops the snapshot and stops further stock reads in that batch.
 
 The existing listing and exact activity metadata invalidate an excerpt when its
 binding, reply state or activity changes. The Matrix index supplies activity
 that Wings did not observe on a mounted connection, including scheduled results.
-Stock Hermes does not publish unmounted row changes to Wings. Without that index,
-an out-of-band append is not announced to an open Inbox; reload or reconnect
-reads the latest saved rows. An old or unavailable proxy leaves excerpts blank.
+Wings does not receive exact unmounted row changes from stock. Without the
+index, an out-of-band append is not announced to an open Inbox; reload or
+reconnect reads the latest saved rows. An old or unavailable proxy leaves
+excerpts blank.
 
 ### Recent topic history
 

@@ -155,6 +155,7 @@ RPC = {
     'runtime.describe': set(),
     'topic.list': set(),
     'topic.preview': {'session_id', 'target'},
+    'topic.previews': {'targets'},
     'topic.model-options': set(),
     'app.model-default': {'family', 'effort', 'previous'},
     'topic.create': {'title', 'request_id'},
@@ -1505,6 +1506,7 @@ class ChannelSocket:
         self.seq = 0
         self.preview_pending = None
         self.preview_id = None
+        self.preview_stopped = False
         self.pending = None
         self.profile = None
         self.guided_context = None
@@ -2271,78 +2273,77 @@ class ChannelSocket:
             # to return a different session's snapshot or history.
             raise Refusal('binding_changed')
         if method == 'session.transcript':
-            self.topics.images.project(result)
-            for row in result['rows']:
-                row.pop('channel_file_names', None)
-                if (
-                    row.get('role') != 'user'
-                    or row.get('row_kind') != 'message'
-                    or row.get('truncated')
-                ):
-                    continue
-                metadata = row.get('display_metadata')
-                submission = (
-                    metadata.get('submission_id')
-                    if isinstance(metadata, dict)
-                    else None
-                )
-                if not isinstance(submission, str) or not re.fullmatch(
-                    SUBMISSION, submission
-                ):
-                    continue
-                files = self.topics.db.execute(
-                    'SELECT refs FROM file_inputs WHERE session=? AND submission=?',
-                    (sid, submission),
-                ).fetchone()
-                if files and isinstance(row.get('text'), str):
-                    refs = json.loads(files[0])
-                    row['channel_file_names'] = list(refs.values())
-                    prefix = '\n'.join(refs)
-                    if row['text'] == prefix:
-                        row['text'] = ''
-                    elif row['text'].startswith(prefix + '\n\n'):
-                        row['text'] = row['text'][len(prefix) + 2 :]
-                text = row.get('text')
-                if not isinstance(text, str) or not text.startswith(TOPIC_INSTRUCTIONS):
-                    continue
-                projection = self.topics.db.execute(
-                    'SELECT body_offset, wrapped_length, wrapped_digest '
-                    'FROM topic_instruction_submissions '
-                    'WHERE topic=? AND session=? AND submission=?',
-                    (root, sid, submission),
-                ).fetchone()
-                if not projection:
-                    continue
-                offset, length, digest = projection
-                # Stock can append expanded file context to a verified upload.
-                # Match the entire original prompt and leave that suffix intact.
-                if len(text) != length and not (
-                    files and text.startswith('\n\n--- Attached Context ---\n', length)
-                ):
-                    continue
-                if (
-                    digest
-                    == hashlib.sha256(
-                        text[:length].encode('utf-8', 'surrogatepass')
-                    ).digest()
-                ):
-                    row['text'] = text[offset:]
+            self.project_transcript(result, root, sid)
         if method == 'prompt.receipt':
             self.topics.images.output_files(result, sid, params.get('admission_id'))
         return result
 
-    async def preview(self, params):
-        if not isinstance(params, dict) or params.keys() != RPC['topic.preview']:
-            raise Refusal('invalid_params')
-        root, target = params['session_id'], params['target']
-        if not isinstance(root, str) or not isinstance(target, str):
-            raise Refusal('invalid_params')
+    def project_transcript(self, result, root, sid):
+        self.topics.images.project(result)
+        for row in result['rows']:
+            row.pop('channel_file_names', None)
+            if (
+                row.get('role') != 'user'
+                or row.get('row_kind') != 'message'
+                or row.get('truncated')
+            ):
+                continue
+            metadata = row.get('display_metadata')
+            submission = (
+                metadata.get('submission_id') if isinstance(metadata, dict) else None
+            )
+            if not isinstance(submission, str) or not re.fullmatch(
+                SUBMISSION, submission
+            ):
+                continue
+            files = self.topics.db.execute(
+                'SELECT refs FROM file_inputs WHERE session=? AND submission=?',
+                (sid, submission),
+            ).fetchone()
+            if files and isinstance(row.get('text'), str):
+                refs = json.loads(files[0])
+                row['channel_file_names'] = list(refs.values())
+                prefix = '\n'.join(refs)
+                if row['text'] == prefix:
+                    row['text'] = ''
+                elif row['text'].startswith(prefix + '\n\n'):
+                    row['text'] = row['text'][len(prefix) + 2 :]
+            text = row.get('text')
+            if not isinstance(text, str) or not text.startswith(TOPIC_INSTRUCTIONS):
+                continue
+            projection = self.topics.db.execute(
+                'SELECT body_offset, wrapped_length, wrapped_digest '
+                'FROM topic_instruction_submissions '
+                'WHERE topic=? AND session=? AND submission=?',
+                (root, sid, submission),
+            ).fetchone()
+            if not projection:
+                continue
+            offset, length, digest = projection
+            # Stock can append expanded file context to a verified upload.
+            # Match the entire original prompt and leave that suffix intact.
+            if len(text) != length and not (
+                files and text.startswith('\n\n--- Attached Context ---\n', length)
+            ):
+                continue
+            if (
+                digest
+                == hashlib.sha256(
+                    text[:length].encode('utf-8', 'surrogatepass')
+                ).digest()
+            ):
+                row['text'] = text[offset:]
+
+    def check_preview_binding(self, root, target):
         if self.profile != self.topics.profile:
             raise Refusal('profile_mismatch')
         if root not in self.listed or self.children.get(root, root) != root:
             raise Refusal('topic_not_listed')
         if not LOCAL.fullmatch(target) or self.topics.current(root) != target:
             raise Refusal('binding_changed')
+
+    async def preview(self, root, target):
+        self.check_preview_binding(root, target)
         if self.preview_pending:
             raise Refusal('preview_busy')
         # Stock has a concurrent lane for stored reads. Keep this one slot
@@ -2367,23 +2368,71 @@ class ChannelSocket:
         # retires it. An early timeout would only release the browser, not
         # the stock slot, and succeeding rows would be falsely refused.
         frame = await pending
-        if self.profile != self.topics.profile:
-            raise Refusal('profile_mismatch')
-        if root not in self.listed or self.topics.current(root) != target:
-            raise Refusal('binding_changed')
+        self.check_preview_binding(root, target)
         result = frame.get('result')
         if (
             not isinstance(result, dict)
             or result.get('session_id') != target
             or not isinstance(result.get('rows'), list)
+            or not all(isinstance(row, dict) for row in result['rows'])
         ):
             raise Refusal('preview_unavailable')
-        return {'text': inbox_excerpt(result['rows'])}
+        self.project_transcript(result, root, target)
+        return inbox_excerpt(result['rows'])
+
+    async def previews(self, params):
+        targets = params.get('targets') if isinstance(params, dict) else None
+        if (
+            not isinstance(targets, list)
+            or params.keys() != RPC['topic.previews']
+            or not 1 <= len(targets) <= 32
+            or any(
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or not all(isinstance(value, str) for value in pair)
+                for pair in targets
+            )
+            or len({root for root, _ in targets}) != len(targets)
+        ):
+            raise Refusal('invalid_params')
+        checked = []
+        for root, target in targets:
+            if self.preview_stopped:
+                return []
+            try:
+                text = await self.preview(root, target)
+            except Refusal:
+                # A missing or moved topic cannot block the other excerpts.
+                continue
+            checked.append((root, target, text))
+        if self.preview_stopped:
+            return []
+        results = []
+        for root, target, text in checked:
+            try:
+                self.check_preview_binding(root, target)
+            except Refusal:
+                continue
+            results.append([root, text])
+        return results
 
     async def reply_preview(self, frame):
         answer = {'jsonrpc': '2.0', 'id': frame['id']}
         try:
-            answer['result'] = await self.preview(frame.get('params'))
+            params = frame.get('params')
+            if frame['method'] == 'topic.previews':
+                answer['result'] = {'previews': await self.previews(params)}
+            else:
+                # Already-open #141 tabs still ask for one excerpt.
+                if (
+                    not isinstance(params, dict)
+                    or params.keys() != RPC['topic.preview']
+                    or not all(isinstance(value, str) for value in params.values())
+                ):
+                    raise Refusal('invalid_params')
+                answer['result'] = {
+                    'text': await self.preview(params['session_id'], params['target'])
+                }
         except Refusal as exc:
             answer['error'] = exc.error
         await self.browser.send_json(answer)
@@ -2426,9 +2475,18 @@ class ChannelSocket:
                 if preview and preview.done():
                     await preview
                     preview = None
-                if frame['method'] != 'topic.preview':
+                method = frame['method']
+                if method not in ('topic.preview', 'topic.previews'):
                     await self.reply(frame)
+                elif method == 'topic.previews' and frame.get('params') == {
+                    'targets': []
+                }:
+                    self.preview_stopped = True
+                    await self.browser.send_json(
+                        {'jsonrpc': '2.0', 'id': frame['id'], 'result': {'previews': []}}
+                    )
                 elif preview is None:
+                    self.preview_stopped = False
                     preview = asyncio.create_task(self.reply_preview(frame))
                 else:
                     await self.browser.send_json(
