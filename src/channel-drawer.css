@@ -17,10 +17,13 @@
 #topics:not(:has(#topic-list-tools :focus)) {
   scroll-padding-block-start: var(--topic-tools-height, 0px);
 }
+#topics-rows-state {
+  --topic-list-gap: 4px;
+}
 #topic-rows {
   --topics-start: max(14px, env(safe-area-inset-left));
   --topics-end: max(14px, env(safe-area-inset-right));
-  margin: 4px var(--topics-end) 0 var(--topics-start);
+  margin: var(--topic-list-gap) var(--topics-end) 0 var(--topics-start);
 }
 :is(#pinned-topics, #inbox-recent) {
   margin: 5px 0 0;
@@ -304,7 +307,8 @@
   min-block-size: 0;
 }
 #topics-skeleton {
-  block-size: 100%;
+  margin-block-start: var(--topic-list-gap);
+  block-size: calc(100% - var(--topic-list-gap));
   overflow: clip;
 }
 #topics-skeleton i {
@@ -681,6 +685,27 @@ dialog .scope-bar button:not(.primary) {
 .topic-preview {
   color: var(--muted);
   font: 450 0.78125rem/1.2 var(--sans);
+}
+.topic-preview:empty::before {
+  /* Keep the excerpt font's baseline beside Draft before text arrives. */
+  content: '';
+  display: inline-block;
+}
+[data-preview-pending] .topic-preview:empty {
+  flex: 0 1 min(36%, 4.5rem);
+}
+[data-preview-pending] .topic-preview:empty::before {
+  inline-size: 100%;
+  block-size: 0.375rem;
+  vertical-align: 0.15em;
+  border-radius: 3px;
+  background: var(--divider);
+}
+@media (forced-colors: active) {
+  [data-preview-pending] .topic-preview:empty::before {
+    forced-color-adjust: none;
+    background: GrayText;
+  }
 }
 .topic-time {
   flex: none;

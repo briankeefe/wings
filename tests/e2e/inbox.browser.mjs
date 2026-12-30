@@ -6,6 +6,7 @@ import {dirname, join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {
   button,
+  createTopic,
   draft,
   eventually,
   origin,
@@ -28,6 +29,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   const time = number => row(number).locator('time');
   const unread = number => row(number).locator('.unread-mark');
   const nav = page.getByRole('navigation', {name: 'Topics', exact: true});
+  const pendingPreviews = nav.locator('[data-preview-pending]');
   const gear = button(page, 'App settings');
   const appearance = page.locator('.settings-row').filter({
     has: page.getByRole('heading', {name: 'Appearance', exact: true})
@@ -44,6 +46,40 @@ await run('inbox', async ({context, page, screenshot}) => {
   let wire;
   let lists = 0;
   let listed;
+  let previewGate;
+  await page.addInitScript(() => {
+    const timings = (window.inboxTimings = {});
+    const target = '[data-topic-id="topic-00000000000000000000000000000001"]';
+    new MutationObserver(() => {
+      const row = document.querySelector(target);
+      if (row?.querySelector('.topic-name').textContent)
+        timings.title ??= performance.now();
+      if (row?.querySelector('.topic-preview').textContent)
+        timings.excerpt ??= performance.now();
+      if (row?.hasAttribute('data-preview-pending'))
+        timings.pending ??= performance.now();
+    }).observe(document, {
+      attributeFilter: ['data-preview-pending'],
+      childList: true,
+      subtree: true
+    });
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (raw) {
+      const frame = JSON.parse(raw);
+      if (frame.method === 'topic.previews' && frame.params.targets.length)
+        timings.request ??= performance.now();
+      return send.call(this, raw);
+    };
+  });
+  const timings = () =>
+    page.evaluate(() =>
+      Object.fromEntries(
+        Object.entries(window.inboxTimings).map(([key, ms]) => [
+          key,
+          Math.round(ms)
+        ])
+      )
+    );
   await page.routeWebSocket('**/api/ws?*', browser => {
     wire = browser.connectToServer();
     const stock = wire;
@@ -52,14 +88,27 @@ await run('inbox', async ({context, page, screenshot}) => {
       request.push(frame);
       stock.send(raw);
     });
-    stock.onMessage(raw => {
+    stock.onMessage(async raw => {
       const frame = JSON.parse(raw);
       if (frame.result?.topics) {
         listed = frame.result.topics;
         lists++;
       }
-      if (Array.isArray(frame.result?.previews))
+      if (Array.isArray(frame.result?.previews)) {
         previewReplies.set(frame.id, frame.result.previews);
+        if (previewGate && frame.result.previews.length) {
+          const gate = previewGate;
+          previewGate = undefined;
+          if ((await gate.promise) === 'refuse')
+            return browser.send(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: frame.id,
+                error: {code: -32000, message: 'Preview refused'}
+              })
+            );
+        }
+      }
       if (typeof frame.id === 'string' && frame.id.startsWith('fixture:'))
         refused.set(frame.id, frame.error?.data?.reason);
       else browser.send(raw);
@@ -76,6 +125,7 @@ await run('inbox', async ({context, page, screenshot}) => {
     );
   const assertPrivate = async () => {
     assert.equal(await nav.locator('.topic-preview:not(:empty)').count(), 0);
+    assert.equal(await pendingPreviews.count(), 0);
     assert.doesNotMatch(
       await nav.ariaSnapshot(),
       /shortlist|brief|nearby|digest is ready/
@@ -223,8 +273,30 @@ await run('inbox', async ({context, page, screenshot}) => {
     'No other preview queues behind it'
   );
   assert.equal(await excerpt(1).textContent(), '');
+  await row(1).and(pendingPreviews).waitFor();
+  await assertAligned(loadingTitles, false);
+  assert.equal(await row(1).getAttribute('aria-description'), null);
+  const delayedTiming = await timings();
+  assert.ok(delayedTiming.pending - delayedTiming.request >= 140);
+  await page.evaluate(() => document.fonts.ready);
+  await captures('pending');
+  await page.emulateMedia({forcedColors: 'active', reducedMotion: 'reduce'});
+  await captures('pending-forced-colors');
+  await page.emulateMedia({
+    forcedColors: 'none',
+    reducedMotion: 'no-preference'
+  });
+  const theme = name =>
+    page
+      .getByRole('group', {name: 'Fixed theme'})
+      .getByRole('radio', {name, exact: true});
+  await openAppearance();
+  await theme('Mist').check();
+  await closeSettings();
+  await captures('pending-light');
   const stopped = previewRequests()[0].id;
   await openAppearance();
+  await theme('Electric blue').check();
   await preference.click();
   await closeSettings();
   await eventually(
@@ -242,6 +314,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   );
   assert.deepEqual(previewReplies.get(stopped), []);
   await assertPrivate();
+  await captures('canceled');
   await openAppearance();
   await preference.click();
   await closeSettings();
@@ -253,6 +326,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   await matches(7, 'Review tacit, laconic, and equivocal.');
   await matches(8, '08:42 train: no transfer.');
   await matches(9, 'Restore drill is the last step.');
+  assert.equal(await pendingPreviews.count(), 0);
   assert.equal(wire, heldSocket, 'Excerpts recover on the original socket');
   const completed = previewRequests().filter(frame => frame.id !== stopped);
   assert.equal(completed.length, 1, 'Cold visible rows return in one snapshot');
@@ -288,6 +362,14 @@ await run('inbox', async ({context, page, screenshot}) => {
   await page.evaluate(() => document.fonts.ready);
   await assertAligned(loadingTitles, false);
   await captures('after');
+  request.length = 0;
+  await page.reload();
+  await matches(1, 'Three options made the shortlist.');
+  assert.equal(previewRequests().length, 1, 'Fast cold load stays batched');
+  const fastTiming = await timings();
+  if (fastTiming.excerpt - fastTiming.request < 150)
+    assert.equal(fastTiming.pending, undefined, 'Fast excerpts never flash');
+  await captures('fast');
 
   const mixed = 'fixture:mixed-snapshot';
   wire.send(
@@ -393,6 +475,8 @@ await run('inbox', async ({context, page, screenshot}) => {
   );
   await closeSettings();
   assert.equal(previewRequests().length, warmRequests);
+  assert.equal(await pendingPreviews.count(), 0);
+  await captures('warm');
   assert.equal(
     await row(4).getAttribute('aria-description'),
     'Morning brief is ready.'
@@ -455,6 +539,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.match(await unread(4).textContent(), /3 unread/);
   assert.equal(await time(4).getAttribute('datetime'), latestCronTime);
 
+  const filtered = (previewGate = Promise.withResolvers());
   await page.reload();
   await row(4).waitFor();
   await openAppearance();
@@ -463,18 +548,23 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.equal(await pins.isVisible(), true);
   assert.equal(await row(1).isVisible(), true);
   await assertAligned(loadingTitles, false);
+  await row(1).and(pendingPreviews).waitFor();
   await button(page, 'Search topics').click();
+  await assertPrivate();
+  filtered.resolve();
   const search = page.getByRole('searchbox', {
     name: 'Search topics by name or recent message'
   });
   await search.fill('Printer');
   await row(2).waitFor();
+  await assertPrivate();
   assert.equal(await pins.isVisible(), false);
   assert.equal(await recent.isVisible(), false);
   await search.press('Escape');
   assert.equal(await row(1).isVisible(), true);
   assert.equal(await row(2).isVisible(), true);
   assert.equal(await pins.isVisible(), true);
+  await matches(1, 'Three options made the shortlist.');
   if (!phone) {
     await row(2).focus();
     await row(2).press('ArrowDown');
@@ -510,6 +600,20 @@ await run('inbox', async ({context, page, screenshot}) => {
     'Draft stays on one line beside its excerpt'
   );
   assert.doesNotMatch(await nav.innerHTML(), /private-unsent-draft/);
+
+  const delayed = (previewGate = Promise.withResolvers());
+  await page.reload();
+  await row(1).and(pendingPreviews).waitFor();
+  const draftMark = row(1).locator('.draft-mark');
+  await draftMark.waitFor();
+  assert.equal(await row(1).getAttribute('aria-description'), 'Draft');
+  await captures('pending-draft');
+  const pendingDraft = await draftMark.boundingBox();
+  delayed.resolve();
+  await matches(1, 'Three options made the shortlist.');
+  assert.equal(await pendingPreviews.count(), 0);
+  assert.deepEqual(await draftMark.boundingBox(), pendingDraft);
+  const settledTiming = await timings();
 
   if (phone) await page.setViewportSize({width: 320, height: 615});
   await row(8).scrollIntoViewIfNeeded();
@@ -582,6 +686,7 @@ await run('inbox', async ({context, page, screenshot}) => {
     async () => (await nav.locator('.topic-preview:not(:empty)').count()) === 0,
     'Disconnect removes previews from DOM'
   );
+  await assertPrivate();
   const cold = await context.newPage();
   await cold.goto(start);
   await cold.getByRole('heading', {name: 'Wings is offline'}).waitFor();
@@ -603,6 +708,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   await page.getByRole('separator', {name: 'Fresh context'}).waitFor();
   if (phone) await button(page, 'Back to Topics').click();
   await matches(4, '');
+  assert.equal(await row(4).and(pendingPreviews).count(), 0);
   await verifyDenied(
     'previous-binding',
     {session_id: topic(4), target: session(4)},
@@ -638,6 +744,8 @@ await run('inbox', async ({context, page, screenshot}) => {
     async () => (await firstRecent()) === topic(6),
     'Later submission leads while Build is running'
   );
+  assert.equal(await row(3).locator('.running-mark').isVisible(), true);
+  assert.equal(await row(3).and(pendingPreviews).count(), 0);
   await modelGate('release');
   await eventually(
     async () => (await firstRecent()) === topic(3),
@@ -693,6 +801,18 @@ await run('inbox', async ({context, page, screenshot}) => {
         )
     );
   await screenshot('activity-acknowledged');
+
+  await createTopic(page, 'Idle unbound topic');
+  await page.goto(start);
+  const refusedBatch = (previewGate = Promise.withResolvers());
+  await page.reload();
+  await row(3).and(pendingPreviews).waitFor();
+  const unbound = nav.getByRole('button', {name: 'Idle unbound topic'});
+  await unbound.waitFor();
+  assert.equal(await unbound.and(pendingPreviews).count(), 0);
+  refusedBatch.resolve('refuse');
+  await pendingPreviews.first().waitFor({state: 'detached'});
+  await assertPrivate();
   await page.locator('#app-gear').click();
   await button(page, 'Sign out').click();
   await eventually(
@@ -704,6 +824,9 @@ await run('inbox', async ({context, page, screenshot}) => {
     viewport,
     rail: phone ? null : 220,
     heldMs,
+    delayedTiming,
+    fastTiming,
+    settledTiming,
     delayedReply: {
       submittedAt,
       completedAt,
@@ -715,11 +838,13 @@ await run('inbox', async ({context, page, screenshot}) => {
     checked: [
       'one cold snapshot for safe same-message prose and neutral refusal',
       'held stock read, opt-out cancellation, and same-socket recovery',
+      'grace-gated static bar and stable Draft geometry through settlement',
       'delayed regular reply order and exact receipt without changing freshness',
       'literal prose next to matched emphasis',
       'warm toggle with zero requests, privacy and reload',
       'new projected event',
       'normalized paths and attachment metadata stay out of preview responses',
+      'running and unbound rows, search cancellation, and refused batch cleanup',
       'aligned loaded and empty rows, compact titles, draft, and activity time',
       'binding refusals',
       'pins and filter',

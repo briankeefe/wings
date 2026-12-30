@@ -2031,7 +2031,15 @@ function paintInboxPreview(button, value = '') {
   describeInboxRow(button);
 }
 
+function clearInboxPending(read) {
+  clearTimeout(read?.reveal);
+  if (!read || read.reveal !== undefined) return;
+  for (const id of read.entries.keys())
+    topicButtons.get(id)?.removeAttribute('data-preview-pending');
+}
+
 function clearInbox(owner) {
+  clearInboxPending(owner?.inboxReading);
   owner?.inbox?.clear();
   for (const button of topicButtons.values()) paintInboxPreview(button);
 }
@@ -2040,6 +2048,7 @@ function stopInbox(owner) {
   const read = owner?.inboxReading;
   if (!read || read.stopped) return;
   read.stopped = true;
+  clearInboxPending(read);
   for (const [id, entry] of read.entries)
     if (owner.inbox.get(id) === entry) owner.inbox.delete(id);
   void owner.client.inboxPreviews([], owner.auth.signal).catch(() => {});
@@ -2099,10 +2108,12 @@ function inboxValue(owner, id, topic) {
 function invalidateInboxTopic(owner, id) {
   owner?.inbox?.delete(id);
   const button = topicButtons.get(id);
-  if (button) paintInboxPreview(button);
+  if (!button) return;
+  button.removeAttribute('data-preview-pending');
+  paintInboxPreview(button);
 }
 
-function scheduleInbox(delay = 100) {
+function scheduleInbox(delay) {
   const owner = connection;
   if (
     !inboxAllowed(owner) ||
@@ -2114,6 +2125,9 @@ function scheduleInbox(delay = 100) {
     !visibleInboxRows.size
   )
     return;
+  // The first observer delivery already batches the initial viewport.
+  // Keep the debounce for later scroll and listing changes.
+  delay ??= owner.inbox ? 100 : 0;
   owner.inboxTimer = setTimeout(() => {
     owner.inboxTimer = undefined;
     void readVisibleInbox(owner);
@@ -2161,6 +2175,25 @@ async function readVisibleInbox(owner) {
   }
   if (!targets.length) return;
   const read = (owner.inboxReading = {entries});
+  read.reveal = setTimeout(() => {
+    read.reveal = undefined;
+    if (
+      read.stopped ||
+      !inboxAllowed(owner) ||
+      document.hidden ||
+      !topicFilter.hidden
+    )
+      return;
+    // A verified empty latest context needs no loading cue.
+    for (const [id, entry] of entries) {
+      if (
+        inbox.get(id) === entry &&
+        sameInboxActivity(entry.topic, topics.get(id)) &&
+        searchableHistory(id)?.parts.at(-1)?.size !== 0
+      )
+        topicButtons.get(id)?.setAttribute('data-preview-pending', '');
+    }
+  }, loadingGraceMs);
   try {
     const values = await owner.client.inboxPreviews(targets, owner.auth.signal);
     if (read.stopped || !inboxAllowed(owner)) return;
@@ -2176,6 +2209,7 @@ async function readVisibleInbox(owner) {
   } catch {
     // A terminal refusal stays blank until the listing invalidates its entry.
   } finally {
+    clearInboxPending(read);
     owner.inboxReading = undefined;
     scheduleInbox(0);
   }
@@ -2696,8 +2730,10 @@ function renderTopics() {
     renderTopicEmoji(button.querySelector('.topic-glyph'), topic.emoji, '#');
     paintInboxTime(button.querySelector('.topic-time'), topic.activityAt, now);
     const entry = connection?.inbox?.get(id);
-    if (entry && !sameInboxActivity(entry.topic, topic))
+    if (entry && !sameInboxActivity(entry.topic, topic)) {
       connection.inbox.delete(id);
+      button.removeAttribute('data-preview-pending');
+    }
     paintInboxPreview(button, inboxValue(connection, id, topic));
     const source = button.querySelector('.name-source');
     const label =
@@ -3492,7 +3528,11 @@ function scheduleHistory(owner) {
 function rememberHistory(owner, id, history, verified) {
   rememberTopicHistory(cacheScope, id, history);
   const entry = cachedTopicHistory(cacheScope, id);
-  if (verified && entry) owner.searchable.add(entry);
+  if (verified && entry) {
+    owner.searchable.add(entry);
+    if (entry.parts.at(-1)?.size === 0)
+      topicButtons.get(id)?.removeAttribute('data-preview-pending');
+  }
   updateRecentMessages();
 }
 
