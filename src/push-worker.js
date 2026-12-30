@@ -473,8 +473,6 @@ self.addEventListener('fetch', event => {
 
 let previewEpoch = 0;
 const pendingScheduled = new Map();
-const incidentWorker = self.registration.scope === `${self.location.origin}/api/diagnostics/`;
-const incidentTag = 'wings-diagnostics';
 
 async function closePreviews() {
   for (const card of await self.registration.getNotifications())
@@ -482,12 +480,6 @@ async function closePreviews() {
 }
 
 self.addEventListener('message', event => {
-  if (incidentWorker && event.data === 'clear-diagnostics') {
-    event.waitUntil(self.registration.getNotifications({tag: incidentTag}).then(cards => {
-      for (const card of cards) card.close();
-    }));
-    return;
-  }
   if (event.data !== 'clear-previews') return;
   previewEpoch++;
   event.waitUntil(closePreviews());
@@ -563,33 +555,6 @@ self.addEventListener('push', event => {
   } catch {
     return;
   }
-  if (incidentWorker) {
-    if (item?.diagnostics === true && Object.keys(item).length === 1)
-      event.waitUntil((async () => {
-        const sub = await self.registration.pushManager.getSubscription();
-        if (!sub) return;
-        const authorized = await fetch('/api/diagnostics', {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          redirect: 'error',
-          headers: {'Content-Type': 'application/json'},
-          signal: AbortSignal.timeout(8000),
-          body: JSON.stringify({
-            action: 'delivery',
-            subscription: {endpoint: sub.endpoint, keys: sub.toJSON().keys}
-          })
-        });
-        if (authorized.status !== 204) return;
-        await self.registration.showNotification('Wings', {
-          body: 'A Wings failure needs attention. Open Diagnostics for details.',
-          icon: '/channels-icon-192.png',
-          tag: incidentTag,
-          data: {diagnostics: true}
-        });
-      })().catch(() => {}));
-    return;
-  }
   if (typeof item?.topic !== 'string' || !topicId.test(item.topic)) return;
   const reply = typeof item.event === 'string' && replyId.test(item.event);
   if (
@@ -608,12 +573,6 @@ self.addEventListener('push', event => {
 });
 
 self.addEventListener('notificationclick', event => {
-  if (incidentWorker && event.notification.data?.diagnostics === true && !event.action) {
-    event.notification.close();
-    // An ordinary Wings window may hold a live call, draft, or unfinished dialog.
-    event.waitUntil(clients.openWindow('/diagnostics'));
-    return;
-  }
   const topic = event.notification.data?.topic;
   if (typeof topic !== 'string' || !topicId.test(topic)) return;
   const id = event.notification.data?.event;

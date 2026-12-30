@@ -1,11 +1,29 @@
 import assert from 'node:assert/strict';
-import {readFile, writeFile} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
+import {readFile, rename, stat, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {button, createTopic, draft, eventually, origin, run, status} from './browser.mjs';
 
 const directory = process.env.CHANNELS_TEST_FIXTURE;
 const model = process.env.CHANNELS_TEST_MODEL;
 const canary = 'disposable-private-canary';
+const device = process.argv[2];
+const artifacts = process.env.CHANNELS_TEST_ARTIFACTS;
+const store = join(directory, 'topics.sqlite.diagnostics');
+const registry = join(directory, 'topics.sqlite');
+const query = (file, sql, ...bindings) => {
+  const db = new DatabaseSync(file, {readOnly: true});
+  try {
+    db.exec('PRAGMA busy_timeout=250');
+    return db.prepare(sql).all(...bindings);
+  } finally {
+    db.close();
+  }
+};
+const ledger = () => query(store, `SELECT stamp,source,kind,operation,trace,version,frames,step,status
+  FROM incidents ORDER BY id DESC`).map(Object.values);
+const owners = () => query(store, 'SELECT DISTINCT owner FROM incidents').map(row => row.owner);
 const uuid = /^[0-9a-f-]{36}$/;
 const fault = value => writeFile(join(directory, 'fault'), value);
 const readRows = async file => {
@@ -27,6 +45,7 @@ const release = async (context, name) => {
 await run('incident-monitor', async ({context, page, screenshot}) => {
   await page.emulateMedia({reducedMotion: 'reduce'});
   let successfulListings = 0;
+  let clientBuild;
   page.on('websocket', socket => {
     const listings = new Set();
     socket.on('framesent', ({payload}) => {
@@ -42,31 +61,32 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   const request = (action, fields = {}, options = {}) => context.request.post(`${origin}/api/diagnostics`, {
     headers: {Origin: origin, ...options}, data: {action, build: clientBuild, ...fields}
   });
-  const incidents = async (kind, count = 1, timeout = 15000) => eventually(async () => {
-    const response = await request('snapshot');
-    if (!response.ok()) return false;
-    const snapshot = await response.json();
-    const entries = snapshot.events.filter(event => event[2] === kind);
+  const incidents = (kind, count = 1, timeout = 15000) => eventually(() => {
+    const entries = ledger().filter(event => event[2] === kind);
     return entries.length >= count && entries;
   }, `Expected ${count} ${kind} incidents`, timeout);
-  const traced = (id, kind) => eventually(async () => {
-    const result = await (await request('snapshot')).json();
-    return result.events.find(row => row[2] === kind && row[4] === id);
-  }, `Missing ${kind} for ${id}`);
+  const traced = (id, kind) => eventually(() =>
+    ledger().find(row => row[2] === kind && row[4] === id), `Missing ${kind} for ${id}`);
   const closeSettings = async () => {
     await page.keyboard.press('Escape');
     await eventually(async () => !(await page.locator('#options').evaluate(el => el.open)), 'Settings did not close');
   };
-  const probe = async () => {
-    const checked = page.waitForResponse(response =>
+  const probe = async (tab = page) => {
+    const checked = tab.waitForResponse(response =>
       response.url().endsWith('/api/diagnostics') &&
       response.request().postDataJSON()?.action === 'check' && response.ok());
-    await page.evaluate(() => dispatchEvent(new Event('online')));
-    await checked;
+    await tab.evaluate(() => dispatchEvent(new Event('online')));
+    return (await checked).json();
   };
   const gear = page.locator('#app-gear');
-  const attention = () => page.locator('#incidents-attention').textContent();
-  const emitException = line => page.evaluate(({origin, canary, line}) => {
+  const assertQuiet = async () => {
+    assert.equal(await gear.getAttribute('title'), 'App settings');
+    assert.equal(await gear.getAttribute('aria-describedby'), null);
+    assert.equal(await gear.getAttribute('data-diagnostics-attention'), null);
+    assert.equal(await gear.evaluate(el => getComputedStyle(el, '::after').content), 'none');
+    assert.equal(await page.locator('#incidents-attention, #incidents, #incident-push, #incident-page').count(), 0);
+  };
+  const emitException = (line, tab = page) => tab.evaluate(({origin, canary, line}) => {
     window.dispatchEvent(new ErrorEvent('error', {
       filename: `${origin}/ui.js`, lineno: line, colno: 7, message: canary
     }));
@@ -76,15 +96,21 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
       await page.goto(`${origin}/#/topics`);
     await button(page, 'App settings').click();
   };
-  const showIncidents = async () => {
-    if (!(await page.locator('#options').evaluate(el => el.open))) await settings();
-    if (!(await page.locator('#incidents').evaluate(el => el.open))) await page.locator('#incidents > summary').click();
-    await eventually(async () => {
-      const message = await page.locator('#incidents-status').textContent();
-      return message && !message.startsWith('Checking') && await button(page, 'Check again').isEnabled();
-    }, 'Incident disclosure did not finish');
+  const timings = page.locator('#send-diagnostics');
+  const jobs = page.locator('#scheduled-jobs > summary');
+  const haveTimings = async () => {
+    await settings();
+    await timings.locator('summary').click();
+    await timings.getByText('1 of 100 sends saved on this device.').waitFor();
+    await closeSettings();
   };
-  const position = async () => page.locator('#diagnostics-title').evaluate(el => el.closest('section').scrollIntoView({block: 'start'}));
+  const notifications = data => context.request.post(`${origin}/api/notifications`, {headers: {Origin: origin}, data});
+  const captureSettings = async stage => {
+    const section = page.locator('section[aria-labelledby="diagnostics-title"]');
+    await section.scrollIntoViewIfNeeded();
+    await screenshot(`${stage}-settings`);
+    await section.screenshot({path: join(artifacts, `incident-monitor-${device}-${stage}-diagnostics.png`)});
+  };
   const boundary = async (method, previous = 0) => eventually(async () => {
     const rows = (await readRows('stock-boundary.jsonl')).filter(x => x.method === method);
     return rows.length > previous && rows.at(-1);
@@ -95,51 +121,97 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   await page.goto(`${origin}/#/topics`);
   await page.locator('#app[data-page="topics"]').waitFor();
   await gear.waitFor();
-  await screenshot('before-attention');
+  const gearBox = await gear.boundingBox();
+  const legacy = await context.newPage();
+  await legacy.goto(`${origin}/#/topics`);
+  const before = clientBuild = await build();
+  assert.match(before, /^[0-9a-f]{16}\.[0-9a-f]{32}$/);
+  await emitException(17);
+  await eventually(() => gear.getAttribute('data-diagnostics-attention').then(value => value !== null),
+    'The unchanged base did not render its incident cue');
+  await probe(legacy);
+  await eventually(async () => (await legacy.locator('#incidents-attention').textContent()) === 'Incidents need attention.',
+    'The old tab did not receive the baseline cue');
+  const legacyDocument = await legacy.evaluate(() => performance.timeOrigin);
+  const old = await (await request('snapshot')).json();
+  assert.ok(old.events.some(row => row[2] === 'js-exception'));
+  await page.mouse.move(8, 185);
+  await screenshot('before-gear');
   await settings();
-  assert.equal(await build(), undefined);
-  assert.equal(await page.locator('#incidents').count(), 0);
-  await position();
-  await screenshot('before');
+  await page.getByText('View incidents').waitFor();
+  await captureSettings('before');
+  await closeSettings();
+
+  const subscription = kind => ({endpoint: `https://fcm.googleapis.com/fcm/send/${kind}`,
+    keys: {auth: Buffer.alloc(16, 2).toString('base64url'), p256dh: old.pushKey}});
+  const normal = subscription('existing-categories');
+  const retired = subscription('private-diagnostics');
+  for (const kind of ['scheduled', 'replies']) {
+    assert.equal((await notifications({action: 'set', kind, enabled: true, ...normal})).status(), 200);
+  }
+  assert.equal((await request('alerts', {subscription: normal, enabled: true})).status(), 400);
+  assert.equal((await request('alerts', {subscription: retired, enabled: true})).status(), 200);
+  assert.equal((await request('delivery', {build: undefined, subscription: retired})).status(), 204);
+  const normalState = {scheduled: true, replies: true, previews: false};
+  const retiredEntry = () => query(registry, 'SELECT id, started FROM push_incident_devices');
+  const retiredBefore = retiredEntry();
+  assert.equal(retiredBefore.length, 1);
 
   await release(context, 'candidate');
-  assert.equal(await page.locator('#incidents').count(), 0, 'Pre-instrumentation tab did not gain a detector');
-  const coldWithOldTab = await context.newPage();
-  await coldWithOldTab.goto(`${origin}/#/diagnostics`);
-  await coldWithOldTab.getByRole('heading', {name: 'Diagnostics', level: 1}).waitFor();
-  await coldWithOldTab.getByText(/No incidents recorded/).waitFor();
-  assert.equal(await page.locator('#incidents').count(), 0);
-  await coldWithOldTab.close();
-  await page.addInitScript(() => {
-    // This run substitutes both the browser notification permission and the transport.
-    // Headless Chromium denies notifications on this loopback HTTP origin.
-    Object.defineProperties(Notification, {
-      permission: {get: () => 'granted'},
-      requestPermission: {value: async () => 'granted'}
-    });
-  });
-  await page.goto(bookmark);
-  await page.evaluate(async () => {
-    await navigator.serviceWorker.register('/push-worker.js');
-    await navigator.serviceWorker.ready;
-  });
+  const neutral = await probe(legacy);
+  assert.equal(neutral.version, before.split('.')[0]);
+  assert.deepEqual(neutral.attention, [null, null]);
+  await eventually(async () => (await legacy.locator('#incidents-attention').textContent()) === '',
+    'Already-open tab kept server-generated attention');
+  assert.equal(await legacy.locator('#app-gear').getAttribute('title'), 'App settings');
+  await button(legacy, 'App settings').click();
+  await legacy.getByText('View incidents', {exact: true}).click();
+  await legacy.getByText('Couldn’t load incidents.', {exact: false}).waitFor();
+  assert.equal(await legacy.locator('#incident-groups').textContent(), '');
+  assert.equal(await legacy.evaluate(() => performance.timeOrigin), legacyDocument);
+  await emitException(18, legacy);
+  const legacyReport = await eventually(() =>
+    ledger().find(row => row[6] === '[["ui.js",18,7]]'), 'Legacy tab could no longer report');
+  assert.equal(legacyReport[5], before.split('.')[0]);
+  assert.equal(await legacy.locator('#app-gear').getAttribute('data-diagnostics-attention'), null);
+  await legacy.close();
   await page.reload();
-  await status(page, 'Ready');
-  assert.equal(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL), `${origin}/push-worker.js`);
-  let clientBuild = await build();
+  await gear.waitFor();
+  clientBuild = await build();
   assert.match(clientBuild, /^[0-9a-f]{16}\.[0-9a-f]{32}$/);
   const initialBuild = clientBuild.split('.')[0];
-  const first = await (await request('snapshot')).json();
+  assert.notEqual(clientBuild, before);
+  const first = await (await request('check')).json();
+  assert.deepEqual(Object.keys(first).sort(), ['attention', 'lease', 'version']);
   assert.equal(first.version, initialBuild);
-  assert.deepEqual(first.events, []);
+  await emitException(17);
+  await eventually(() => ledger().some(row => row[5] === initialBuild && row[6] === '[["ui.js",17,7]]'),
+    'Candidate browser exception not in local ledger');
+  await assertQuiet();
+  assert.deepEqual(await gear.boundingBox(), gearBox);
+  await page.mouse.move(8, 185);
+  await screenshot('after-gear');
+  await settings();
+  await captureSettings('after');
+  await closeSettings();
 
   const signedOut = await context.browser().newContext();
   assert.equal((await signedOut.request.post(`${origin}/api/diagnostics`, {
-    headers: {Origin: origin}, data: {action: 'snapshot', build: clientBuild}
+    headers: {Origin: origin}, data: {action: 'check', build: clientBuild}
   })).status(), 401);
   await signedOut.close();
-  assert.equal((await request('snapshot', {}, {Origin: 'https://other.invalid'})).status(), 403);
-  assert.equal((await request('snapshot', {build: `${initialBuild}.${'0'.repeat(32)}`})).status(), 400);
+  assert.equal((await request('check', {}, {Origin: 'https://other.invalid'})).status(), 403);
+  assert.equal((await request('check', {build: `${initialBuild}.${'0'.repeat(32)}`})).status(), 400);
+  for (const [action, fields] of [
+    ['snapshot'], ['view'], ['alerts', {subscription: retired, enabled: true}],
+    ['delivery', {build: undefined, subscription: retired}]
+  ]) {
+    const response = await request(action, fields);
+    assert.equal(response.status(), 410);
+    assert.equal(await response.text(), '410: Gone');
+  }
+  assert.equal((await notifications({action: 'set', kind: 'replies', enabled: true, ...retired})).status(), 400);
+  assert.deepEqual(await (await notifications({action: 'status', ...normal})).json(), normalState);
   for (const event of [
     {kind: 'stock-http-error', operation: 'scheduled-jobs', trace: crypto.randomUUID()},
     {kind: 'js-exception', operation: 'script', message: canary},
@@ -149,73 +221,41 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   assert.equal((await request('report', {lease: '0'.repeat(64), events: [{kind: 'js-exception', operation: 'script'}]})).status(), 403);
   assert.equal((await request('report', {lease: first.lease, events: Array(8).fill({kind: 'js-exception', operation: 'script', message: canary.repeat(30)})})).status(), 413);
 
+  await page.goto(bookmark);
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.register('/push-worker.js');
+    await navigator.serviceWorker.ready;
+  });
+  await page.reload();
+  await status(page, 'Ready');
+  assert.equal(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL), `${origin}/push-worker.js`);
+  const beforeHealthy = ledger().length;
   // A real send through the proxy and stock. Neither its text nor the draft is diagnostic input.
   await draft(page).fill(`Healthy send ${canary}`);
   await button(page, 'Send').click();
   await eventually(() => page.locator('#thread article[data-role=assistant]').count(), 'No healthy stock model reply');
   await status(page, 'Ready');
-  await showIncidents();
-  assert.match(await page.locator('#incidents-status').textContent(), /No incidents recorded/);
-  assert.equal(await page.locator('#send-diagnostics').count(), 1);
-  await position();
-  await screenshot('after-healthy');
+  await haveTimings();
+  await page.goto(bookmark);
+  await status(page, 'Ready');
   await context.setOffline(true);
   await eventually(() => page.evaluate(() => !navigator.onLine), 'Offline state not observed');
   const reconnected = page.waitForEvent('websocket', socket => socket.url().includes('/api/ws?'));
   await context.setOffline(false);
   await reconnected;
-  await button(page, 'Check again').click();
-  await eventually(async () => /No incidents recorded/.test(await page.locator('#incidents-status').textContent()),
-    'Routine offline/reconnect produced an incident');
-  await closeSettings();
-  await page.goto(`${origin}/#/topics`);
-  await page.locator('#app[data-page="topics"]').waitFor();
-  await gear.waitFor();
-  const gearGeometry = await gear.boundingBox();
-  await emitException(17);
-  await eventually(async () => (await attention()) === 'Incidents need attention.',
-    'A browser-only failure did not reach the normal settings gear');
-  assert.deepEqual(await gear.boundingBox(), gearGeometry);
-  assert.equal(await gear.getAttribute('aria-describedby'), 'incidents-attention');
-  assert.equal(await gear.getAttribute('title'), 'App settings: Incidents need attention.');
-  await screenshot('attention');
-  await showIncidents();
-  await eventually(async () => (await attention()) === '', 'Viewed alert did not clear');
+  await status(page, 'Ready');
   await probe();
-  assert.equal(await attention(), '');
-  assert.deepEqual(await readRows('push-sink.jsonl'), []);
+  assert.equal(ledger().length, beforeHealthy, 'Healthy send or offline/reconnect produced an incident');
+  await page.goto(`${origin}/#/topics`);
+  await gear.waitFor();
+  await assertQuiet();
+  await settings();
 
-  const legacyRequest = data => context.request.post(`${origin}/api/notifications`, {headers: {Origin: origin}, data});
-  const subscription = kind => ({endpoint: `https://fcm.googleapis.com/fcm/send/${kind}`,
-    keys: {auth: Buffer.alloc(16, 2).toString('base64url'), p256dh: first.pushKey}});
-  const legacySub = subscription('existing-categories');
-  for (const kind of ['scheduled', 'replies']) {
-    assert.equal((await legacyRequest({action: 'set', kind, enabled: true, ...legacySub})).status(), 200);
-  }
-  assert.equal((await request('alerts', {subscription: legacySub, enabled: true})).status(), 400);
-  const sub = subscription('private-diagnostics');
-  await page.evaluate(data => {
-    // Chromium may contact real push providers on subscribe. Use an inert subscription
-    // only for the actual Diagnostics registration; the server transport is a local sink.
-    let subscribed = false;
-    const fake = {endpoint: data.endpoint, toJSON: () => data, unsubscribe: async () => {subscribed = false; return true;}};
-    PushManager.prototype.getSubscription = async () => subscribed ? fake : null;
-    PushManager.prototype.subscribe = async () => { subscribed = true; return fake; };
-  }, sub);
-  const push = page.getByRole('switch', {name: 'Private push alerts'});
-  assert.equal(await push.getAttribute('aria-checked'), 'false');
-  await push.click();
-  await eventually(async () => (await push.getAttribute('aria-checked')) === 'true', 'Diagnostics push was not opted in');
-  assert.ok((await page.evaluate(() => navigator.serviceWorker.getRegistrations().then(registrations => registrations.map(registration => registration.scope)))).includes(`${origin}/api/diagnostics/`));
-  assert.equal((await context.request.post(`${origin}/api/diagnostics`, {
-    headers: {Origin: origin}, data: {action: 'delivery', subscription: sub}
-  })).status(), 204);
-
-  // Scheduled jobs hits the real stock /api/cron/jobs boundary first. One 500 plus
-  // a repeat produces one push, and the disclosure shows both layers for the same ID.
-  const jobs = page.locator('#scheduled-jobs > summary');
+  // Scheduled jobs hits real stock first. Actionable errors remain in Settings,
+  // while correlated browser/Hermes receipts are only in the host ledger.
   await fault('http-fail');
   await jobs.click();
+  await page.getByText('Could not load jobs.', {exact: false}).waitFor();
   const firstHTTP = await boundary('scheduled-jobs');
   assert.equal(firstHTTP.status, 200);
   assert.match(firstHTTP.id, uuid);
@@ -228,11 +268,8 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   assert.notEqual(secondHTTP.id, firstHTTP.id);
   await incidents('stock-http-error', 2);
   await incidents('http-failed', 2);
-  const sent = await eventually(async () => {
-    const payload = await readRows('push-sink.jsonl');
-    return payload.length && payload;
-  }, 'No alert reached local push sink');
-  assert.deepEqual(sent, [['private-diagnostics', {diagnostics: true}]]);
+  await assertQuiet();
+  assert.deepEqual(await readRows('push-sink.jsonl'), []);
   await jobs.click();
 
   await fault('http-timeout');
@@ -275,19 +312,15 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   const rpcTrace = rpcRequest.id.split(':')[0];
   assert.match(rpcTrace, uuid);
   assert.ok(rpc.some(event => event[4] === rpcTrace && event[7] === 'session.active_list'));
-  await fault('');
-  const disconnected = await incidents('rpc-disconnected');
-  assert.ok(disconnected.some(event => event[4] === rpcTrace));
-  assert.ok((await incidents('socket-disconnected')).length);
+  await traced(rpcTrace, 'rpc-disconnected');
+  await incidents('socket-disconnected');
   await eventually(() => successfulListings > beforeFault, 'Topic listing did not recover after RPC timeout');
 
   const priorRPC = (await readRows('stock-boundary.jsonl')).filter(x => x.method === 'session.active_list').length;
   beforeFault = successfulListings;
   await fault('rpc-disconnect');
   const brokenSocket = await boundary('session.active_list', priorRPC);
-  await fault('');
-  const dropped = await incidents('stock-disconnected');
-  assert.equal(dropped[0][4], brokenSocket.id.split(':')[0]);
+  await traced(brokenSocket.id.split(':')[0], 'stock-disconnected');
   await eventually(() => successfulListings > beforeFault, 'Topic listing did not recover after WebSocket disconnect');
 
   // Throw and reject on named Wings source locations without serializing any message/stack text.
@@ -304,35 +337,37 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
     error.stack = `Error: ${canary}\n at secret(${origin}/ui.js:42:8)\n at bad(https://other.invalid/${canary}:9:7)`;
     void Promise.reject(error);
   }, {origin, canary});
-  const js = await incidents('js-exception', 4);
+  const js = await incidents('js-exception', 6);
   assert.equal(js.filter(event => event[6] === '[["ui.js",31,7]]').length, 2);
   assert.equal((await incidents('unhandled-rejection'))[0][6], '[["ui.js",42,8]]');
-  await button(page, 'Check again').click();
-  const group = page.locator('#incident-groups details').filter({hasText: 'Hermes HTTP error'}).first();
-  await group.locator('summary').click();
-  await group.locator('ol code').first().waitFor({state: 'visible'});
-  assert.match(await group.textContent(), new RegExp(firstHTTP.id));
-  assert.match(await group.textContent(), /Browser · HTTP request failed/);
-  assert.match(await group.textContent(), /2 events/);
-  await position();
-  await screenshot('after');
-  await group.evaluate(element => element.scrollIntoView({block: 'start'}));
-  await screenshot('trace');
-  assert.equal((await readRows('push-sink.jsonl')).length, 1, 'Failures inside cooldown sent extra push');
-  assert.deepEqual(await (await legacyRequest({action: 'status', ...legacySub})).json(),
-    {scheduled: true, replies: true, previews: false});
-  await push.click();
-  await eventually(async () => (await push.getAttribute('aria-checked')) === 'false', 'Diagnostics push did not turn off');
-  assert.equal((await context.request.post(`${origin}/api/diagnostics`, {
-    headers: {Origin: origin}, data: {action: 'delivery', subscription: sub}
-  })).status(), 403);
+  await assertQuiet();
   assert.equal((await incidents('http-timeout')).length, 1, 'Deliberate cancellation was reported as a timeout');
-  const snapshot = await (await request('snapshot')).json();
-  const contents = await readFile(join(directory, 'topics.sqlite.diagnostics'));
-  for (const text of [canary, bookmark, new URL(bookmark).hash.slice(8), clientBuild, first.lease, sub.endpoint]) {
-    assert.ok(!JSON.stringify(snapshot.events).includes(text), 'Snapshot leaked a privacy canary');
+  const contents = await readFile(store);
+  for (const text of [canary, bookmark, new URL(bookmark).hash.slice(7), clientBuild, first.lease, retired.endpoint]) {
     assert.ok(!contents.includes(text), 'Ledger leaked a privacy canary');
   }
+  assert.equal((await stat(store)).mode & 0o777, 0o600);
+  const topic = new URL(bookmark).hash.slice(7);
+  const [{segment}] = query(registry, 'SELECT segment FROM segments WHERE topic=? ORDER BY recent DESC LIMIT 1', topic);
+  // Publish disposable event metadata, never a real external notification.
+  const matrix = join(directory, 'matrix.json');
+  const index = JSON.parse(await readFile(matrix, 'utf8'));
+  const stamp = Date.now() / 1000;
+  const scheduled = 'a'.repeat(32);
+  const reply = 'reply:424242';
+  await writeFile(`${matrix}.next`, JSON.stringify({
+    ...index, generated_at: stamp, cron: [[segment, scheduled, stamp]], replies: [[segment, reply, stamp]]
+  }));
+  await rename(`${matrix}.next`, matrix);
+  const sent = await eventually(async () => {
+    const rows = await readRows('push-sink.jsonl');
+    return rows.length >= 2 && rows;
+  }, 'Ordinary reply and scheduled result did not reach the local push sink', 20000);
+  assert.deepEqual(sent, [
+    ['existing-categories', {topic, event: scheduled}],
+    ['existing-categories', {topic, event: reply}]
+  ]);
+  assert.deepEqual(retiredEntry(), retiredBefore, 'Retired database rows were changed');
 
   await closeSettings();
   if (page.url() !== bookmark) await page.goto(bookmark);
@@ -347,19 +382,14 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   const dialog = page.locator('#topic-settings');
   assert.equal(await dialog.isVisible(), true);
   const dedicated = await context.newPage();
-  for (const route of ['/#/diagnostics', '/diagnostics']) {
-    await dedicated.goto(origin + route);
-    await dedicated.getByRole('heading', {name: 'Diagnostics', level: 1}).waitFor();
-    await dedicated.locator('#incident-groups summary').first().waitFor();
-    assert.equal(await dedicated.locator('#options, #topic-settings, #feed').count(), 0);
-    if (route === '/diagnostics') {
-      await dedicated.screenshot({path: join(process.env.CHANNELS_TEST_ARTIFACTS,
-        `incident-monitor-${process.argv[2]}-dedicated.png`)});
-    }
-  }
+  assert.equal((await dedicated.goto(`${origin}/diagnostics`)).status(), 404);
+  assert.doesNotMatch(await dedicated.locator('body').textContent(), /View incidents|Trace /);
+  await dedicated.goto(`${origin}/#/diagnostics`);
+  await dedicated.waitForURL(`${origin}/#/topics`);
+  assert.equal(await dedicated.locator('#incidents, #incident-page').count(), 0);
   assert.equal(await dialog.isVisible(), true);
   assert.equal(await resume(), lastChat);
-  await dedicated.getByRole('link', {name: 'Open Wings'}).click();
+  await dedicated.goto(`${origin}/`);
   await status(dedicated, 'Ready');
   assert.equal(dedicated.url(), bookmark);
   await dedicated.close();
@@ -367,22 +397,24 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   await eventually(async () => !(await dialog.isVisible()), 'Original topic dialog did not close');
   assert.equal(await draft(page).inputValue(), `Unsent ${canary}`);
   const liveDocument = await page.evaluate(() => performance.timeOrigin);
+  // Suppress lease probes briefly: the normal connection's verified identity
+  // request must record the served build change even in a continuously open tab.
+  const noLeaseProbe = route => route.request().postDataJSON()?.action === 'check'
+    ? route.abort() : route.continue();
+  await page.route('**/api/diagnostics', noLeaseProbe);
   await release(context, 'update');
   if (!(await gear.isVisible())) await page.goto(`${origin}/#/topics`);
-  await probe();
-  await eventually(async () => (await attention()).includes('Wings update available.'),
-    'Stale build did not reach the normal gear');
-  await showIncidents();
-  assert.match(await page.locator('#incidents-status').textContent(), /Wings now serves/);
-  assert.ok(!(await attention()).includes('Wings update available.'));
-  await probe();
-  assert.ok(!(await attention()).includes('Wings update available.'), 'The same acknowledged update was announced again');
-  const update = (await incidents('outdated'))[0];
+  await assertQuiet();
+  const update = await eventually(() => ledger().find(row => row[2] === 'outdated' && row[5] === initialBuild),
+    'No silent observation of the newer build');
+  await page.unroute('**/api/diagnostics', noLeaseProbe);
   assert.equal(update[5], initialBuild);
   assert.notEqual(update[7], initialBuild);
   assert.equal(await page.evaluate(() => performance.timeOrigin), liveDocument);
-  await position();
-  await screenshot('stale');
+  await screenshot('after-update-gear');
+  await settings();
+  await assertQuiet();
+  await captureSettings('after-update');
   await closeSettings();
   if (page.url() !== bookmark) await page.goto(bookmark);
   assert.equal(await draft(page).inputValue(), `Unsent ${canary}`);
@@ -391,9 +423,14 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   clientBuild = await build();
   assert.equal(clientBuild.split('.')[0], update[7]);
   assert.equal(await draft(page).inputValue(), `Unsent ${canary}`);
-  await showIncidents();
-  assert.match(await page.locator('#incidents-status').textContent(), /is current/);
-
+  await haveTimings();
+  await page.goto(`${origin}/#/topics`);
+  await gear.waitFor();
+  await assertQuiet();
+  await screenshot('after-refresh-gear');
+  await settings();
+  await assertQuiet();
+  await captureSettings('after-refresh');
   await closeSettings();
   if (page.url() !== bookmark) await page.goto(bookmark);
   await page.addInitScript(() => {
@@ -404,13 +441,12 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   assert.equal(await build(), undefined);
   assert.equal(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL), `${origin}/push-worker.js`);
   await emitException(99);
-  const unknownJS = await eventually(async () => {
-    const response = await (await request('snapshot')).json();
-    return response.events.find(row => row[2] === 'js-exception' && row[6] === '[[\"ui.js\",99,7]]');
-  }, 'Controlled page without Server-Timing did not report its exception');
+  const unknownJS = await eventually(() => ledger().find(row =>
+    row[2] === 'js-exception' && row[6] === '[["ui.js",99,7]]'),
+    'Controlled page without Server-Timing did not report its exception');
   assert.equal(unknownJS[5], null);
-  await showIncidents();
-  assert.match(await page.locator('#incidents-status').textContent(), /Client version unavailable/);
+  await settings();
+  await assertQuiet();
   const priorHTTP = (await readRows('stock-boundary.jsonl')).filter(x => x.method === 'scheduled-jobs').length;
   await fault('http-invalid');
   await jobs.click();
@@ -421,42 +457,60 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   const priorSocket = (await readRows('stock-boundary.jsonl')).filter(x => x.method === 'session.active_list').length;
   await fault('rpc-disconnect');
   const unknownRPC = await boundary('session.active_list', priorSocket);
-  await fault('');
   assert.equal((await traced(unknownRPC.id.split(':')[0], 'rpc-disconnected'))[5], null);
   assert.equal((await traced(unknownRPC.id.split(':')[0], 'stock-disconnected'))[5], null);
 
-  // Roll back app code only, leaving the real topic registry and sidecar intact.
+  // Roll back the code only. Deploying again must not require resetting any state.
   await release(context, 'baseline');
   await page.goto(bookmark);
   await page.reload();
   await status(page, 'Ready');
-  assert.equal(await build(), undefined);
   assert.equal(await draft(page).inputValue(), `Unsent ${canary}`);
-  assert.deepEqual(await (await legacyRequest({action: 'status', ...legacySub})).json(),
-    {scheduled: true, replies: true, previews: false});
+  assert.equal((await request('snapshot', {build: before})).status(), 200);
+  assert.deepEqual(retiredEntry(), retiredBefore);
+  assert.deepEqual(await (await notifications({action: 'status', ...normal})).json(), normalState);
 
   await release(context, 'update');
+  await page.goto(`${origin}/#/topics`);
+  await page.reload();
+  await gear.waitFor();
+  await assertQuiet();
+  await settings();
+  await timings.locator('summary').click();
+  await timings.getByText('1 of 100 sends saved on this device.').waitFor();
+  await button(page, 'Clear send timings').click();
+  await button(page, 'Clear timings').click();
+  await timings.getByText('Send timings cleared.').waitFor();
+  assert.equal(owners().length, 1);
+  await button(page, 'Sign out').click();
+  await page.waitForURL(url => url.pathname === '/login');
+  assert.equal((await request('check')).status(), 401);
+  assert.equal((await request('report', {lease: first.lease, events: [
+    {kind: 'js-exception', operation: 'script'}
+  ]})).status(), 401);
+
   assert.equal((await context.request.get(`${model}/wings-other-account`)).status(), 204);
-  await eventually(async () => (await request('snapshot')).status() === 401, 'Old stock account was not revoked');
-  const other = await context.browser().newContext();
-  try {
-    assert.equal((await other.request.post(`${origin}/auth/password-login`, {
-      headers: {Origin: origin},
-      data: {provider: 'basic', username: 'other-fixture', password: process.env.CHANNELS_TEST_PASSWORD, next: '/'}
-    })).status(), 200);
-    const otherSnapshot = await other.request.post(`${origin}/api/diagnostics`, {
-      headers: {Origin: origin}, data: {action: 'snapshot', build: clientBuild}
-    });
-    assert.equal(otherSnapshot.status(), 200);
-    assert.deepEqual((await otherSnapshot.json()).events, []);
-  } finally {
-    await other.close();
-  }
-  return {stock: '8fc0374', firstBuild: initialBuild, servedUpdate: update[7],
+  await eventually(async () => (await context.request.post(`${origin}/auth/password-login`, {
+    headers: {Origin: origin},
+    data: {provider: 'basic', username: 'other-fixture', password: process.env.CHANNELS_TEST_PASSWORD, next: '/'}
+  })).status() === 200, 'Second fixture account could not sign in');
+  const next = await (await request('check')).json();
+  assert.notEqual(next.lease, first.lease);
+  const event = {kind: 'js-exception', operation: 'script', frames: [['ui.js', 100, 7]]};
+  assert.equal((await request('report', {lease: first.lease, events: [event]})).status(), 403);
+  assert.equal((await request('report', {lease: next.lease, events: [event]})).status(), 200);
+  await eventually(() => owners().length === 2, 'No private partition for the second stock account');
+  assert.equal((await request('snapshot')).status(), 410);
+  return {stock: '8fc0374', beforeBuild: before.split('.')[0], firstBuild: initialBuild, servedUpdate: update[7],
     httpTrace: firstHTTP.id, rpcTrace, stockWireId: rpcRequest.id,
-    alerts: [{scope: 'separate diagnostics registration', payload: sent[0][1]}],
-    healthySend: true, healthyOfflineReconnect: true, draftPreserved: true,
+    push: {ordinary: sent.map(([, item]) => item.event), private: 0, oldDeliveryStatus: 410},
+    healthySend: true, healthyOfflineReconnect: true, draftPreserved: true, sendTimingsCleared: true,
     installedWorkerControlled: true, unknownBuildCollected: ['javascript', 'http', 'websocket'],
-    dedicatedColdLink: 'Opened both paths without changing the original stock chat or dialog',
-    privacy: 'snapshot and raw sidecar canaries absent; second verified stock account has no records'};
+    retiredRoutes: {'/diagnostics': 404, '/#/diagnostics': 'Topics', 'snapshot/view': 410},
+    privacy: 'raw sidecar canaries absent; old lease rejected across signed-out and second-account boundaries'};
+}).finally(async () => {
+  if (existsSync(store)) await writeFile(join(artifacts, `incident-monitor-${device}-local-ledger.json`),
+    JSON.stringify(ledger(), null, 2) + '\n', {mode: 0o600});
+  await writeFile(join(artifacts, `incident-monitor-${device}-stock-boundary.json`),
+    JSON.stringify(await readRows('stock-boundary.jsonl'), null, 2) + '\n', {mode: 0o600});
 });

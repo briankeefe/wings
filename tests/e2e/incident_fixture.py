@@ -59,6 +59,8 @@ async def relay_app(stock, directory):
                             raise AssertionError('topic.list is Wings-local')
                         fault = mode()
                         if method == 'session.active_list' and fault in ('rpc-timeout', 'rpc-disconnect'):
+                            # Fail one actual stock call, not the recovery connection behind it.
+                            modes.unlink()
                             record({'method': method, 'id': frame['id']})
                             held[frame['id']] = fault
                         if str(frame.get('id')).startswith('inbox:') and fault == 'inbox-hold':

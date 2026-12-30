@@ -48,12 +48,7 @@ import {
 
 import {isQuotableReplyLine, renderReplyMarkdown} from './reply-markdown.mjs';
 import {SendDiagnostics, setupSendDiagnostics} from './send-diagnostics.js';
-import {
-  closeIncidents,
-  forgetIncidentDevice,
-  incidentFetch,
-  resetIncidents
-} from './incident-client.js';
+import {incidentFetch, resetIncidents} from './incident-client.js';
 import {fitPhoto} from './photo.js';
 import {startVoice} from './voice.js';
 import {voiceWave} from './voice-wave.js';
@@ -4983,7 +4978,6 @@ $('#account').addEventListener('submit', async event => {
   suspended = true;
   clearTimeout(retryTimer);
   closeConnection();
-  forgetIncidentDevice();
   const cleared = invalidateAccount();
   setUnreadBadge(0);
   await cleared;
@@ -6815,7 +6809,6 @@ settings.addEventListener('close', () => {
   jobsPanel.open = false;
   if (settings.open) return;
   diagnosticsSettings.reset();
-  closeIncidents();
   appModel.field.hidePopover();
   appModel.request = null;
   if (appModelView?.changed) showSettingsToast('Changes saved.', true);

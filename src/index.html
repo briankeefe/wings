@@ -159,12 +159,10 @@
           id="app-gear"
           title="App settings"
           aria-label="App settings"
-          aria-describedby="incidents-attention"
           aria-haspopup="dialog"
           aria-controls="options"
           ><svg class="icon" aria-hidden="true"><use href="#i-gear" /></svg
         ></button>
-        <span id="incidents-attention" class="sr" role="status"></span>
       </header>
       <nav id="topics" aria-label="Topics" tabindex="-1">
         <h2 class="sr">Topics</h2>
@@ -1262,23 +1260,9 @@
             <section class="settings-row" aria-labelledby="diagnostics-title">
               <div>
                 <h3 id="diagnostics-title">Diagnostics</h3>
-                <p>Wings keeps private incident records for up to 7 days. Send
-                  timings stay in this browser. Neither includes messages or credentials.</p>
+                <p>Send timings stay in this browser and don’t include messages or credentials.</p>
               </div>
               <div>
-                <details id="incidents">
-                  <summary>View incidents <span id="incidents-summary"></span></summary>
-                  <p id="incidents-status" role="status"></p>
-                  <div id="incident-push-setting" hidden>
-                    <button type="button" class="appearance-toggle" id="incident-push"
-                      role="switch" aria-checked="false" aria-describedby="incident-push-help incident-push-status" disabled
-                      >Private push alerts<span aria-hidden="true"></span></button>
-                    <p id="incident-push-help">Notify this device about new or recurring server failures. Separate from reply and scheduled alerts.</p>
-                    <p id="incident-push-status" role="status"></p>
-                  </div>
-                  <div id="incident-groups"></div>
-                  <button type="button" id="incidents-refresh">Check again</button>
-                </details>
                 <details id="send-diagnostics">
                   <summary>View send timings</summary>
                   <p id="send-diagnostics-status" role="status"></p>

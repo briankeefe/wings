@@ -1,4 +1,4 @@
-"""Opt-in delivery for Hermes results and content-free Wings incident alerts."""
+"""Opt-in delivery for Hermes results."""
 
 import asyncio
 import base64
@@ -114,10 +114,6 @@ class Push:
                 device TEXT NOT NULL, event TEXT NOT NULL, at REAL NOT NULL,
                 PRIMARY KEY (device,event)
             );
-            CREATE TABLE IF NOT EXISTS push_incident_devices (
-                id TEXT PRIMARY KEY, owner TEXT NOT NULL, data TEXT NOT NULL,
-                started REAL NOT NULL
-            );
             CREATE TRIGGER IF NOT EXISTS push_remove_reply_device AFTER DELETE ON push_devices
             BEGIN
                 DELETE FROM push_reply_devices WHERE device=old.id;
@@ -132,6 +128,10 @@ class Push:
                 DELETE FROM push_preview_devices WHERE device=old.id;
             END;
         ''')
+        # Keep retired incident endpoints out of ordinary notification subscriptions.
+        self.has_retired_devices = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_incident_devices'"
+        ).fetchone() is not None
 
     def _available(self):
         if not self.preview_socket:
@@ -162,10 +162,10 @@ class Push:
                 or type(enabled) is not bool
             ):
                 raise ValueError('invalid notification preference')
-            if enabled and self.db.execute(
+            if enabled and self.has_retired_devices and self.db.execute(
                 'SELECT 1 FROM push_incident_devices WHERE id=?', (device,)
             ).fetchone():
-                raise ValueError('diagnostics uses a separate subscription')
+                raise ValueError('retired notification subscription')
             now = time.time()
             with self.db:
                 if not enabled or kind == 'previews':
@@ -252,64 +252,7 @@ class Push:
             self.db.execute('DELETE FROM push_devices WHERE id=?', (device,))
             self.db.execute('DELETE FROM push_sent WHERE device=?', (device,))
 
-    def incident_preference(self, owner, body, enabled):
-        sub = subscription(body)
-        device = hashlib.sha256(sub['endpoint'].encode()).hexdigest()
-        data = json.dumps(sub)
-        with self.db:
-            existing = self.db.execute(
-                'SELECT owner,data FROM push_incident_devices WHERE id=?', (device,)
-            ).fetchone()
-            if enabled is None:
-                return existing == (owner, data)
-            if existing and existing != (owner, data):
-                raise ValueError('subscription belongs to another account')
-            if not enabled:
-                self.db.execute('DELETE FROM push_incident_devices WHERE id=?', (device,))
-                return False
-            if self.db.execute(
-                'SELECT 1 FROM push_devices WHERE id=?', (device,)
-            ).fetchone():
-                raise ValueError('diagnostics uses a separate subscription')
-            if not existing:
-                if self.db.execute('SELECT count(*) FROM push_incident_devices').fetchone()[0] >= MAX_DEVICES:
-                    raise ValueError('too many diagnostic devices')
-                self.db.execute(
-                    'INSERT INTO push_incident_devices VALUES (?,?,?,?)',
-                    (device, owner, data, time.time()),
-                )
-            return True
-
-    async def deliver_incident(self, owner, stamp):
-        if time.time() - stamp >= 300:
-            return
-        devices = self.db.execute(
-            'SELECT id FROM push_incident_devices WHERE owner=? AND started<?', (owner, stamp)
-        ).fetchall()
-        for (device,) in devices:
-            row = self.db.execute(
-                'SELECT data FROM push_incident_devices WHERE id=? AND owner=? AND started<?',
-                (device, owner, stamp),
-            ).fetchone()
-            if not row:
-                continue
-            code = await asyncio.to_thread(self.send, json.loads(row[0]), None, incident=True)
-            if code in (404, 410):
-                with self.db:
-                    self.db.execute(
-                        'DELETE FROM push_incident_devices WHERE id=? AND owner=? AND data=? AND started<?',
-                        (device, owner, row[0], stamp),
-                    )
-
-    async def run_incidents(self, queue):
-        while True:
-            owner, stamp = await queue.get()
-            try:
-                await self.deliver_incident(owner, stamp)
-            except Exception:
-                logging.getLogger(__name__).warning('Wings incident alert delivery failed')
-
-    def send(self, sub, topic, event=None, preview_key=None, *, incident=False):
+    def send(self, sub, topic, event=None, preview_key=None):
         import requests
         from pywebpush import WebPushException
 
@@ -326,8 +269,6 @@ class Push:
                     if event
                     else {'topic': topic, 'test': True}
                 )
-                if incident:
-                    payload = {'diagnostics': True}
                 if event and preview_key:
                     payload['preview'] = base64.b64encode(preview_key).decode()
                 response = self.webpush(

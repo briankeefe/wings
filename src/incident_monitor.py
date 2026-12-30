@@ -10,10 +10,10 @@ import re
 import sqlite3
 import time
 from collections import OrderedDict, deque
-from contextlib import closing, suppress
+from contextlib import closing
 from uuid import uuid4
 
-from aiohttp import ClientError, web
+from aiohttp import web
 
 ROUTE = '/api/diagnostics'
 TRACE_HEADER = 'X-Wings-Trace'
@@ -33,7 +33,7 @@ CLIENT = {
     'rpc-disconnected': set(), 'rpc-timeout': set(), 'rpc-failed': set(),
 }
 DAYS = 7 * 86400
-COOLDOWN = 3600
+BUILD_COOLDOWN = 3600
 OWNER_LIMIT = 240
 TOTAL_LIMIT = 2000
 BATCH = 8
@@ -66,7 +66,6 @@ class IncidentMonitor:
         self.refused = OrderedDict()
         self.rate = OrderedDict()
         self.queue = deque()
-        self.push = asyncio.Queue(maxsize=16)
         self.requests = asyncio.Semaphore(8)
 
     def mac(self, domain, value):
@@ -98,10 +97,15 @@ class IncidentMonitor:
         if found and found[0] > time.monotonic():
             return found[1]
 
-    def remember(self, request, account):
-        if key := self.session_key(request):
-            if not self.cached(self.revoked, key):
-                self.cache(self.sessions, key, self.owner(account), 300)
+    def remember(self, request, account, version=None):
+        key = self.session_key(request)
+        if not key or self.cached(self.revoked, key):
+            return
+        owner = self.owner(account)
+        self.cache(self.sessions, key, owner, 300)
+        if version is not None and version != self.version:
+            self.enqueue(owner, 'browser', 'outdated', 'app', None, version, step=self.version)
+        return key, owner
 
     def forget(self, request, revoke=False):
         key = self.session_key(request)
@@ -175,13 +179,13 @@ class IncidentMonitor:
             raise ValueError
         return kind, operation, trace, frames
 
-    async def handle(self, request, authenticate, alert):
+    async def handle(self, request, authenticate):
         if self.requests.locked():
             raise web.HTTPTooManyRequests()
         async with self.requests:
-            return await self.handle_request(request, authenticate, alert)
+            return await self.handle_request(request, authenticate)
 
-    async def handle_request(self, request, authenticate, alert):
+    async def handle_request(self, request, authenticate):
         if request.content_type != 'application/json' or 'Content-Encoding' in request.headers:
             raise web.HTTPUnsupportedMediaType()
         try:
@@ -190,8 +194,8 @@ class IncidentMonitor:
             if not isinstance(body, dict):
                 raise ValueError
             action = body['action']
-            if action == 'delivery' and body.keys() == {'action', 'subscription'}:
-                return await self.deliver(request, body['subscription'], authenticate, alert)
+            if action in ('snapshot', 'view', 'alerts', 'delivery'):
+                raise web.HTTPGone(headers={'Cache-Control': 'no-store'})
             version = self.build_version(body.get('build'))
             if body.get('build') is not None and not version:
                 raise ValueError
@@ -200,76 +204,33 @@ class IncidentMonitor:
                 if not isinstance(body['events'], list) or not 1 <= len(body['events']) <= BATCH:
                     raise ValueError
                 events = [self.validate_event(event) for event in body['events']]
-            elif action in ('check', 'snapshot', 'view') and body.keys() == {'action', 'build'}:
-                pass
-            elif action == 'alerts' and body.keys() == {'action', 'build', 'subscription', 'enabled'}:
-                if type(body['enabled']) not in (bool, type(None)) or not isinstance(body['subscription'], dict):
-                    raise ValueError
-            else:
+            elif action != 'check' or body.keys() != {'action', 'build'}:
                 raise ValueError
         except (ValueError, TypeError, KeyError, RecursionError):
             raise web.HTTPBadRequest() from None
         except TimeoutError:
             raise web.HTTPRequestTimeout() from None
         account = await authenticate()
-        self.remember(request, account)
-        owner = self.owner(account)
-        lease = self.mac('lease', owner + ':' + (self.session_key(request) or ''))
-        result = {}
-        if action == 'report':
-            candidate = body['lease']
-            if not isinstance(candidate, str) or not re.fullmatch(r'[0-9a-f]{64}', candidate) or not hmac.compare_digest(lease, candidate):
-                raise web.HTTPForbidden()
-            if not self.allow_report(owner, len(events)):
-                raise web.HTTPTooManyRequests()
-            for kind, operation, trace, frames in events:
-                if kind == 'socket-disconnected' and self.cached(self.refused, (owner, trace)):
-                    continue
-                self.enqueue(owner, 'browser', kind, operation, trace, version, frames)
-        elif action == 'alerts':
-            if not alert:
-                raise web.HTTPNotFound()
-            try:
-                result['enabled'] = self.preference(alert, owner, body['subscription'], body['enabled'])
-            except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
-                raise web.HTTPBadRequest() from None
-        else:
-            result = {'version': self.version, 'lease': lease}
-            if version is not None and version != self.version:
-                self.enqueue(owner, 'browser', 'outdated', 'app', None, version, step=self.version)
-            try:
-                rows, count, attention = await asyncio.to_thread(
-                    self.snapshot, owner, action != 'check', action == 'view'
-                )
-                result.update(alertCount=count, attention=attention)
-                if rows is not None:
-                    result['events'] = rows
-                    if alert:
-                        result['pushKey'] = alert.public
-            except (OSError, sqlite3.Error):
-                if action != 'check':
-                    raise web.HTTPServiceUnavailable() from None
-        return web.json_response(result, headers={'Cache-Control': 'no-store'})
-
-    @staticmethod
-    def preference(alert, owner, sub, enabled):
-        if not isinstance(sub, dict) or sub.keys() != {'endpoint', 'keys'} or (
-            not isinstance(sub['keys'], dict) or sub['keys'].keys() != {'auth', 'p256dh'}
-        ):
-            raise ValueError
-        return alert.incident_preference(owner, sub, enabled)
-
-    async def deliver(self, request, sub, authenticate, alert):
-        if not alert:
-            raise web.HTTPNotFound()
-        try:
-            owner = self.owner(await authenticate())
-        except (ClientError, TimeoutError, web.HTTPBadGateway):
-            # During a stock outage use only this cookie's recent verified owner.
-            owner = self.cached(self.sessions, self.session_key(request))
-        if not owner or not self.preference(alert, owner, sub, None):
+        session = self.remember(request, account, version if action == 'check' else None)
+        if not session:
             raise web.HTTPForbidden()
-        return web.Response(status=204, headers={'Cache-Control': 'no-store'})
+        key, owner = session
+        lease = self.mac('lease', owner + ':' + key)
+        if action == 'check':
+            # Older open tabs compare this version and retain their last attention
+            # state. Clear it without revealing either incidents or a newer build.
+            return web.json_response({'lease': lease, 'version': version, 'attention': [None, None]},
+                                     headers={'Cache-Control': 'no-store'})
+        candidate = body['lease']
+        if not isinstance(candidate, str) or not re.fullmatch(r'[0-9a-f]{64}', candidate) or not hmac.compare_digest(lease, candidate):
+            raise web.HTTPForbidden()
+        if not self.allow_report(owner, len(events)):
+            raise web.HTTPTooManyRequests()
+        for kind, operation, trace, frames in events:
+            if kind == 'socket-disconnected' and self.cached(self.refused, (owner, trace)):
+                continue
+            self.enqueue(owner, 'browser', kind, operation, trace, version, frames)
+        return web.json_response({}, headers={'Cache-Control': 'no-store'})
 
     def db(self):
         os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
@@ -277,23 +238,9 @@ class IncidentMonitor:
         db.execute('PRAGMA secure_delete=ON')
         return db
 
-    def snapshot(self, owner, include_events=True, acknowledge=False):
-        now = time.time()
-        with closing(self.db()) as db, db:
-            self.schema(db)
-            if acknowledge:
-                db.execute('UPDATE incident_notices SET seen=1 WHERE owner=? AND seen=0', (owner,))
-            count, last, seen = db.execute('''SELECT coalesce(sum(stamp>=?),0),
-                max(stamp), max(CASE WHEN seen=1 THEN stamp END)
-                FROM incident_notices WHERE owner=? AND stamp>=?''',
-                (now - COOLDOWN, owner, now - DAYS)).fetchone()
-            rows = db.execute('''SELECT stamp,source,kind,operation,trace,version,frames,step,status,notice
-                FROM incidents WHERE owner=? AND stamp>=? ORDER BY id DESC''',
-                (owner, now - DAYS)).fetchall() if include_events else None
-            return rows, count, (last, seen)
-
     @staticmethod
     def schema(db):
+        # Keep the nullable legacy notice column for reads of existing data and rollback.
         db.execute('''CREATE TABLE IF NOT EXISTS incidents (
             id INTEGER PRIMARY KEY, owner TEXT NOT NULL, stamp REAL NOT NULL,
             source TEXT NOT NULL, kind TEXT NOT NULL, operation TEXT NOT NULL,
@@ -301,22 +248,11 @@ class IncidentMonitor:
             group_id TEXT NOT NULL, notice TEXT
         )''')
         db.execute('CREATE INDEX IF NOT EXISTS incidents_owner ON incidents(owner, id)')
-        db.execute('''CREATE TABLE IF NOT EXISTS incident_alerts (
-            owner TEXT PRIMARY KEY, stamp REAL NOT NULL
-        )''')
-        db.execute('''CREATE TABLE IF NOT EXISTS incident_notices (
-            owner TEXT NOT NULL, group_id TEXT NOT NULL, browser INTEGER NOT NULL,
-            stamp REAL NOT NULL, seen INTEGER NOT NULL,
-            PRIMARY KEY (owner, group_id)
-        )''')
 
     def write(self, batch, now):
-        alerts = []
         with closing(self.db()) as db, db:
             self.schema(db)
             db.execute('DELETE FROM incidents WHERE stamp<?', (now - DAYS,))
-            db.execute('DELETE FROM incident_alerts WHERE stamp<=?', (now - COOLDOWN,))
-            db.execute('DELETE FROM incident_notices WHERE stamp<?', (now - DAYS,))
             for row in batch:
                 owner, stamp, source, kind, operation, trace, version, frames, step, status = row
                 location = json.loads(frames)[:1] if kind in ('js-exception', 'unhandled-rejection') else []
@@ -324,26 +260,12 @@ class IncidentMonitor:
                 if trace and db.execute('''SELECT 1 FROM incidents
                     WHERE owner=? AND trace=? AND group_id=?''', (owner, trace, group)).fetchone():
                     continue
-                first, last, previous_notice = db.execute('''SELECT min(stamp),max(stamp),
-                    max(CASE WHEN notice IS NOT NULL THEN stamp END)
-                    FROM incidents WHERE owner=? AND group_id=?''', (owner, group)).fetchone()
-                past = db.execute('SELECT stamp FROM incident_notices WHERE owner=? AND group_id=?',
-                                  (owner, group)).fetchone()
-                baseline = past[0] if past else (previous_notice if previous_notice is not None else first)
-                if kind == 'outdated' and last is not None and stamp - last < COOLDOWN:
+                if kind == 'outdated' and db.execute('''SELECT 1 FROM incidents
+                    WHERE owner=? AND group_id=? AND stamp>?''',
+                    (owner, group, stamp - BUILD_COOLDOWN)).fetchone():
                     continue
-                notice = ('new' if baseline is None else
-                          'recurring' if stamp - baseline >= COOLDOWN else None)
-                if notice and kind != 'outdated':
-                    db.execute('''INSERT INTO incident_notices VALUES (?,?,?,?,0)
-                        ON CONFLICT(owner,group_id) DO UPDATE SET stamp=excluded.stamp, seen=0''',
-                        (owner, group, source == 'browser', stamp))
-                db.execute('''INSERT INTO incidents(owner,stamp,source,kind,operation,trace,version,frames,step,status,group_id,notice)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''', (*row, group, notice))
-                if notice and source != 'browser' and db.execute(
-                    'INSERT OR IGNORE INTO incident_alerts VALUES (?,?)', (owner, stamp)
-                ).rowcount:
-                    alerts.append((owner, stamp))
+                db.execute('''INSERT INTO incidents(owner,stamp,source,kind,operation,trace,version,frames,step,status,group_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)''', (*row, group))
             for browser in (True, False):
                 for owner in {row[0] for row in batch if (row[2] == 'browser') == browser}:
                     db.execute('''DELETE FROM incidents WHERE id IN
@@ -353,10 +275,6 @@ class IncidentMonitor:
                 db.execute('''DELETE FROM incidents WHERE id IN
                     (SELECT id FROM incidents WHERE (source='browser')=?
                      ORDER BY id DESC LIMIT -1 OFFSET ?)''', (browser, TOTAL_LIMIT // 2))
-                db.execute('''DELETE FROM incident_notices WHERE rowid IN
-                    (SELECT rowid FROM incident_notices WHERE browser=?
-                     ORDER BY stamp DESC, rowid DESC LIMIT -1 OFFSET ?)''', (browser, TOTAL_LIMIT // 2))
-        return alerts
 
     async def run(self):
         next_cleanup = 0
@@ -367,9 +285,7 @@ class IncidentMonitor:
                 self.queue.clear()
                 next_cleanup = now + 60
                 try:
-                    for alert in await asyncio.to_thread(self.write, batch, now):
-                        with suppress(asyncio.QueueFull):
-                            self.push.put_nowait(alert)
+                    await asyncio.to_thread(self.write, batch, now)
                 except (OSError, sqlite3.Error):
                     if now >= getattr(self, 'warn_after', 0):
                         self.warn_after = now + 60
