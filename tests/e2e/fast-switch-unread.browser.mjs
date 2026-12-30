@@ -93,7 +93,8 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   const badge = row('Survey').locator('.unread-mark');
   const comet = row('Survey').locator('.running-mark');
   const unreadSurvey = button(page, 'Survey 1 unread');
-  const reply = page.getByText('The survey reply is ready.', {exact: true});
+  const replyText = page.getByText('The survey reply is ready.', {exact: true});
+  const reply = page.locator('#thread').locator(replyText);
   let prior = [];
   const settle = async count => {
     await rpc('release-reply');
@@ -175,7 +176,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   }
   if (baseline) return timingEvidence;
   const feed = page.locator('#feed');
-  const assistants = page.locator('#thread article').filter({has: reply});
+  const assistants = page.locator('#thread article').filter({has: replyText});
   const twoFrames = () =>
     page.evaluate(
       () =>

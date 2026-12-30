@@ -9,9 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from aiohttp import web
+from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -556,6 +556,253 @@ class PushTest(IsolatedAsyncioTestCase):
 SID = 'local-' + 'a' * 64
 OTHER = 'local-' + 'b' * 64
 ADMISSION = 'c' * 32
+
+
+class ReceiptUnreadTest(IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        profile = Path(directory.name)
+        self.topics = Topics(profile / 'links.sqlite', None, profile)
+        self.addCleanup(self.topics.close)
+        self.root = self.topics.create('SAT practice', 'fixture')['session_id']
+        with self.topics.db:
+            self.topics.db.execute(
+                'INSERT INTO segments VALUES (?,?,0)', (self.root, SID)
+            )
+        self.fence = {'authority_epoch': 1, 'execution_generation': 2}
+        self.row = {
+            'role': 'assistant',
+            '_db_persisted': True,
+            '_row_id': 5,
+            'content': 'Correct.',
+            'timestamp': 20,
+        }
+        self.result = {
+            'session_id': SID,
+            'completed': True,
+            'local_viewer': True,
+            '_messages_are_turn_suffix': True,
+            'final_response': 'Correct.',
+            'messages': [
+                {'role': 'assistant', 'tool_calls': [{'id': 'grader'}], '_row_id': 3},
+                {'role': 'tool', 'tool_call_id': 'grader', '_row_id': 4},
+                self.row,
+            ],
+        }
+        self.receipt = {
+            'admission_id': ADMISSION,
+            'status': 'terminal',
+            'outcome': 'completed',
+            'ref': {'session_id': SID, 'profile_id': self.topics.profile},
+            'result': self.result,
+            **self.fence,
+        }
+
+    def socket(self, browser=None, stock=None):
+        socket = ChannelSocket(browser, stock, self.topics)
+        socket.profile = self.topics.profile
+        socket.listed.add(self.root)
+        socket.children[SID] = self.root
+        return socket
+
+    async def test_full_receipt_window_only_evicts_the_oldest_finished_check(self):
+        checks = self.topics.reply_checks
+        keys = [(SID, f'{i:032x}') for i in range(256)]
+        checks.update(dict.fromkeys(keys, True))
+        event = {
+            'admission_id': ADMISSION,
+            'payload': {
+                'admission_id': ADMISSION,
+                'status': 'complete',
+                'outcome': 'completed',
+                'text': 'Correct.',
+            },
+            **self.fence,
+        }
+        stock = SimpleNamespace(send_json=AsyncMock())
+        socket = self.socket(stock=stock)
+        await socket.request_reply_receipt(SID, event)
+        stock.send_json.assert_not_awaited()
+        self.assertEqual(list(checks), keys)
+
+        checks[keys[2]] = checks[keys[1]] = False
+        await socket.request_reply_receipt(SID, event)
+        stock.send_json.assert_awaited_once()
+        self.assertEqual(list(checks), [keys[0], *keys[2:], (SID, ADMISSION)])
+        await self.socket(stock=stock).request_reply_receipt(SID, event)
+        stock.send_json.assert_awaited_once()
+
+    async def test_live_no_proof_uses_one_receipt_without_blocking_the_reader(self):
+        requests = asyncio.Queue()
+        inbound = [asyncio.Queue(), asyncio.Queue()]
+        outbound = [asyncio.Queue(), asyncio.Queue()]
+
+        class Stock:
+            def __init__(self, inbox):
+                self.inbox = inbox
+
+            async def __aiter__(self):
+                while (frame := await self.inbox.get()) is not None:
+                    yield SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(frame))
+
+            send_json = staticmethod(requests.put)
+
+        peers = [
+            self.socket(
+                SimpleNamespace(send_str=outbox.put),
+                Stock(inbox),
+            )
+            for inbox, outbox in zip(inbound, outbound)
+        ]
+        terminal = {
+            'method': 'event',
+            'params': {
+                'type': 'message.complete',
+                'session_id': SID,
+                'admission_id': ADMISSION,
+                'payload': {
+                    'admission_id': ADMISSION,
+                    'status': 'complete',
+                    'outcome': 'completed',
+                    'text': 'Correct.',
+                },
+                **self.fence,
+            },
+        }
+        status = {
+            'method': 'event',
+            'params': {'type': 'session.info', 'session_id': SID},
+        }
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            # Hold the receipt while both viewers receive the next stock event.
+            for peer, inbox in zip(peers, inbound):
+                tasks.create_task(peer.read_stock())
+                inbox.put_nowait(terminal)
+                inbox.put_nowait(status)
+            for outbox in outbound:
+                self.assertEqual(json.loads(await outbox.get()), terminal)
+                self.assertEqual(json.loads(await outbox.get()), status)
+            request = await requests.get()
+            self.assertEqual(request['method'], 'prompt.receipt')
+            self.assertEqual(
+                request['params'],
+                {
+                    'session_id': SID,
+                    'admission_id': ADMISSION,
+                    'include_result': True,
+                },
+            )
+            self.assertTrue(requests.empty())
+            self.assertEqual(self.topics.unread_count(), 0)
+            writer = next(
+                index for index, peer in enumerate(peers) if peer.reply_pending
+            )
+            inbound[writer].put_nowait({'id': request['id'], 'result': self.receipt})
+            inbound[writer].put_nowait(status)
+            self.assertEqual(json.loads(await outbound[writer].get()), status)
+            self.assertEqual(self.topics.rows()[0]['unread_events'], ['reply:5'])
+            await self.topics.mark_read(self.root, 'reply:5', exact=True)
+            # A rewind can invalidate an exact receipt while it is still in flight.
+            next_admission = 'd' * 32
+            event = terminal['params']
+            turn = {
+                **terminal,
+                'params': {
+                    **event,
+                    'admission_id': next_admission,
+                    'payload': {**event['payload'], 'admission_id': next_admission},
+                },
+            }
+            inbox, outbox = inbound[writer], outbound[writer]
+            inbox.put_nowait(turn)
+            self.assertEqual(json.loads(await outbox.get()), turn)
+            request = await requests.get()
+            updated = {
+                'method': 'event',
+                'params': {'type': 'session.updated', 'session_id': SID},
+            }
+            inbox.put_nowait(updated)
+            inbox.put_nowait(
+                {
+                    'id': request['id'],
+                    'result': {
+                        **self.receipt,
+                        'admission_id': next_admission,
+                        'result': {
+                            **self.result,
+                            'messages': [{**self.row, '_row_id': 6}],
+                        },
+                    },
+                }
+            )
+            inbox.put_nowait(turn)
+            self.assertEqual(json.loads(await outbox.get()), updated)
+            self.assertEqual(json.loads(await outbox.get()), turn)
+            self.assertEqual(self.topics.unread_count(), 0)
+            for inbox, outbox in zip(inbound, outbound):
+                inbox.put_nowait(terminal)
+                inbox.put_nowait(status)
+                self.assertEqual(json.loads(await outbox.get()), terminal)
+                self.assertEqual(json.loads(await outbox.get()), status)
+                inbox.put_nowait(None)
+        self.assertTrue(requests.empty())
+        self.topics.matrix = SimpleNamespace(
+            refresh=lambda: True,
+            stamp=1,
+            rows={},
+            cron=[],
+            replies=[(SID, 'reply:5', 20)],
+        )
+        self.assertEqual(self.topics.unread_count(), 0)
+
+    async def test_existing_receipt_requires_the_active_unindexed_stock_row(self):
+        self.topics.matrix = SimpleNamespace(
+            refresh=lambda: True,
+            stamp=1,
+            generated=10,
+            rows={},
+            cron=[],
+            replies=[],
+        )
+        self.topics.refresh()
+        socket = self.socket()
+        snapshot = {
+            'session_id': SID,
+            'running': False,
+            **self.fence,
+            'messages': [{**self.row, 'row_id': 5}],
+        }
+        params = {'session_id': SID, 'admission_id': ADMISSION, 'include_result': True}
+        invalid = [
+            {'admission_id': 'd' * 32},
+            {'ref': {'session_id': OTHER, 'profile_id': self.topics.profile}},
+            {'ref': {'session_id': SID, 'profile_id': '/other'}},
+            {'execution_generation': 1},
+            {'outcome': 'interrupted'},
+            {'result': {**self.result, 'partial': True}},
+            {'result': {**self.result, '_compressed': True}},
+            {'result': {**self.result, '_messages_are_turn_suffix': False}},
+            {'result': {**self.result, 'final_response': '[SILENT]'}},
+            {'result': {**self.result, 'messages': [self.row, {'role': 'tool'}]}},
+            {'result': {**self.result, 'messages': [{**self.row, '_row_id': 4}]}},
+            {
+                'result': {
+                    **self.result,
+                    'messages': [{**self.row, '_db_persisted': False}],
+                }
+            },
+            {'result': {**self.result, 'messages': [{**self.row, 'timestamp': 10}]}},
+        ]
+        socket.call = AsyncMock(return_value=snapshot)
+        await socket.dispatch('session.resume', {'session_id': SID})
+        for changes in invalid:
+            socket.call.return_value = {**self.receipt, **changes}
+            await socket.dispatch('prompt.receipt', params)
+            self.assertEqual(self.topics.unread_count(), 0, changes)
+        socket.call.return_value = self.receipt
+        await socket.dispatch('prompt.receipt', params)
+        self.assertEqual(self.topics.rows()[0]['unread_events'], ['reply:5'])
 
 
 class PreviewTest(IsolatedAsyncioTestCase):
