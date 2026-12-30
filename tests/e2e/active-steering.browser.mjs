@@ -19,6 +19,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   let interrupts = 0,
     completedTools = 0,
     fault;
+  let dropSend = false;
   let resumeAcknowledgement;
   let holdIdle = false,
     resumeIdle;
@@ -35,7 +36,13 @@ await run('active-steering', async ({context, page, screenshot}) => {
         frame.params.session_id === historyGate.topicId
       )
         heldHistory.add(frame.id);
-      if (frame.method === 'prompt.submit') submits.push(frame.params.text);
+      if (frame.method === 'prompt.submit') {
+        submits.push(frame.params.text);
+        if (dropSend) {
+          dropSend = false;
+          return browser.close();
+        }
+      }
       if (frame.method === 'session.interrupt') interrupts++;
       if (frame.method !== 'session.steer') return stock.send(raw);
       steers.push(frame.params);
@@ -205,13 +212,10 @@ await run('active-steering', async ({context, page, screenshot}) => {
     assert.equal(steers.length, 2, 'Return cannot issue new guidance');
     await steer.tap();
   }
-  await eventually(
-    async () => (await message.inputValue()) === '',
-    'Confirmed steering clears the draft'
-  );
-  assert.equal(replies.at(-1), 'queued');
   const guidance = user.getByText('Change the tool turn answer', {exact: true});
   await guidance.waitFor();
+  assert.equal(await message.inputValue(), '');
+  assert.equal(replies.at(-1), 'queued');
   assert.deepEqual(await page.locator('#thread article').allTextContents(), [
     'Steering tool turn',
     'Change the tool turn answer'
@@ -408,25 +412,17 @@ await run('active-steering', async ({context, page, screenshot}) => {
   };
   await startLate('Late steering guidance, confirmed');
   await steer.click();
-  await eventually(
-    async () => (await message.inputValue()) === '',
-    'Confirmed late steering clears the draft'
-  );
-  assert.equal(replies.at(-1), 'queued');
-  assert.equal(await notice.textContent(), '');
+  assert.equal(await message.inputValue(), '');
   const late = user.getByText('Late steering guidance, confirmed', {
     exact: true
   });
-  assert.equal(await late.count(), 1);
+  await late.waitFor();
+  assert.equal(replies.at(-1), 'queued');
+  assert.equal(await notice.textContent(), '');
   await message.fill('Late steering guidance, confirmed');
   await steer.click();
   await eventually(
-    async () => (await message.inputValue()) === '',
-    'The second confirmed steer clears the draft'
-  );
-  assert.equal(
-    await late.count(),
-    2,
+    async () => (await late.count()) === 2,
     'Two deliberate identical steers each appear live'
   );
   holdIdle = true;
@@ -498,7 +494,11 @@ await run('active-steering', async ({context, page, screenshot}) => {
     'Lost acknowledgment is explicit after reconnect'
   );
   const preservedDraft = await message.inputValue();
-  assert.equal(preservedDraft, 'Late steering guidance');
+  assert.equal(
+    preservedDraft,
+    '',
+    'An unconfirmed steer is not an editable draft'
+  );
   assert.deepEqual(
     (await assistant.locator('.reply-copy').allTextContents()).map(text =>
       text.trim()
@@ -518,12 +518,46 @@ await run('active-steering', async ({context, page, screenshot}) => {
   );
   assert.equal(await steer.isVisible(), false);
   await screenshot('steer-unconfirmed');
+  const recover = button(page, 'Recover unconfirmed guidance');
+  await recover.waitFor();
+  await message.fill('Separate draft after lost acknowledgement');
+  assert.ok(await recover.isDisabled());
+  await page.reload();
+  await status(page, 'Ready');
+  assert.equal(
+    await message.inputValue(),
+    'Separate draft after lost acknowledgement'
+  );
+  assert.ok(await recover.isDisabled());
+  await message.fill('');
+  await recover.click();
+  assert.equal(await message.inputValue(), 'Late steering guidance');
+  assert.equal(steers.length, 6, 'Explicit recovery only restores the text');
+  await message.fill('');
   await startLate('Late steering guidance, transcript first');
   fault = 'hold';
   await steer.click();
   await eventually(
     () => resumeAcknowledgement,
     'Stock acknowledged before releasing the RPC response'
+  );
+  assert.equal(
+    await message.inputValue(),
+    '',
+    'Steer clears before acknowledgement'
+  );
+  await message.fill('Late steering guidance, transcript first');
+  const nextFile = await attachmentPicker(page);
+  await nextFile.setFiles({
+    name: 'next-draft.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('A separate attachment')
+  });
+  const nextAttachment = button(page, 'Remove next-draft.txt');
+  await nextAttachment.waitFor();
+  assert.ok(
+    await page.locator('#send').isDisabled(),
+    'A new draft cannot repeat an in-flight steer'
   );
   await release('release');
   const transcriptFirst = user.getByText(
@@ -533,23 +567,117 @@ await run('active-steering', async ({context, page, screenshot}) => {
   await transcriptFirst.waitFor();
   resumeAcknowledgement();
   await eventually(
-    async () => (await message.inputValue()) === '',
-    'Delayed acknowledgement clears the draft'
+    () => send.isEnabled(),
+    'The delayed acknowledgement settled'
+  );
+  assert.equal(
+    await message.inputValue(),
+    'Late steering guidance, transcript first'
+  );
+  assert.ok(
+    await nextAttachment.isVisible(),
+    'Acknowledgement leaves the newer attachment'
   );
   assert.equal(
     await transcriptFirst.count(),
     1,
     'An acknowledgement after the transcript does not add another bubble'
   );
+
+  async function dropLate(guidance) {
+    const prior = replies.length;
+    await startLate(guidance);
+    fault = 'drop';
+    await steer.click();
+    await eventually(() => replies.length > prior, 'Stock acknowledged Steer');
+    assert.equal(replies.at(-1), 'queued');
+    await release('release');
+    await user.getByText(guidance, {exact: true}).waitFor();
+    await status(page, 'Ready');
+  }
+
+  const dismissSteer = button(page, 'Dismiss unconfirmed guidance');
+  const checkDelivery = button(page, 'Check delivery');
+  const dismissSend = button(page, 'Dismiss unconfirmed message');
+  const dismissedText = 'Late steering guidance to dismiss';
+  const unrelated = 'An unrelated unconfirmed Send in the same topic';
+  const unrelatedBubble = page
+    .getByRole('article', {name: 'Unconfirmed user message'})
+    .getByText(unrelated, {exact: true});
+
+  await dropLate(dismissedText);
+  dropSend = true;
+  await message.fill(unrelated);
+  await send.click();
+  await checkDelivery.waitFor();
+  await unrelatedBubble.waitFor();
+  const newer = 'Keep this draft and its attachment';
+  await message.fill(newer);
+  const picker = await attachmentPicker(page);
+  await picker.setFiles({
+    name: 'keep-draft.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Not part of either submission')
+  });
+  const keepFile = button(page, 'Remove keep-draft.txt');
+  await keepFile.waitFor();
+  assert.ok(await recover.isDisabled());
+  assert.equal(await dismissSend.isVisible(), false);
+  await screenshot('steer-dismiss-available');
+  await dismissSteer.click();
+  assert.equal(await message.inputValue(), newer);
+  assert.ok(await keepFile.isVisible());
+  assert.equal(await recover.isVisible(), false);
+  assert.doesNotMatch(await notice.textContent(), /Steering wasn’t confirmed/);
+  assert.ok(await checkDelivery.isVisible());
+  assert.ok(await unrelatedBubble.isVisible());
+  assert.equal(await dismissSend.isVisible(), false);
+  const deliveryTexts = await page.evaluate(() =>
+    JSON.parse(sessionStorage.getItem('channels.webapp.drafts.v1'))[2].map(
+      row => row.at(-1)
+    )
+  );
+  assert.deepEqual(
+    deliveryTexts,
+    [unrelated],
+    'Dismiss frees only the Steer slot'
+  );
+  assert.equal(await user.getByText(dismissedText, {exact: true}).count(), 1);
+  await screenshot('steer-dismissed');
+  await keepFile.click();
+  await page.reload();
+  await checkDelivery.waitFor();
+  assert.equal(await dismissSteer.isVisible(), false);
+  assert.equal(await message.inputValue(), newer);
+  await checkDelivery.click();
+  await dismissSend.waitFor();
+  await dismissSend.click();
+  assert.equal(await message.inputValue(), newer);
+
+  // Overlong guidance is only kept in memory. A reload offers one Dismiss.
+  await dropLate('Late steering guidance not saved: ' + 'x'.repeat(16 * 1024));
+  await page.reload();
+  await status(page, 'Ready');
+  await dismissSteer.waitFor();
+  assert.equal(await recover.isVisible(), false);
+  assert.equal(await page.getByRole('button', {name: /^Dismiss/}).count(), 1);
+  assert.match(await notice.textContent(), /Guidance text wasn’t saved/);
+  await screenshot('steer-dismiss-without-text');
+  await dismissSteer.click();
+  assert.equal(await message.inputValue(), '');
+  assert.doesNotMatch(await notice.textContent(), /Steering wasn’t confirmed/);
   assert.deepEqual(submits, [
     'Steering tool turn',
     'Steering late turn',
     'Steering late turn',
+    'Steering late turn',
+    'Steering late turn',
+    unrelated,
     'Steering late turn'
   ]);
   assert.equal(
     steers.length,
-    7,
+    9,
     'Neither a refusal nor reconnection auto-retries steering'
   );
   assert.equal(interrupts, 0);

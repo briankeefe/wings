@@ -593,12 +593,13 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
   await eventually(savedSteer, 'Guidance saved before clicking Steer');
   await withWriter(writer, async () => {
     await button(page, 'Steer').click();
-    assert.ok(await message.evaluate(el => el.readOnly));
+    assert.equal(await message.inputValue(), '');
+    assert.ok(await message.isEditable());
     await context.setOffline(true);
     await status(page, 'Offline');
   });
   await eventually(
-    () => message.evaluate(el => !el.readOnly),
+    async () => (await message.inputValue()) === unsent,
     'The disconnected Steer was cancelled'
   );
   await eventually(savedSteer, 'Unsubmitted guidance remains recoverable');
