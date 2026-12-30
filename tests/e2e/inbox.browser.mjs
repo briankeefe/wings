@@ -615,8 +615,33 @@ await run('inbox', async ({context, page, screenshot}) => {
   assert.deepEqual(await draftMark.boundingBox(), pendingDraft);
   const settledTiming = await timings();
 
-  if (phone) await page.setViewportSize({width: 320, height: 615});
+  if (phone) {
+    await page.setViewportSize({width: 320, height: 615});
+    const edges = await row(8).evaluate(el => {
+      const rail = el.closest('nav').getBoundingClientRect();
+      const button = el.getBoundingClientRect();
+      return [
+        button.left - rail.left,
+        rail.right - button.right,
+        el.querySelector('[data-channel-icon]').getBoundingClientRect().left -
+          button.left
+      ];
+    });
+    assert.deepEqual(
+      edges,
+      [0, 0, 14],
+      'Phone rows are full width with inset content'
+    );
+  }
   await row(8).scrollIntoViewIfNeeded();
+  if (phone) {
+    await row(8).hover();
+    assert.equal(
+      await row(8).evaluate(el => getComputedStyle(el).backgroundColor),
+      'rgba(0, 0, 0, 0)',
+      'A retained hover does not paint on touch'
+    );
+  }
   const geometry = await row(8).evaluate(el => {
     const title = el.querySelector('.topic-name');
     return {
@@ -801,6 +826,42 @@ await run('inbox', async ({context, page, screenshot}) => {
         )
     );
   await screenshot('activity-acknowledged');
+  if (!phone) {
+    const selected = row(3);
+    const neighbor = row(6);
+    await neighbor.hover();
+    assert.equal(await selected.getAttribute('aria-current'), 'true');
+    const active = await selected.boundingBox();
+    const hovered = await neighbor.boundingBox();
+    const seam = active.y + active.height;
+    assert.equal(hovered.y, seam, 'Neighboring click targets meet');
+    const x = active.x + Math.floor(active.width / 2);
+    const strip = await page.screenshot({
+      clip: {x: 0, y: seam - 3, width: x + 1, height: 6}
+    });
+    const {rail, pixels} = await page.evaluate(
+      async ({png, x}) => {
+        const image = await createImageBitmap(
+          new Blob([Uint8Array.from(atob(png), byte => byte.charCodeAt(0))])
+        );
+        const canvas = new OffscreenCanvas(image.width, image.height);
+        const ink = canvas.getContext('2d');
+        ink.drawImage(image, 0, 0);
+        const pixel = (x, y) =>
+          [...ink.getImageData(x, y, 1, 1).data].join(',');
+        return {
+          rail: pixel(0, 0),
+          pixels: Array.from({length: image.height}, (_, y) => pixel(x, y))
+        };
+      },
+      {png: strip.toString('base64'), x}
+    );
+    const [selection, ...below] = pixels;
+    assert.deepEqual(below.slice(0, 4), Array(4).fill(rail));
+    assert.notEqual(selection, rail);
+    assert.notEqual(pixels[5], rail, 'The hovered fill starts below the gap');
+    assert.notEqual(selection, pixels[5]);
+  }
 
   await createTopic(page, 'Idle unbound topic');
   await page.goto(start);
