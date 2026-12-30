@@ -34,6 +34,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   const start = `${origin}/#/topics`;
   const request = [];
   const refused = new Map();
+  const previewReplies = new Map();
   let wire;
   let lists = 0;
   let listed;
@@ -51,13 +52,17 @@ await run('inbox', async ({context, page, screenshot}) => {
         listed = frame.result.topics;
         lists++;
       }
+      if (Array.isArray(frame.result?.previews))
+        previewReplies.set(frame.id, frame.result.previews);
       if (typeof frame.id === 'string' && frame.id.startsWith('fixture:'))
         refused.set(frame.id, frame.error?.data?.reason);
       else browser.send(raw);
     });
   });
   const previewRequests = () =>
-    request.filter(frame => frame.method === 'topic.preview');
+    request.filter(
+      frame => frame.method === 'topic.previews' && frame.params.targets.length
+    );
   const matches = (number, value) =>
     eventually(
       async () => (await excerpt(number).textContent()) === value,
@@ -74,6 +79,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   if (matched) {
     await page.goto(start);
     await row(1).waitFor();
+    if (await preference.count()) await matches(4, 'Morning brief is ready.');
     await page.evaluate(() => document.fonts.ready);
     await screenshot('before');
     await page.goto('about:blank');
@@ -141,7 +147,24 @@ await run('inbox', async ({context, page, screenshot}) => {
     'No other preview queues behind it'
   );
   assert.equal(await excerpt(1).textContent(), '');
+  const stopped = previewRequests()[0].id;
+  await preference.click();
+  await eventually(
+    () =>
+      request.some(
+        frame =>
+          frame.method === 'topic.previews' && !frame.params.targets.length
+      ),
+    'Disabling previews stops the outstanding snapshot'
+  );
   await writeFile(fault, '');
+  await eventually(
+    () => previewReplies.has(stopped),
+    'Stopped snapshot settles'
+  );
+  assert.deepEqual(previewReplies.get(stopped), []);
+  await assertPrivate();
+  await preference.click();
   await matches(1, 'Three options made the shortlist.');
   await matches(2, 'Tray 2: Letter, not A4.');
   await matches(4, 'Morning brief is ready.');
@@ -151,8 +174,10 @@ await run('inbox', async ({context, page, screenshot}) => {
   await matches(8, '08:42 train: no transfer.');
   await matches(9, 'Restore drill is the last step.');
   assert.equal(wire, heldSocket, 'Excerpts recover on the original socket');
-  const ids = previewRequests().map(frame => frame.params.session_id);
-  assert.equal(new Set(ids).size, ids.length, 'No preview retries on recovery');
+  const completed = previewRequests().filter(frame => frame.id !== stopped);
+  assert.equal(completed.length, 1, 'Cold visible rows return in one snapshot');
+  const ids = completed[0].params.targets.map(([id]) => id);
+  assert.equal(new Set(ids).size, ids.length, 'No duplicates in the snapshot');
   assert.equal(await unread(4).isVisible(), true);
   assert.match(await row(4).ariaSnapshot(), /1 unread/);
   assert.equal(
@@ -161,7 +186,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   );
   assert.doesNotMatch(
     await nav.innerHTML(),
-    /first prompt|internal-trigger-private|Private job title|job_id:|unregistered-hidden-private|raw-markup-private/
+    /first prompt|internal-trigger-private|Private job title|job_id:|unregistered-hidden-private|raw-markup-private|private shortlist|private settings|example\.invalid|printer\.conf/
   );
   assert.ok(
     !request.some(frame =>
@@ -169,10 +194,7 @@ await run('inbox', async ({context, page, screenshot}) => {
     ),
     'Showing a preview must not attach or read'
   );
-  assert.ok(
-    !previewRequests().some(frame => frame.params.session_id === topic(11)),
-    'Never request a below-fold row'
-  );
+  assert.ok(!ids.includes(topic(11)), 'Never request a below-fold row');
   assert.ok(
     !JSON.stringify(await recentHistoryRecords(page)).includes(
       'Kettle in stock nearby.'
@@ -185,6 +207,41 @@ await run('inbox', async ({context, page, screenshot}) => {
   );
   await page.evaluate(() => document.fonts.ready);
   await screenshot('after');
+  const mixed = 'fixture:mixed-snapshot';
+  wire.send(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: mixed,
+      method: 'topic.previews',
+      params: {
+        targets: [
+          [topic(1), session(99)],
+          [session(99), session(99)],
+          [topic(2), session(2)]
+        ]
+      }
+    })
+  );
+  await eventually(
+    () => previewReplies.has(mixed),
+    'Mixed snapshot keeps only the authorized binding'
+  );
+  assert.deepEqual(previewReplies.get(mixed), [
+    [topic(2), 'Tray 2: Letter, not A4.']
+  ]);
+  await row(10).scrollIntoViewIfNeeded();
+  await matches(10, 'Preview unavailable');
+  await row(11).scrollIntoViewIfNeeded();
+  await matches(11, 'File attachment');
+  assert.doesNotMatch(
+    JSON.stringify([...previewReplies.values()]),
+    /preview-fixture-report|Private fixture document|Offscreen-only reply/
+  );
+  assert.equal(
+    await row(10).getAttribute('aria-description'),
+    'Preview unavailable'
+  );
+  await row(1).scrollIntoViewIfNeeded();
 
   const verifyDenied = async (name, params, reason) => {
     const id = `fixture:${name}`;
@@ -219,6 +276,32 @@ await run('inbox', async ({context, page, screenshot}) => {
   await preference.click();
   await assertPrivate();
   assert.equal(await time(4).getAttribute('datetime'), cronTime);
+  const warmRequests = previewRequests().length;
+  assert.deepEqual(
+    await preference.evaluate(control => {
+      control.click();
+      return [1, 2, 4].map(
+        number =>
+          document.querySelector(
+            `[data-topic-id="topic-${number.toString(16).padStart(32, '0')}"] .topic-preview`
+          ).textContent
+      );
+    }),
+    [
+      'Three options made the shortlist.',
+      'Tray 2: Letter, not A4.',
+      'Morning brief is ready.'
+    ],
+    'Re-enabling paints all verified excerpts in the same event turn'
+  );
+  assert.equal(previewRequests().length, warmRequests);
+  assert.equal(
+    await row(4).getAttribute('aria-description'),
+    'Morning brief is ready.'
+  );
+  assert.match(await unread(4).textContent(), /1 unread/);
+  await preference.click();
+  await assertPrivate();
   request.length = 0;
   await page.reload();
   await row(4).waitFor();
@@ -494,11 +577,11 @@ await run('inbox', async ({context, page, screenshot}) => {
       unreadAfterRead: lastListing(3).unread_count
     },
     checked: [
-      'cold cron and replies',
-      'single stock preview held past both former deadlines; same-socket recovery',
+      'one cold snapshot for safe same-message prose and neutral refusal',
+      'held stock read, opt-out cancellation, and same-socket recovery',
       'delayed regular reply order and exact receipt without changing freshness',
       'literal prose next to matched emphasis',
-      'privacy and reload',
+      'warm toggle with zero requests, privacy and reload',
       'new projected event',
       'binding refusals',
       'pins and filter',

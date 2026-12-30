@@ -684,7 +684,7 @@ export class HermesClient {
       // An optional Inbox read owns only its read slot. It must not time out
       // the authenticated socket or cause a second read behind the first.
       const timeout =
-        method === 'topic.preview'
+        method === 'topic.previews'
           ? undefined
           : setTimeout(() => {
               reportIncident('rpc-timeout', method, id);
@@ -931,14 +931,23 @@ export class HermesClient {
     };
   }
 
-  async inboxPreview(id, target, signal) {
-    const {text} = await this.#call(
+  async inboxPreviews(targets, signal) {
+    const {previews} = await this.#call(
       await this.#connected(),
-      'topic.preview',
-      {session_id: id, target},
+      'topic.previews',
+      {targets},
       signal
     );
-    return typeof text === 'string' && text.length <= 280 ? text : '';
+    const values = new Map();
+    if (!Array.isArray(previews)) return values;
+    for (const pair of previews) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue;
+      const [id, text] = pair;
+      if (text === null) values.set(id, 'Preview unavailable');
+      else if (typeof text === 'string' && text.length <= 280)
+        values.set(id, text);
+    }
+    return values;
   }
 
   async readTopic(id, event, signal) {
