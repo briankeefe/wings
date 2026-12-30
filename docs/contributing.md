@@ -49,6 +49,12 @@ For changes to the Chat reply comet, run `native-timeline` on phone and desktop.
 
 For changes to Topics reply progress, run `--suite topic-running` on phone and desktop. It checks the 2px top-edge track, synchronized horizontal motion across independently running rows, and a steady line in reduced motion and forced colors. It also checks stable title and unread positions, accessible pin state, isolation, reconnect, completion, and Stop.
 
+Use `--suite inbox --previous-app /path/to/unchanged-wings` for matched phone
+and desktop captures against the same disposable stock Hermes. The check covers
+cold saved and scheduled excerpts, the 220px rail and 320px phone, non-reading
+previews, current binding, pins, filtering, and the device privacy switch
+through reload, new activity, disconnect and sign-out.
+
 For unread changes, run `topic-open-unread`, `visible-unread`, `fast-switch-unread`, `unread-read-queue`, `unread-read-retry`, and `unread-landing` on phone and desktop. They cover quick opens and returns, saved completions and late publication, legacy batches, same-socket retry, mixed contexts, explicit targets, and draft and scroll continuity.
 
 For voice changes, also run `node --test tests/voice.test.mjs` and `PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_voice_proxy.py` with the stock Python environment. Exercise **Start voice** over HTTPS or localhost with microphone permission and working speech providers in a disposable profile. Check one submission per utterance, interruption during playback, mute, permission denial, and leaving Chat while transcription is pending. Keep an unsent draft in the topic and verify it survives. Check that an API key alone never offers GPT-Live. A local WebRTC peer can exercise the subscription wire format; it cannot establish an account’s voice entitlement or verify provider audio quality.

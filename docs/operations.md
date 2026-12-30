@@ -162,6 +162,24 @@ The proxy serves an allowlist of static assets. The HTML shell contains no sessi
 
 Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local session, transcript, receipt, and admission operations. The browser can't choose a Telegram chat, thread, or arbitrary Hermes session. Access is scoped to the signed-in Hermes operator.
 
+### Inbox previews
+
+On the signed-in Inbox, Wings checks at most one visible, unresolved topic at a
+time against a six-row newest-first stock transcript page with no inline media.
+This check never resumes or subscribes to a session. The proxy takes only a
+listed topic's current binding and returns only a bounded plain-text excerpt.
+Absent, unverified or unsafe copy is blank. The Inbox does not persist text in
+Wings, the browser history cache, or diagnostics. The only new device preference
+is whether to show Inbox previews; offline consent and notification previews are
+separate.
+
+The existing listing and exact activity metadata invalidate an excerpt when its
+binding, reply state or activity changes. The Matrix index supplies activity
+that Wings did not observe on a mounted connection, including scheduled results.
+Stock Hermes does not publish unmounted row changes to Wings. Without that index,
+an out-of-band append is not announced to an open Inbox; reload or reconnect
+reads the latest saved rows. An old or unavailable proxy leaves excerpts blank.
+
 ### Recent topic history
 
 Wings automatically stores up to 60 recent saved text messages and their

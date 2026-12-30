@@ -118,8 +118,6 @@
 :root:is([data-palette='clay'], [data-palette='electric']) #send:disabled {
   background: var(--selected);
 }
-:root:is([data-palette='clay'], [data-palette='electric'])
-  #topic-rows:not(:empty),
 :root:is([data-palette='clay'], [data-palette='electric']) #reset-confirm {
   background: var(--menu);
 }
@@ -679,12 +677,6 @@
   #app .identity .brand-mark {
     width: 24px;
     height: 24px;
-  }
-  #app .channel-item {
-    min-height: 44px;
-  }
-  #app .topic-copy {
-    font-size: 0.875rem;
   }
   #app .chat-head {
     --navigation-gutter: 32px;

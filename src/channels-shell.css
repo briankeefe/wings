@@ -642,14 +642,9 @@
   user-select: none;
 }
 
-.name-source:not([hidden]) {
-  display: block;
-  color: var(--muted);
-  font: 500 0.75rem/1.35 var(--sans);
-}
 .draft-mark {
   color: var(--accent);
-  font: 600 0.75rem/1.35 var(--sans);
+  font: 620 0.6875rem/1.2 var(--sans);
 }
 #notice:not(:empty) {
   font-size: 0.875rem;

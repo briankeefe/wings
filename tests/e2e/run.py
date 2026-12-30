@@ -44,6 +44,7 @@ SUITES += (
     'clipboard-paste',
     'topic-delete',
     'tool-labels',
+    'inbox',
     'topic-running',
     'background-work',
     'internal-transcript',
@@ -141,6 +142,7 @@ for path, colors in zip(sys.argv[1:], (
         proxy_port, stock_port = ports()
         origin = f'http://channels.localhost:{proxy_port}'
         monitoring = suite == 'incident-monitor'
+        inbox_matched = suite == 'inbox' and previous_app is not None
         swap_proxy = None
         rotate_fixture_account = None
         release = Event()
@@ -169,6 +171,11 @@ for path, colors in zip(sys.argv[1:], (
             def do_GET(self):
                 if monitoring and self.path in ('/wings-release/candidate', '/wings-release/update', '/wings-release/baseline'):
                     swap_proxy(self.path.rsplit('/', 1)[1])
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if inbox_matched and self.path == '/wings-release/candidate':
+                    swap_proxy('candidate')
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -843,6 +850,12 @@ server.run()'''
                 }
             )
         )
+        if suite == 'inbox':
+            inbox_fixture = json.loads(subprocess.check_output(
+                [python, '-B', str(HERE / 'inbox.seed.py')],
+                cwd=hermes,
+                env={**stock_env, 'PYTHONPATH': str(hermes)},
+            ))
         if suite == 'internal-transcript':
             session_id = 'local-' + '7' * 64
             subprocess.run(
@@ -945,7 +958,7 @@ server.run()'''
         stock_command = [python, '-B', '-m', 'hermes_cli.main', 'gateway', 'run', '--no-supervise']
         stock = start('stock', stock_command, hermes)
         proxy_script = ROOT / 'src/proxy.py'
-        if previous_app and not monitoring:
+        if previous_app and not (monitoring or inbox_matched):
             # Keep auth, stock, state and origin fixed while swapping actual app assets.
             served = home / 'served'
             served.mkdir()
@@ -1009,27 +1022,45 @@ server.run()'''
 
             swap_proxy('baseline')
         else:
-            proxy = start(
-                'proxy',
-                [
-                    python,
-                    '-IB',
-                    str(proxy_script),
-                    '--port',
-                    str(proxy_port),
-                    '--upstream-port',
-                    str(stock_port),
-                    '--public-origin',
-                    origin,
-                    '--profile-home',
-                    str(profile),
-                    '--topic-state',
-                    str(home / 'topics.sqlite'),
-                    '--matrix-index',
-                    str(index),
-                ],
-                ROOT,
-            )
+            boundary = stock_port
+            if suite == 'inbox':
+                boundary, _ = ports()
+                start(
+                    'stock-boundary',
+                    [python, '-B', str(HERE / 'incident_fixture.py'), 'relay',
+                     str(boundary), str(stock_port), directory],
+                    ROOT,
+                )
+
+            def start_proxy(label, script):
+                return start(
+                    label,
+                    [
+                        python, '-IB', str(script),
+                        '--port', str(proxy_port),
+                        '--upstream-port', str(boundary),
+                        '--public-origin', origin,
+                        '--profile-home', str(profile),
+                        '--topic-state', str(home / 'topics.sqlite'),
+                        '--matrix-index', str(index),
+                    ],
+                    ROOT,
+                )
+
+            if inbox_matched:
+                proxy = start_proxy('proxy-baseline', previous_app / 'src/proxy.py')
+
+                def swap_proxy(_):
+                    nonlocal proxy
+                    proxy.terminate()
+                    try:
+                        proxy.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proxy.kill()
+                        proxy.wait()
+                    proxy = start_proxy('proxy-candidate', proxy_script)
+            else:
+                proxy = start_proxy('proxy', proxy_script)
         try:
             deadline = time.monotonic() + 30
             while True:
@@ -1053,6 +1084,24 @@ server.run()'''
                 ):
                     raise RuntimeError('Disposable stock Webapp did not start')
                 time.sleep(0.1)
+            if suite == 'inbox':
+                with sqlite3.connect(home / 'topics.sqlite') as registry:
+                    for root, session, title, emoji, stamp, pinned in inbox_fixture['rows']:
+                        registry.execute(
+                            "INSERT INTO topics(id,title,name_source,pinned,recent,empty_target) "
+                            "VALUES (?,?,'custom',?,?,?)",
+                            (root, title, pinned, stamp, 'empty-' + root[6:]),
+                        )
+                        registry.execute('INSERT INTO segments VALUES (?,?,?)', (root, session, stamp))
+                        if emoji:
+                            registry.execute('INSERT INTO topic_emoji VALUES (?,?)', (root, emoji))
+                staged = index.with_suffix('.next')
+                staged.write_text(json.dumps({
+                    **json.loads(index.read_text()),
+                    'cron': inbox_fixture['cron'],
+                    'replies': inbox_fixture['replies'],
+                }))
+                staged.replace(index)
             if suite in ('fast-switch-unread', 'visible-unread'):
                 # Stock initially writes the enabled-platform directory; supply a
                 # synthetic empty Telegram directory without enabling Telegram.
@@ -1178,11 +1227,19 @@ server.run()'''
             }
             if monitoring:
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
-            elif previous_app:
+            elif previous_app and not inbox_matched:
                 browser_env.update(
                     CHANNELS_PREVIOUS_ASSETS=str(previous_app / 'src'),
                     CHANNELS_CURRENT_ASSETS=str(ROOT / 'src'),
                     CHANNELS_ACTIVE_ASSETS=str(active_assets),
+                )
+            if suite == 'inbox':
+                browser_env.update(
+                    CHANNELS_INBOX_MATCHED=str(int(inbox_matched)),
+                    CHANNELS_INBOX_INDEX=str(index),
+                    CHANNELS_CACHE_PROFILE=str(profile),
+                    CHANNELS_CACHE_PYTHON=str(python),
+                    CHANNELS_CACHE_HERMES=str(hermes),
                 )
             if suite in ('topic-delete', 'internal-transcript', 'visible-unread'):
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
@@ -1232,7 +1289,7 @@ def main():
     args = parser.parse_args()
     previous_app = args.previous_app and args.previous_app.resolve()
     if previous_app and (
-        args.suite not in ('tool-labels', 'unread-read-queue', 'visible-unread', 'incident-monitor')
+        args.suite not in ('inbox', 'tool-labels', 'unread-read-queue', 'visible-unread', 'incident-monitor')
         or not (previous_app / 'src/push-worker.js').is_file()
     ):
         parser.error('--previous-app needs a Wings checkout and a supported suite')

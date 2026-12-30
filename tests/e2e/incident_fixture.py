@@ -42,6 +42,12 @@ async def relay_app(stock, directory):
             async with client.ws_connect(target, protocols=protocols, headers=headers, max_msg_size=32 << 20) as peer:
                 await ws.prepare(request)
                 held = {}
+                delayed = None
+
+                async def release_preview(message):
+                    while mode() == 'inbox-hold':
+                        await asyncio.sleep(0.02)
+                    await ws.send_str(message)
 
                 async def browser():
                     async for msg in ws:
@@ -55,14 +61,21 @@ async def relay_app(stock, directory):
                         if method == 'session.active_list' and fault in ('rpc-timeout', 'rpc-disconnect'):
                             record({'method': method, 'id': frame['id']})
                             held[frame['id']] = fault
+                        if str(frame.get('id')).startswith('inbox:') and fault == 'inbox-hold':
+                            record({'method': method, 'params': frame['params']})
+                            held[frame['id']] = fault
                         await peer.send_str(msg.data)
 
                 async def hermes():
+                    nonlocal delayed
                     async for msg in peer:
                         if msg.type != WSMsgType.TEXT:
                             break
                         frame = json.loads(msg.data)
                         if frame.get('id') in held:
+                            if held[frame['id']] == 'inbox-hold':
+                                delayed = asyncio.create_task(release_preview(msg.data))
+                                continue
                             if held[frame['id']] == 'rpc-disconnect':
                                 await ws.close(code=1011, message=b'disposable-private-canary')
                                 return
@@ -73,6 +86,8 @@ async def relay_app(stock, directory):
                 try:
                     await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 finally:
+                    if delayed:
+                        tasks.append(delayed)
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
