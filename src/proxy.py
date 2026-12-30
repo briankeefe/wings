@@ -2884,8 +2884,6 @@ def application(
                 tasks.append(asyncio.create_task(monitor.run()))
             if notifications:
                 tasks.append(asyncio.create_task(notifications.run()))
-                if monitor:
-                    tasks.append(asyncio.create_task(notifications.run_incidents(monitor.push)))
             try:
                 yield
             finally:
@@ -2906,7 +2904,7 @@ def application(
         if req.method == 'POST' or path == '/api/ws':
             if req.headers.getall('Origin', []) != [origin]:
                 raise web.HTTPForbidden()
-        asset = 'index.html' if path in ('/', '/diagnostics') else path[1:]
+        asset = 'index.html' if path == '/' else path[1:]
         query = req.rel_url.raw_query_string
         # Installed Chromium apps skip icon downloads if the manifest entries are unchanged.
         static_query = not query or (asset in ICONS and query == 'v=compact-stack')
@@ -2964,7 +2962,7 @@ def application(
                         raise web.HTTPServiceUnavailable()
                     if req.headers.get('Sec-Fetch-Site') not in (None, 'same-origin'):
                         raise web.HTTPForbidden()
-                    return await monitor.handle(req, account, notifications)
+                    return await monitor.handle(req, account)
                 if req.method == 'GET' and path == '/api/scheduled-jobs':
                     async with client.get(
                         upstream + '/api/cron/jobs',
@@ -3081,7 +3079,10 @@ def application(
                     try:
                         identity = json.loads(proof)
                         if path == '/api/auth/me':
-                            monitor.remember(req, verified_account(identity))
+                            monitor.remember(
+                                req, verified_account(identity),
+                                monitor.build_version(req.headers.get(BUILD_HEADER)),
+                            )
                         else:
                             monitor.ticket(req, identity.get('ticket'))
                     except (ValueError, AttributeError, RecursionError, web.HTTPUnauthorized):

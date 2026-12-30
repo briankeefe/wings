@@ -1,5 +1,4 @@
 import asyncio
-import json
 import sqlite3
 import tempfile
 import time
@@ -11,12 +10,29 @@ from uuid import uuid4
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from incident_monitor import COOLDOWN, DAYS, OWNER_LIMIT, IncidentMonitor
+from incident_monitor import BUILD_COOLDOWN, DAYS, OWNER_LIMIT, TOTAL_LIMIT, IncidentMonitor
 from proxy import application
 
 
+def ledger(path, owner=None):
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        return db.execute('''SELECT stamp,source,kind,operation,trace,version,frames,step,status,notice
+            FROM incidents WHERE (? IS NULL OR owner=?) ORDER BY id DESC''', (owner, owner)).fetchall()
+
+
+async def wait_for_ledger(path, count):
+    async with asyncio.timeout(5):
+        while True:
+            try:
+                rows = ledger(path)
+                if len(rows) >= count:
+                    return rows
+            except sqlite3.OperationalError:  # The background writer may not have created the table yet.
+                pass
+            await asyncio.sleep(.05)
+
 class IncidentStorageTest(unittest.TestCase):
-    def test_grouping_dedup_cooldown_retention_and_version(self):
+    def test_correlation_dedup_retention_and_signed_version(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'index.html').write_text('<title>Wings</title>')
@@ -25,34 +41,31 @@ class IncidentStorageTest(unittest.TestCase):
             monitor = IncidentMonitor(*args, '/profile')
             owner = monitor.owner('["fixture-provider",null,"private-account"]')
             trace = str(uuid4())
-            now = time.time() - 2 * COOLDOWN
+            now = time.time()
             received = lambda stamp, source, kind, trace: (
                 owner, stamp, source, kind, 'topic.list', trace, monitor.version,
                 '[]', 'session.active_list' if source == 'hermes' else None, None,
             )
             pair = [received(now, 'hermes', 'stock-timeout', trace),
                     received(now, 'browser', 'rpc-disconnected', trace)]
-            self.assertEqual(monitor.write(pair + pair, now), [(owner, now)])
-            soon = now + 15
-            self.assertEqual(monitor.write([
-                received(soon, 'hermes', 'stock-timeout', str(uuid4())),
-                received(soon, 'hermes', 'stock-rpc-error', str(uuid4())),
-            ], soon), [])
-            later = now + COOLDOWN + 1
-            self.assertEqual(monitor.write([
-                received(later, 'hermes', 'stock-timeout', str(uuid4())),
-            ], later), [(owner, later)])
-            events, _, _ = monitor.snapshot(owner)
-            self.assertEqual([row[9] for row in events], ['recurring', 'new', None, 'new', 'new'])
-            self.assertEqual([row[4] for row in events if row[4] == trace], [trace, trace])
-            self.assertEqual(monitor.snapshot(monitor.owner('other'))[0], [])
+            monitor.write(pair + pair + [received(now, 'hermes', 'stock-rpc-error', trace)], now)
+            events = ledger(monitor.path, owner)
+            self.assertEqual([row[2] for row in events], ['stock-rpc-error', 'rpc-disconnected', 'stock-timeout'])
+            self.assertEqual({row[4] for row in events}, {trace})
+            self.assertTrue(all(row[9] is None for row in events))
+            monitor.write([received(now, 'hermes', 'stock-timeout', str(uuid4()))], now)
+            self.assertEqual(ledger(monitor.path, monitor.owner('other')), [])
             self.assertNotEqual(IncidentMonitor(*args, '/other-profile').owner('other'), monitor.owner('other'))
-            flood = [received(later, 'browser', 'rpc-failed', str(uuid4())) for _ in range(OWNER_LIMIT * 2)]
-            self.assertEqual(monitor.write(flood, later), [])
-            self.assertEqual(sum(row[1] == 'browser' for row in monitor.snapshot(owner)[0]), OWNER_LIMIT // 2)
-            self.assertEqual(sum(row[1] == 'hermes' for row in monitor.snapshot(owner)[0]), 4)
-            monitor.write([], later + DAYS + 1)
-            self.assertEqual(monitor.snapshot(owner)[0], [])
+            flood = [received(now, 'browser', 'rpc-failed', str(uuid4())) for _ in range(OWNER_LIMIT * 2)]
+            monitor.write(flood, now)
+            self.assertEqual(sum(row[1] == 'browser' for row in ledger(monitor.path, owner)), OWNER_LIMIT // 2)
+            self.assertEqual(sum(row[1] == 'hermes' for row in ledger(monitor.path, owner)), 3)
+            monitor.write([(f'other-{i}', *flood[0][1:]) for i in range(TOTAL_LIMIT // 2)], now)
+            events = ledger(monitor.path)
+            self.assertEqual(sum(row[1] == 'browser' for row in events), TOTAL_LIMIT // 2)
+            self.assertEqual(sum(row[1] == 'hermes' for row in events), 3)
+            monitor.write([], now + DAYS + 1)
+            self.assertEqual(ledger(monitor.path), [])
             self.assertEqual(monitor.path.stat().st_mode & 0o777, 0o600)
             self.assertNotIn(b'private-account', monitor.path.read_bytes())
             (root / 'test-only.py').write_text('different test bytes')
@@ -63,37 +76,29 @@ class IncidentStorageTest(unittest.TestCase):
             self.assertEqual(newer.build_version(monitor.build), monitor.version)
             self.assertIsNone(newer.build_version(f'{monitor.version}.{"0" * 32}'))
 
-    def test_notice_survives_occurrence_eviction_and_view_does_not_reset_cadence(self):
+    def test_build_mismatch_is_throttled_without_touching_legacy_notices(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'index.html').write_text('<title>Wings</title>')
-            monitor = IncidentMonitor(root / 'ledger', root, {'index.html'}, {'topic.list'}, b'k' * 32, '/p')
+            monitor = IncidentMonitor(root / 'ledger', root, {'index.html'}, {}, b'k' * 32, '/p')
             owner = monitor.owner('test')
             now = time.time()
-            first = now - COOLDOWN - 5
+            with closing(monitor.db()) as db, db:
+                monitor.schema(db)
+                db.execute('CREATE TABLE incident_notices (owner TEXT, seen INTEGER)')
+                db.execute('INSERT INTO incident_notices VALUES (?,0)', (owner,))
 
-            def failure(stamp):
-                return (owner, stamp, 'browser', 'rpc-timeout', 'topic.list', str(uuid4()),
-                        None, '[]', None, None)
+            def mismatch(stamp, served='b' * 16):
+                return owner, stamp, 'browser', 'outdated', 'app', None, 'a' * 16, '[]', served, None
 
-            self.assertEqual(monitor.write([failure(first)], first), [])
-            noise = first + COOLDOWN - 1
-            monitor.write([failure(noise) for _ in range(OWNER_LIMIT)], noise)
-            retained, _, attention = monitor.snapshot(owner, acknowledge=True)
-            self.assertEqual(len(retained), OWNER_LIMIT // 2)
-            self.assertTrue(all(row[9] is None for row in retained))
-            self.assertEqual(attention, (first, first))
-            self.assertEqual(monitor.snapshot(owner)[2], (first, first))
-
-            # A new event just seconds after the burst is due from the last notice,
-            # not either of the recently retained occurrences. Browser never pushes.
-            self.assertEqual(monitor.write([failure(now)], now), [])
-            retained, _, attention = monitor.snapshot(owner)
-            self.assertEqual(retained[0][9], 'recurring')
-            self.assertEqual(attention, (now, None))
-            self.assertEqual(monitor.snapshot(owner, acknowledge=True)[2], (now, now))
-            monitor.write([failure(now + 1)], now + 1)
-            self.assertEqual(monitor.snapshot(owner)[2], (now, now))
+            monitor.write([mismatch(now), mismatch(now + 1), mismatch(now + 2, 'c' * 16)], now)
+            self.assertEqual([(row[0], row[7]) for row in ledger(monitor.path)], [
+                (now + 2, 'c' * 16), (now, 'b' * 16),
+            ])
+            monitor.write([mismatch(now + BUILD_COOLDOWN)], now + BUILD_COOLDOWN)
+            self.assertEqual(len(ledger(monitor.path)), 3)
+            with closing(monitor.db()) as db:
+                self.assertEqual(db.execute('SELECT seen FROM incident_notices').fetchall(), [(0,)])
 
 
 class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
@@ -136,15 +141,19 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
                                    json={'action': action, 'build': self.build, **fields})
 
     async def test_account_fence_strict_schema_rate_and_real_http_boundary(self):
-        self.assertEqual((await self.request('snapshot', 'signed-out')).status, 401)
+        self.assertEqual((await self.request('check', 'signed-out')).status, 401)
         bad_origin = await self.app.post('/api/diagnostics',
             headers=self.headers(Origin='https://different.invalid'),
-            json={'action': 'snapshot', 'build': self.build})
+            json={'action': 'check', 'build': self.build})
         self.assertEqual(bad_origin.status, 403)
-        self.assertEqual((await self.request('snapshot', build='unverified')).status, 400)
+        self.assertEqual((await self.request('check', build='unverified')).status, 400)
         first = await (await self.request('check')).json()
         second = await (await self.request('check', 'account-two')).json()
         self.assertNotEqual(first['lease'], second['lease'])
+        bare = {'Host': 'wings.test', 'Origin': self.origin, 'Cookie': 'fixture-auth=account-one; tab=test'}
+        third = await (await self.app.post('/api/diagnostics', headers=bare,
+            json={'action': 'check', 'build': self.build})).json()
+        self.assertNotEqual(first['lease'], third['lease'])
         trace = str(uuid4())
         resp = await self.app.get('/api/scheduled-jobs', headers=self.headers(**{
             'X-Wings-Trace': trace, 'X-Wings-Build': self.build,
@@ -164,23 +173,14 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):
             self.assertEqual((await self.request('report', lease=first['lease'], events=[browser] * 8)).status, 200)
         self.assertEqual((await self.request('report', lease=first['lease'], events=[browser])).status, 429)
-        async with asyncio.timeout(5):
-            while True:
-                snapshot = await (await self.request('snapshot')).json()
-                if len(snapshot['events']) == 2:
-                    break
-                await asyncio.sleep(.05)
-        self.assertEqual({(row[1], row[2], row[4]) for row in snapshot['events']}, {
+        path = self.folder / 'topics.sqlite.diagnostics'
+        events = await wait_for_ledger(path, 2)
+        self.assertEqual({(row[1], row[2], row[4]) for row in events}, {
             ('hermes', 'stock-http-error', trace), ('browser', 'http-failed', trace),
         })
-        self.assertEqual((await (await self.request('snapshot', 'account-two')).json())['events'], [])
-        last, seen = snapshot['attention']
-        self.assertIsNone(seen)
-        self.assertIsNotNone(last)
-        self.assertEqual((await (await self.request('view', 'account-two')).json())['attention'],
-                         [None, None])
-        self.assertEqual((await (await self.request('view')).json())['attention'], [last, last])
-        self.assertEqual((await (await self.request('check')).json())['attention'], [last, last])
+        self.assertEqual(await (await self.request('check')).json(),
+                         {'lease': first['lease'], 'version': self.build.split('.')[0],
+                          'attention': [None, None]})
         self.assertEqual((await self.request('report', lease=first['lease'], build=None,
                                              events=[browser])).status, 429)
         raw = (self.folder / 'topics.sqlite.diagnostics').read_bytes()
@@ -190,16 +190,26 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.folder / 'topics.sqlite')) as db:
             self.assertFalse(db.execute("SELECT name FROM sqlite_master WHERE name='incidents'").fetchone())
 
-    async def test_malformed_delivery_is_not_admitted_and_storage_failure_is_local(self):
-        forbidden = await self.app.post('/api/diagnostics', headers=self.headers(),
-                                        json={'action': 'delivery', 'subscription': {'endpoint': 'untrusted'}})
-        self.assertEqual(forbidden.status, 404)
-        # The writer performs startup cleanup asynchronously; remove only the disposable ledger.
+    async def test_retired_actions_never_disclose_and_storage_failure_is_local(self):
+        for route in ('/diagnostics', '/diagnostics/', '/api/diagnostics'):
+            self.assertEqual((await self.app.get(route, headers=self.headers())).status, 404)
+        for action in ('snapshot', 'view', 'alerts', 'delivery'):
+            response = await self.request(action, subscription={'endpoint': 'untrusted'})
+            self.assertEqual(response.status, 410)
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(await response.text(), '410: Gone')
+        # Break only the disposable ledger and exercise the capture path.
         path = self.folder / 'topics.sqlite.diagnostics'
-        self.assertEqual((await self.request('snapshot')).status, 200)
+        async with asyncio.timeout(5):
+            while not path.is_file():
+                await asyncio.sleep(.05)
         path.unlink()
         path.mkdir()
-        self.assertEqual((await self.request('snapshot')).status, 503)
+        check = await (await self.request('check')).json()
+        report = await self.request('report', lease=check['lease'], events=[
+            {'kind': 'js-exception', 'operation': 'script'},
+        ])
+        self.assertEqual(report.status, 200)
         self.assertEqual((await self.app.get('/api/auth/me', headers=self.headers())).status, 200)
 
     async def test_unknown_build_collects_without_faking_version_or_outdated_incident(self):
@@ -211,10 +221,5 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.status, 200)
         self.assertEqual((await self.request('report', lease=check['lease'], build='',
                                              events=[{'kind': 'js-exception', 'operation': 'script'}])).status, 400)
-        async with asyncio.timeout(5):
-            while True:
-                events = (await (await self.request('snapshot', build=None)).json())['events']
-                if events:
-                    break
-                await asyncio.sleep(.05)
+        events = await wait_for_ledger(self.folder / 'topics.sqlite.diagnostics', 1)
         self.assertEqual([(row[2], row[5]) for row in events], [('js-exception', None)])
