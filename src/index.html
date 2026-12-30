@@ -1015,10 +1015,10 @@
                     aria-controls="app-family"
                     aria-expanded="false"
                     aria-labelledby="app-family-title app-family-current"
-                    ><strong id="app-family-current"
-                      >Hermes default</strong
-                    ></button
-                  >
+                    aria-disabled="true"
+                    aria-describedby="app-model-status"
+                    ><strong id="app-family-current"></strong
+                  ></button>
                   <fieldset
                     id="app-family"
                     popover="auto"
@@ -1040,6 +1040,7 @@
                 id="app-model-status"
                 class="model-settings-status"
                 role="status"
+                ><span class="sr"></span
               ></p>
             </div>
             <section class="settings-row"
@@ -1288,7 +1289,9 @@
               <div
                 ><details id="scheduled-jobs">
                   <summary>View scheduled jobs</summary>
-                  <p id="scheduled-jobs-status" role="status"></p>
+                  <p id="scheduled-jobs-status" role="status"
+                    >Loading scheduled jobs…</p
+                  >
                   <ul id="scheduled-jobs-list"></ul> </details
               ></div>
             </section>

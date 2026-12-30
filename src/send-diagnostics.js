@@ -305,11 +305,18 @@ export function setupSendDiagnostics(panel, history) {
   const submit = confirm.querySelector('[data-action="clear"]');
   const cancel = confirm.querySelector('[data-action="cancel"]');
   let revision = 0;
+  let snapshot;
 
-  function reset() {
+  function close() {
     revision++;
     panel.open = false;
-    confirm.hidden = clear.hidden = true;
+    confirm.hidden = true;
+    clear.hidden = !report.hasChildNodes();
+  }
+  function reset() {
+    close();
+    snapshot = undefined;
+    clear.hidden = true;
     report.replaceChildren();
     status.textContent = '';
   }
@@ -319,6 +326,9 @@ export function setupSendDiagnostics(panel, history) {
     const read = ++revision;
     const samples = await history.read();
     if (!panel.open || read !== revision) return;
+    const next = JSON.stringify([samples, history.writeFailed, cleared]);
+    if (snapshot === next) return;
+    snapshot = next;
     report.replaceChildren();
     clear.hidden = !samples?.length;
     if (cleared === false) status.textContent = 'Couldn’t clear send timings.';
@@ -364,7 +374,7 @@ export function setupSendDiagnostics(panel, history) {
 
   panel.ontoggle = () => {
     if (panel.open) void refresh();
-    else reset();
+    else close();
   };
   clear.onclick = () => {
     confirm.hidden = false;
@@ -386,5 +396,5 @@ export function setupSendDiagnostics(panel, history) {
     panel.querySelector('summary').focus();
     void refresh(cleared === true);
   };
-  return {reset, refresh};
+  return {close, reset, refresh};
 }

@@ -33,6 +33,7 @@ SUITES = (
     'appearance',
     'model-families',
     'settings-toasts',
+    'settings-stability',
     'keyboard',
 )
 
@@ -142,7 +143,10 @@ for path, colors in zip(sys.argv[1:], (
         proxy_port, stock_port = ports()
         origin = f'http://channels.localhost:{proxy_port}'
         monitoring = suite == 'incident-monitor'
-        inbox_matched = suite == 'inbox' and previous_app is not None
+        # The incident monitor pins the document at proxy startup.
+        restart_matched = previous_app is not None and suite in (
+            'inbox', 'settings-stability'
+        )
         swap_proxy = None
         rotate_fixture_account = None
         release = Event()
@@ -174,7 +178,7 @@ for path, colors in zip(sys.argv[1:], (
                     self.send_response(204)
                     self.end_headers()
                     return
-                if inbox_matched and self.path == '/wings-release/candidate':
+                if restart_matched and self.path == '/wings-release/candidate':
                     swap_proxy('candidate')
                     self.send_response(204)
                     self.end_headers()
@@ -805,6 +809,11 @@ for path, colors in zip(sys.argv[1:], (
                 XAI_API_KEY='xai-fixture',
                 XAI_BASE_URL=model_origin + '/xai/v1',
             )
+        if suite == 'settings-stability':
+            stock_env.update(
+                ANTHROPIC_API_KEY='sk-ant-fixture',
+                ANTHROPIC_BASE_URL=model_origin + '/anthropic',
+            )
         model_config = {
             'provider': 'custom',
             'default': 'fixture-model',
@@ -962,7 +971,7 @@ server.run()'''
         stock_command = [python, '-B', '-m', 'hermes_cli.main', 'gateway', 'run', '--no-supervise']
         stock = start('stock', stock_command, hermes)
         proxy_script = ROOT / 'src/proxy.py'
-        if previous_app and not (monitoring or inbox_matched):
+        if previous_app and not (monitoring or restart_matched):
             # Keep auth, stock, state and origin fixed while swapping actual app assets.
             served = home / 'served'
             served.mkdir()
@@ -1051,7 +1060,7 @@ server.run()'''
                     ROOT,
                 )
 
-            if inbox_matched:
+            if restart_matched:
                 proxy = start_proxy('proxy-baseline', previous_app / 'src/proxy.py')
 
                 def swap_proxy(_):
@@ -1236,15 +1245,17 @@ server.run()'''
             }
             if monitoring:
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
-            elif previous_app and not inbox_matched:
+            elif previous_app and not restart_matched:
                 browser_env.update(
                     CHANNELS_PREVIOUS_ASSETS=str(previous_app / 'src'),
                     CHANNELS_CURRENT_ASSETS=str(ROOT / 'src'),
                     CHANNELS_ACTIVE_ASSETS=str(active_assets),
                 )
+            if suite == 'settings-stability':
+                browser_env['CHANNELS_SETTINGS_MATCHED'] = str(int(restart_matched))
             if suite == 'inbox':
                 browser_env.update(
-                    CHANNELS_INBOX_MATCHED=str(int(inbox_matched)),
+                    CHANNELS_INBOX_MATCHED=str(int(restart_matched)),
                     CHANNELS_INBOX_INDEX=str(index),
                     CHANNELS_CACHE_PROFILE=str(profile),
                     CHANNELS_CACHE_PYTHON=str(python),
@@ -1298,7 +1309,14 @@ def main():
     args = parser.parse_args()
     previous_app = args.previous_app and args.previous_app.resolve()
     if previous_app and (
-        args.suite not in ('inbox', 'tool-labels', 'unread-read-queue', 'visible-unread', 'incident-monitor')
+        args.suite not in (
+            'inbox',
+            'tool-labels',
+            'unread-read-queue',
+            'visible-unread',
+            'incident-monitor',
+            'settings-stability',
+        )
         or not (previous_app / 'src/push-worker.js').is_file()
     ):
         parser.error('--previous-app needs a Wings checkout and a supported suite')

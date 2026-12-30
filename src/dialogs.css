@@ -537,10 +537,23 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
   .model-settings :is(.family-picker, select) {
     max-inline-size: 20rem;
   }
-  /* Keep lower rows still when the provider check clears its status. */
-  #app-settings #app-model-status {
-    display: block;
-    min-block-size: 1lh;
+}
+/* Provider checks must not move the rows below on either layout. */
+#app-settings #app-model-status {
+  display: block;
+  min-block-size: 1lh;
+}
+#app-model-fields .family-picker button {
+  -webkit-tap-highlight-color: transparent;
+}
+#app-model-fields .family-picker button[aria-disabled='true'] {
+  background-color: var(--field);
+  cursor: default;
+  opacity: 0.65;
+}
+@media (hover: none) {
+  #app-model-fields .family-picker button:hover {
+    background-color: var(--field);
   }
 }
 #options
