@@ -211,6 +211,7 @@ const topicModel = {
   property: 'model'
 };
 const appModel = modelFields('app', 'Hermes default');
+const appModelTrigger = appModel.field.previousElementSibling;
 for (const {field} of [topicModel, appModel]) {
   const trigger = field.previousElementSibling;
   const scroll = trigger.closest('.settings-scroll');
@@ -246,6 +247,10 @@ for (const {field} of [topicModel, appModel]) {
   }
   trigger.onclick = event => {
     event.preventDefault();
+    if (field === appModel.field && field.disabled) {
+      trigger.focus({preventScroll: true});
+      return;
+    }
     if (field.matches(':popover-open')) {
       field.hidePopover();
       return;
@@ -4695,6 +4700,8 @@ function invalidateAccount(clearDisk = true) {
 function clearAccount() {
   sendDiagnostics.use(undefined);
   diagnosticsSettings.reset();
+  resetScheduledJobs();
+  appModel.options = null;
   resetIncidents();
   stopVoice();
   cancelAttachmentWork();
@@ -4872,6 +4879,12 @@ async function connect(manual = false) {
       owner.client.profile
     ]);
     if (cacheScope !== scope) {
+      if (cacheScope) {
+        if (settings.open) settings.close();
+        diagnosticsSettings.reset();
+        resetScheduledJobs();
+        appModel.options = null;
+      }
       seenEvents.clear();
       pendingReads.clear();
       refusedReads.clear();
@@ -5147,19 +5160,24 @@ function controlModel(picker, locked, saving) {
   const {field, effort, options} = picker;
   field.disabled = locked || !options;
   field.setAttribute('aria-disabled', String(saving));
+  if (picker === appModel) {
+    appModelTrigger.setAttribute('aria-disabled', String(field.disabled));
+    effort.setAttribute('aria-disabled', String(saving));
+  }
   effort.disabled =
     field.disabled ||
-    saving ||
+    (saving && picker !== appModel) ||
     !chosenFamily(field) ||
     effort.options.length === 1;
 }
 
-async function loadModelOptions(picker, view) {
+async function loadTopicModelOptions(view) {
+  const picker = topicModel;
   picker.field.hidePopover();
   picker.options = null;
   const request = (picker.request = {});
   const owner = connection;
-  renderModel(picker, picker === topicModel ? view.topic.model : '["",""]');
+  renderModel(picker, view.topic.model);
   text(picker.status, 'Checking signed-in providers…');
   controls();
   try {
@@ -5168,13 +5186,8 @@ async function loadModelOptions(picker, view) {
     if (picker.request !== request) return;
     if (owner !== connection) throw new Error();
     picker.options = options;
-    if (picker === topicModel) {
-      topicModel.saved = current.topic.model;
-      renderModel(picker, topicModel.saved);
-    } else {
-      view.saved = options.app_default;
-      renderModel(picker, JSON.stringify(view.saved));
-    }
+    picker.saved = current.topic.model;
+    renderModel(picker, picker.saved);
     text(
       picker.status,
       options.families.length
@@ -5250,7 +5263,7 @@ function showTopicSettings() {
   sizeTopicSettings();
   app.inert = true;
   syncTopicFields();
-  void loadModelOptions(topicModel, current);
+  void loadTopicModelOptions(current);
   topicSettings.querySelector('.settings-scroll').scrollTop = 0;
   settingsTitle.focus({preventScroll: true});
   controls();
@@ -6679,24 +6692,33 @@ new MutationObserver(controls).observe(workspace, {
   attributes: true,
   attributeFilter: ['hidden']
 });
-const jobsPanel = $('#scheduled-jobs');
-let jobsLoad;
+const jobsPanel = $('#scheduled-jobs'),
+  jobsList = $('#scheduled-jobs-list'),
+  jobsStatus = $('#scheduled-jobs-status');
+let jobsLoad, jobsSnapshot;
+function resetScheduledJobs() {
+  jobsPanel.open = false;
+  jobsLoad?.abort();
+  jobsSnapshot = undefined;
+  jobsList.replaceChildren();
+  text(jobsStatus, 'Loading scheduled jobs…');
+}
 jobsPanel.ontoggle = async () => {
   jobsLoad?.abort();
   if (!jobsPanel.open) return;
   const owner = (jobsLoad = new AbortController());
-  const list = $('#scheduled-jobs-list'),
-    status = $('#scheduled-jobs-status');
-  list.replaceChildren();
-  text(status, 'Loading scheduled jobs…');
   try {
-    const response = await incidentFetch('scheduled-jobs', '/api/scheduled-jobs', {
-      cache: 'no-store',
-      signal: AbortSignal.any([owner.signal, AbortSignal.timeout(12000)])
-    });
+    const response = await incidentFetch(
+      'scheduled-jobs',
+      '/api/scheduled-jobs',
+      {
+        cache: 'no-store',
+        signal: AbortSignal.any([owner.signal, AbortSignal.timeout(12000)])
+      }
+    );
     if (!response.ok) throw new Error();
     const jobs = await response.json();
-    if (owner.signal.aborted) return;
+    if (owner.signal.aborted || !jobsPanel.open) return;
     const next = job => (job.nextRun ? Date.parse(job.nextRun) : Infinity);
     jobs.sort(
       (a, b) =>
@@ -6704,6 +6726,10 @@ jobsPanel.ontoggle = async () => {
         next(a) - next(b) ||
         a.name.localeCompare(b.name)
     );
+    const snapshot = JSON.stringify(jobs);
+    if (snapshot === jobsSnapshot) return;
+    jobsSnapshot = snapshot;
+    const rows = document.createDocumentFragment();
     const date = new Intl.DateTimeFormat(undefined, {
       dateStyle: 'medium',
       timeStyle: 'short'
@@ -6724,24 +6750,94 @@ jobsPanel.ontoggle = async () => {
         text(detail, line);
         row.append(detail);
       }
-      list.append(row);
+      rows.append(row);
     }
+    jobsList.replaceChildren(rows);
     text(
-      status,
+      jobsStatus,
       jobs.length
         ? `${jobs.length} ${jobs.length === 1 ? 'job' : 'jobs'}`
         : 'No scheduled jobs.'
     );
   } catch {
-    if (!owner.signal.aborted)
-      text(status, 'Could not load jobs. Close and reopen this list to retry.');
+    if (owner.signal.aborted || !jobsPanel.open) return;
+    jobsSnapshot = undefined;
+    jobsList.replaceChildren();
+    text(
+      jobsStatus,
+      'Could not load jobs. Close and reopen this list to retry.'
+    );
   }
 };
+
+function paintAppModelStatus(options) {
+  text(
+    appModel.status,
+    options?.families.length
+      ? ''
+      : options
+        ? 'No supported families available. Check provider sign-in in Hermes.'
+        : 'Checking signed-in providers…'
+  );
+}
+function showUncheckedAppModel(label) {
+  appModel.field.replaceChildren();
+  text($('#app-family-current'), label);
+  appModel.effort.replaceChildren(new Option(label, ''));
+}
+function applyAppModelRefresh() {
+  const view = appModelView;
+  if (!settings.open || !view?.refresh || view.edited) return;
+  if (
+    appModel.field.matches(':popover-open') ||
+    document.activeElement === appModel.effort
+  )
+    return;
+  const options = view.refresh;
+  view.refresh = null;
+  appModel.options = options;
+  view.saved = options.app_default;
+  renderModel(appModel, JSON.stringify(view.saved));
+  paintAppModelStatus(options);
+  controls();
+}
+async function loadAppModelOptions(view) {
+  view.saved = appModel.options?.app_default;
+  if (!view.saved) {
+    showUncheckedAppModel('Checking…');
+    paintAppModelStatus();
+  } else if (readModel(appModel) !== JSON.stringify(view.saved)) {
+    renderModel(appModel, JSON.stringify(view.saved));
+  }
+  const owner = connection;
+  try {
+    const options = await owner?.client?.modelOptions();
+    if (view !== appModelView || !settings.open) return;
+    if (!options || owner !== connection) throw new Error();
+    if (view.edited) return;
+    if (JSON.stringify(options) === JSON.stringify(appModel.options)) {
+      paintAppModelStatus(options);
+      return;
+    }
+    view.refresh = options;
+    applyAppModelRefresh();
+  } catch {
+    if (view !== appModelView || !settings.open) return;
+    if (!appModel.options) showUncheckedAppModel('Unavailable');
+    text(
+      appModel.status,
+      'Couldn’t check signed-in providers. Reopen settings to try again.'
+    );
+  }
+}
+appModel.field.addEventListener('toggle', applyAppModelRefresh);
+appModel.effort.addEventListener('blur', applyAppModelRefresh);
 function saveAppModel(view) {
   if (view.saving) return view.saving;
   const choice = readModel(appModel);
   if (!view.saved || choice === JSON.stringify(view.saved)) return true;
   const [family, effort] = JSON.parse(choice);
+  view.edited = true;
   if (phase !== 'ready') {
     showSettingsToast(
       'Reconnect to save the default. Your selection is still here.',
@@ -6751,6 +6847,7 @@ function saveAppModel(view) {
     return false;
   }
   const owner = connection;
+  view.submittedEffort = effort;
   view.saving = (async () => {
     try {
       view.saved = await owner.client.appModelDefault({
@@ -6759,6 +6856,8 @@ function saveAppModel(view) {
         previous: view.saved
       });
       view.changed = true;
+      if (appModelView === view && appModel.options)
+        appModel.options.app_default = view.saved;
       if (appModelView === view) dismissSettingsToast($('#app-settings-toast'));
       return true;
     } catch (error) {
@@ -6790,7 +6889,18 @@ appModel.field.onchange = () => {
   updateFamilySummary(appModel);
   void saveAppModel(appModelView);
 };
-appModel.effort.onchange = () => void saveAppModel(appModelView);
+appModel.effort.onmousedown = event => {
+  if (appModelView?.saving) event.preventDefault();
+};
+appModel.effort.onkeydown = event => {
+  if (appModelView?.saving && !['Tab', 'Escape'].includes(event.key))
+    event.preventDefault();
+};
+appModel.effort.onchange = () => {
+  if (appModelView?.saving)
+    appModel.effort.value = appModelView.submittedEffort;
+  else void saveAppModel(appModelView);
+};
 async function backFromAppSettings() {
   const view = appModelView;
   if (
@@ -6806,11 +6916,10 @@ settings.addEventListener('cancel', event => {
   void backFromAppSettings();
 });
 settings.addEventListener('close', () => {
-  jobsPanel.open = false;
   if (settings.open) return;
-  diagnosticsSettings.reset();
+  jobsPanel.open = false;
+  diagnosticsSettings.close();
   appModel.field.hidePopover();
-  appModel.request = null;
   if (appModelView?.changed) showSettingsToast('Changes saved.', true);
   appModelView = null;
   if (current?.topic.unread) refreshCurrent();
@@ -6825,8 +6934,8 @@ $('#app-gear').onclick = () => {
   dismissSettingsToast($('#app-settings-toast'));
   const view = (appModelView = {});
   settings.showModal();
+  void loadAppModelOptions(view);
   controls();
-  void loadModelOptions(appModel, view);
   void loadPushSettings();
 };
 $('#app-back').onclick = backFromAppSettings;

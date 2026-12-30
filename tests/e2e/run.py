@@ -33,6 +33,7 @@ SUITES = (
     'appearance',
     'model-families',
     'settings-toasts',
+    'settings-stability',
     'keyboard',
 )
 
@@ -805,6 +806,11 @@ for path, colors in zip(sys.argv[1:], (
                 XAI_API_KEY='xai-fixture',
                 XAI_BASE_URL=model_origin + '/xai/v1',
             )
+        if suite == 'settings-stability':
+            stock_env.update(
+                ANTHROPIC_API_KEY='sk-ant-fixture',
+                ANTHROPIC_BASE_URL=model_origin + '/anthropic',
+            )
         model_config = {
             'provider': 'custom',
             'default': 'fixture-model',
@@ -1298,7 +1304,14 @@ def main():
     args = parser.parse_args()
     previous_app = args.previous_app and args.previous_app.resolve()
     if previous_app and (
-        args.suite not in ('inbox', 'tool-labels', 'unread-read-queue', 'visible-unread', 'incident-monitor')
+        args.suite not in (
+            'inbox',
+            'tool-labels',
+            'unread-read-queue',
+            'visible-unread',
+            'incident-monitor',
+            'settings-stability',
+        )
         or not (previous_app / 'src/push-worker.js').is_file()
     ):
         parser.error('--previous-app needs a Wings checkout and a supported suite')

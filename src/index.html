@@ -1015,9 +1015,8 @@
                     aria-controls="app-family"
                     aria-expanded="false"
                     aria-labelledby="app-family-title app-family-current"
-                    ><strong id="app-family-current"
-                      >Hermes default</strong
-                    ></button
+                    aria-disabled="true"
+                    ><strong id="app-family-current">Checking…</strong></button
                   >
                   <fieldset
                     id="app-family"
@@ -1034,7 +1033,11 @@
                     ><label for="app-effort">Default thinking level</label></h3
                   ><p>Levels depend on the selected family.</p></div
                 >
-                <div><select id="app-effort" disabled></select></div>
+                <div
+                  ><select id="app-effort" disabled
+                    ><option value="">Checking…</option></select
+                  ></div
+                >
               </div>
               <p
                 id="app-model-status"
@@ -1288,7 +1291,9 @@
               <div
                 ><details id="scheduled-jobs">
                   <summary>View scheduled jobs</summary>
-                  <p id="scheduled-jobs-status" role="status"></p>
+                  <p id="scheduled-jobs-status" role="status"
+                    >Loading scheduled jobs…</p
+                  >
                   <ul id="scheduled-jobs-list"></ul> </details
               ></div>
             </section>
