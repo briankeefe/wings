@@ -1,4 +1,5 @@
 import {recentTopicMessages, topicCacheRows} from './topic-cache.js';
+import {incidentFetch, incidentId, reportIncident} from './incident-client.js';
 
 const PROTOCOL = 'hermes-gateway-v1';
 const TIMEOUT = 30_000;
@@ -323,7 +324,8 @@ async function uploadAttachments(
     files = [];
   for (const {file} of attachments) {
     const isImage = IMAGE_TYPES.includes(file.type);
-    const response = await fetch(
+    const response = await incidentFetch(
+      isImage ? 'image-upload' : 'file-upload',
       isImage
         ? `/media/uploads/${submissionId}/${hasCaption ? 1 : 0}`
         : `/media/file-uploads/${submissionId}`,
@@ -548,6 +550,7 @@ export class HermesClient {
       abort: new AbortController(),
       calls: new Map(),
       changes: new Set(),
+      trace: incidentId(),
       id: 0
     };
     this.#link = link;
@@ -558,15 +561,15 @@ export class HermesClient {
     return link.connected;
   }
 
-  async #ticket(signal) {
-    const response = await fetch('/api/auth/ws-ticket', {
+  async #ticket(signal, trace) {
+    const response = await incidentFetch('ticket', '/api/auth/ws-ticket', {
       method: 'POST',
       mode: 'same-origin',
       credentials: 'same-origin',
       redirect: 'error',
       cache: 'no-store',
       signal
-    });
+    }, trace);
     if (!response.ok)
       throw new Error(`Hermes ticket request failed (${response.status}).`);
     const {ticket} = await response.json();
@@ -581,7 +584,7 @@ export class HermesClient {
       link.abort.signal,
       AbortSignal.timeout(TIMEOUT)
     ]);
-    const ticket = await this.#ticket(signal).catch(() => {
+    const ticket = await this.#ticket(signal, link.trace).catch(() => {
       throw Object.assign(new Error('Could not verify sign-in.'), {
         reason: 'ticket_failed'
       });
@@ -596,14 +599,16 @@ export class HermesClient {
     socket.addEventListener('message', event =>
       this.#receive(link, event.data)
     );
-    socket.addEventListener('close', () =>
-      this.#drop(link, new Error('Hermes disconnected.'))
-    );
-    socket.addEventListener('error', () =>
-      this.#drop(link, new Error('Hermes WebSocket failed.'))
-    );
+    socket.addEventListener('close', event => {
+      const unexpected = ![1000, 1001, 1008, 4401, 4403].includes(event.code);
+      this.#drop(link, new Error('Hermes disconnected.'), false, unexpected);
+    });
     await new Promise((resolve, reject) => {
-      const abort = () => reject(signal.reason);
+      const abort = () => {
+        if (signal.reason?.name === 'TimeoutError')
+          reportIncident('socket-timeout', 'socket', link.trace);
+        reject(signal.reason);
+      };
       signal.addEventListener('abort', abort, {once: true});
       socket.addEventListener(
         'open',
@@ -614,8 +619,10 @@ export class HermesClient {
         {once: true}
       );
     });
-    if (socket.protocol !== PROTOCOL)
+    if (socket.protocol !== PROTOCOL) {
+      reportIncident('socket-disconnected', 'socket', link.trace);
       throw new Error('Hermes did not negotiate the gateway protocol.');
+    }
     const {profile_id: profile} = await this.#call(link, 'runtime.describe');
     if (typeof profile !== 'string' || !profile.startsWith('/'))
       throw new Error('Unexpected Hermes profile.');
@@ -630,11 +637,13 @@ export class HermesClient {
       if (topic.epoch) this.#change(link, id);
   }
 
-  #drop(link, error, deliberate = false) {
+  #drop(link, error, deliberate = false, unexpected = false) {
     if (this.#link !== link) return;
     this.#link = undefined;
     link.abort.abort(error);
-    for (const call of link.calls.values()) {
+    if (unexpected) reportIncident('socket-disconnected', 'socket', link.trace);
+    for (const [id, call] of link.calls) {
+      if (unexpected) reportIncident('rpc-disconnected', call.method, id);
       call.cleanup();
       call.reject(error);
     }
@@ -670,9 +679,10 @@ export class HermesClient {
     if (this.#link !== link || link.socket?.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Hermes disconnected.'));
     }
-    const id = String(++link.id);
+    const id = incidentId() ?? String(++link.id);
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
+        reportIncident('rpc-timeout', method, id);
         this.#drop(link, new Error(`Hermes ${method} timed out.`));
       }, TIMEOUT);
       const cleanup = () => {
@@ -681,11 +691,13 @@ export class HermesClient {
         link.calls.delete(id);
       };
       const abort = () => {
+        if (signal.reason?.name === 'TimeoutError')
+          reportIncident('rpc-timeout', method, id);
         cleanup();
         reject(signal.reason);
       };
       signal?.addEventListener('abort', abort, {once: true});
-      link.calls.set(id, {resolve, reject, cleanup});
+      link.calls.set(id, {resolve, reject, cleanup, method});
       try {
         link.socket.send(JSON.stringify({jsonrpc: '2.0', id, method, params}));
         if (diagnostic) {
@@ -791,6 +803,8 @@ export class HermesClient {
     if (!call) return;
     call.cleanup();
     if (frame.error) {
+      if (frame.error.code === -32603)
+        reportIncident('rpc-failed', call.method, frame.id);
       const error = new Error(frame.error.message || 'Hermes RPC failed.');
       error.code = frame.error.code;
       error.reason = frame.error.data?.reason;

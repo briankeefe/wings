@@ -443,7 +443,9 @@ export function startVoice({
   }
 
   async function post(path, body, cancel = signal) {
-    const response = await fetch(`/api/audio/${path}`, {
+    const {incidentFetch} = await import('./incident-client.js');
+    const operation = path === 'voice-live/session' ? 'voice-session' : `voice-${path}`;
+    const response = await incidentFetch(operation, `/api/audio/${path}`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),

@@ -1,6 +1,7 @@
 """Run browser checks against a fresh, loopback-only stock Hermes profile."""
 
 import argparse
+import base64
 from contextlib import ExitStack
 from errno import ENXIO
 from http.client import HTTPConnection
@@ -139,6 +140,9 @@ for path, colors in zip(sys.argv[1:], (
             )
         proxy_port, stock_port = ports()
         origin = f'http://channels.localhost:{proxy_port}'
+        monitoring = suite == 'incident-monitor'
+        swap_proxy = None
+        rotate_fixture_account = None
         release = Event()
         release_tool = Event()
         release_reply = Event()
@@ -163,6 +167,16 @@ for path, colors in zip(sys.argv[1:], (
 
         class Model(BaseHTTPRequestHandler):
             def do_GET(self):
+                if monitoring and self.path in ('/wings-release/candidate', '/wings-release/update', '/wings-release/baseline'):
+                    swap_proxy(self.path.rsplit('/', 1)[1])
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if monitoring and self.path == '/wings-other-account':
+                    rotate_fixture_account()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if suite != 'model-families' or self.path != '/model-requests':
                     self.send_error(404)
                     return
@@ -909,12 +923,12 @@ server.run()'''
                 )
         logs = []
 
-        def start(name, command, cwd):
+        def start(name, command, cwd, env=None):
             log = home / f'{name}.log'
             logs.append(log)
             with log.open('wb') as stream:
                 process = subprocess.Popen(
-                    command, cwd=cwd, env=stock_env, stdout=stream, stderr=stream
+                    command, cwd=cwd, env=env or stock_env, stdout=stream, stderr=stream
                 )
 
             def stop():
@@ -928,13 +942,10 @@ server.run()'''
             stack.callback(stop)
             return process
 
-        stock = start(
-            'stock',
-            [python, '-B', '-m', 'hermes_cli.main', 'gateway', 'run', '--no-supervise'],
-            hermes,
-        )
+        stock_command = [python, '-B', '-m', 'hermes_cli.main', 'gateway', 'run', '--no-supervise']
+        stock = start('stock', stock_command, hermes)
         proxy_script = ROOT / 'src/proxy.py'
-        if previous_app:
+        if previous_app and not monitoring:
             # Keep auth, stock, state and origin fixed while swapping actual app assets.
             served = home / 'served'
             served.mkdir()
@@ -948,27 +959,77 @@ server.run()'''
                 if item != proxy_script:
                     (served / item.name).symlink_to(item)
             proxy_script = served / proxy_script.name
-        proxy = start(
-            'proxy',
-            [
-                python,
-                '-IB',
-                str(proxy_script),
-                '--port',
-                str(proxy_port),
-                '--upstream-port',
-                str(stock_port),
-                '--public-origin',
-                origin,
-                '--profile-home',
-                str(profile),
-                '--topic-state',
-                str(home / 'topics.sqlite'),
-                '--matrix-index',
-                str(index),
-            ],
-            ROOT,
-        )
+        if monitoring:
+            bridge, _ = ports()
+            fixture = HERE / 'incident_fixture.py'
+            fixture_env = {**stock_env, 'PYTHONPATH': os.environ.get('CHANNELS_TEST_PUSH_DEPS', '')}
+            start('stock-boundary', [python, '-PsB', str(fixture), 'relay', str(bridge), str(stock_port), directory], ROOT, fixture_env)
+            push = home / 'push.json'
+            push.write_text(json.dumps({
+                'private_key': base64.urlsafe_b64encode((9).to_bytes(32, 'big')).decode().rstrip('='),
+                'subject': 'mailto:fixture@example.invalid',
+            }))
+            update = home / 'update'
+            shutil.copytree(proxy_script.parent, update, ignore=shutil.ignore_patterns('__pycache__'))
+            with (update / 'dialogs.css').open('a') as css:
+                css.write('\\n/* Disposable release B: different served asset bytes. */\\n')
+            releases = {'baseline': previous_app / 'src', 'candidate': proxy_script.parent, 'update': update}
+            proxy = None
+
+            def swap_proxy(release):
+                nonlocal proxy
+                if proxy:
+                    proxy.terminate()
+                    try:
+                        proxy.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proxy.kill()
+                        proxy.wait()
+                proxy = start(
+                    f'proxy-{release}',
+                    [python, '-PsB', str(fixture), 'proxy', str(releases[release]), directory,
+                     str(proxy_port), str(bridge), origin, str(profile), str(home / 'topics.sqlite'),
+                     str(index), str(push)],
+                    ROOT, fixture_env,
+                )
+
+            def rotate_fixture_account():
+                nonlocal stock
+                stock.terminate()
+                try:
+                    stock.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    stock.kill()
+                    stock.wait()
+                config = profile / 'config.yaml'
+                settings = json.loads(config.read_text())
+                settings['dashboard']['basic_auth']['username'] = 'other-fixture'
+                config.write_text(json.dumps(settings))
+                stock = start('stock-other', stock_command, hermes)
+
+            swap_proxy('baseline')
+        else:
+            proxy = start(
+                'proxy',
+                [
+                    python,
+                    '-IB',
+                    str(proxy_script),
+                    '--port',
+                    str(proxy_port),
+                    '--upstream-port',
+                    str(stock_port),
+                    '--public-origin',
+                    origin,
+                    '--profile-home',
+                    str(profile),
+                    '--topic-state',
+                    str(home / 'topics.sqlite'),
+                    '--matrix-index',
+                    str(index),
+                ],
+                ROOT,
+            )
         try:
             deadline = time.monotonic() + 30
             while True:
@@ -1115,7 +1176,9 @@ server.run()'''
                 'CHANNELS_TEST_MODEL': model_origin,
                 'CHANNELS_TEST_ARTIFACTS': str(artifacts),
             }
-            if previous_app:
+            if monitoring:
+                browser_env['CHANNELS_TEST_FIXTURE'] = directory
+            elif previous_app:
                 browser_env.update(
                     CHANNELS_PREVIOUS_ASSETS=str(previous_app / 'src'),
                     CHANNELS_CURRENT_ASSETS=str(ROOT / 'src'),
@@ -1135,7 +1198,7 @@ server.run()'''
                 ['node', str(HERE / f'{browser_suite}.browser.mjs'), device],
                 cwd=ROOT,
                 env=browser_env,
-                timeout=150,
+                timeout=220 if monitoring else 150,
                 check=True,
             )
         except BaseException:
@@ -1153,7 +1216,7 @@ def main():
         type=Path,
         help='checkout of the pinned stock Hermes release with .venv installed',
     )
-    parser.add_argument('--suite', choices=('all', *SUITES), default='all')
+    parser.add_argument('--suite', choices=('all', *SUITES, 'incident-monitor'), default='all')
     parser.add_argument('--device', choices=('all', 'phone', 'desktop'), default='all')
     parser.add_argument(
         '--previous-app',
@@ -1169,10 +1232,12 @@ def main():
     args = parser.parse_args()
     previous_app = args.previous_app and args.previous_app.resolve()
     if previous_app and (
-        args.suite not in ('tool-labels', 'unread-read-queue', 'visible-unread')
+        args.suite not in ('tool-labels', 'unread-read-queue', 'visible-unread', 'incident-monitor')
         or not (previous_app / 'src/push-worker.js').is_file()
     ):
         parser.error('--previous-app needs a Wings checkout and a supported suite')
+    if args.suite == 'incident-monitor' and not previous_app:
+        parser.error('incident-monitor needs --previous-app for the matched baseline and rollback')
     hermes = args.hermes.resolve()
     python = hermes / '.venv/bin/python'
     revision = subprocess.check_output(

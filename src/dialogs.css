@@ -236,7 +236,7 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
     border-color: Highlight;
   }
 }
-:is(#scheduled-jobs, #send-diagnostics) summary {
+:is(#scheduled-jobs, #send-diagnostics, #incidents) summary {
   cursor: pointer;
   min-height: 44px;
   align-content: center;
@@ -310,6 +310,45 @@ body:has(> #topic-settings:not([hidden])) > #settings-toast {
 #send-diagnostics button {
   min-height: 44px;
   margin-block: 8px;
+}
+#incidents :is(p, li, time, code, summary span) {
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+#incidents p {
+  margin: 0 0 8px;
+}
+#incidents :is(p, #incidents-summary):empty {
+  display: none;
+}
+#incidents :is(time, summary span, #incident-push-help) {
+  color: var(--muted);
+}
+#incidents-summary:not(:empty)::before {
+  content: ' · ';
+}
+#incident-groups details {
+  border-top: 1px solid var(--divider);
+}
+#incident-groups summary {
+  padding-block: 8px;
+}
+#incident-groups summary :is(span, time), #incident-groups code {
+  display: block;
+  overflow-wrap: anywhere;
+}
+#incident-groups summary :is(span, time) {
+  margin-inline-start: 1rem;
+}
+#incident-groups :is(ul, ol) {
+  margin-block: 6px 10px;
+  padding-inline-start: 1.2rem;
+}
+#incident-groups ol > li {
+  margin-block-end: 12px;
+}
+#incidents-refresh {
+  min-height: 44px;
 }
 #topic-instruction-text {
   display: block;

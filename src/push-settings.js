@@ -1,3 +1,5 @@
+import {incidentFetch} from './incident-client.js';
+
 const section = document.querySelector('#notifications');
 const switches = section.querySelectorAll('[role="switch"]');
 const status = document.querySelector('#notification-status');
@@ -9,7 +11,7 @@ let registration,
   busy = false;
 
 async function request(action, subscription) {
-  const response = await fetch('/api/notifications', {
+  const response = await incidentFetch('notifications', '/api/notifications', {
     method: 'POST',
     cache: 'no-store',
     headers: {'Content-Type': 'application/json'},
