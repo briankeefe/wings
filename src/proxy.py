@@ -18,8 +18,10 @@ import time
 import sys
 import unicodedata
 import wave
+from contextvars import ContextVar
 from http.cookies import SimpleCookie
 from pathlib import Path
+from uuid import uuid4
 from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import (
@@ -37,6 +39,9 @@ from aiohttp.payload import AsyncIterablePayload
 from multidict import CIMultiDict
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))  # Trusted release, including when Python runs with -I.
+from incident_monitor import BUILD_HEADER, ROUTE, TRACE_HEADER, IncidentMonitor, trace_id
+
 ICONS = {
     'channels-icon.svg',
     'channels-icon-192.png',
@@ -45,10 +50,12 @@ ICONS = {
 }
 ASSETS = {
     'index.html',
+    'start.js',
     'ui.js',
     'channels-view.js',
     'hermes-client.js',
     'send-diagnostics.js',
+    'incident-client.js',
     'topic-cache.js',
     'topic-read-queue.js',
     'recent-history-worker.js',
@@ -71,6 +78,10 @@ ASSETS = {
     'margin-commissioner.woff2',
     'manifest.webmanifest',
 } | ICONS
+STATIC_CSP = (
+    "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'self'"
+)
 # No wildcard prefix, launch links, native token exchange, settings or filesystem API.
 AUTH = {
     ('GET', '/login'): {'next'},
@@ -183,6 +194,41 @@ RPC = {
     'topic.metadata': {'session_id', 'expected_target', 'operation', 'payload'},
 }
 ACTIVE_BINDING_WRITES = {'prompt.submit', 'session.interrupt', 'session.steer'}
+STOCK_STEPS = {
+    *RPC, 'model.options', 'session.active_list', 'session.info', 'session.stats',
+    'session.create', 'subagent.roster', 'file.attach',
+}
+HTTP_OPERATIONS = {
+    ('GET', '/api/auth/me'): 'identity',
+    ('POST', '/api/auth/ws-ticket'): 'ticket',
+    ('GET', '/api/scheduled-jobs'): 'scheduled-jobs',
+    ('GET', AUDIO_LIVE_STATUS): 'voice-status',
+    ('POST', AUDIO_LIVE_SESSION): 'voice-session',
+    ('POST', AUDIO_SPEAK): 'voice-speak',
+    ('POST', AUDIO_TRANSCRIBE): 'voice-transcribe',
+}
+HTTP_TRACE = ContextVar('wings_http_trace', default=None)
+
+
+def http_incident(kind, source='hermes', status=None):
+    if context := HTTP_TRACE.get():
+        monitor, req, operation, trace, observed = context
+        if kind in observed:
+            return
+        observed.add(kind)
+        monitor.server(
+            monitor.session_key(req), source, kind, operation, trace,
+            monitor.build_version(req.headers.get(BUILD_HEADER)), status=status,
+        )
+
+
+def verified_account(identity):
+    parts = [identity.get(k) for k in ('provider', 'org_id', 'user_id')]
+    if not parts[-1] or any(p is not None and not isinstance(p, str) for p in parts):
+        raise web.HTTPUnauthorized()
+    return json.dumps(parts)
+
+
 PROTOCOL = 'hermes-gateway-v1'
 REQUEST_HEADERS = {
     'host',
@@ -1434,8 +1480,13 @@ class Topics:
 class ChannelSocket:
     """One ticketed stock socket. Events pass through while a bounded request is in flight."""
 
-    def __init__(self, browser, stock, topics):
+    def __init__(self, browser, stock, topics, monitor=None, context=None):
         self.browser, self.stock, self.topics = browser, stock, topics
+        self.monitor, self.context = monitor, context
+        self.request = None
+        self.stock_id = None
+        self.stock_step = None
+        self.admissions = {}
         self.listed = set()
         self.children = {}
         self.seq = 0
@@ -1444,14 +1495,38 @@ class ChannelSocket:
         self.guided_context = None
         self.guidance_revision = 0
 
+    def incident(self, source, kind, step=None):
+        if not self.context or self.profile not in (None, self.topics.profile):
+            return
+        key, connection, version = self.context
+        operation, trace = self.request or ('socket', connection)
+        self.monitor.server(key, source, kind, operation, trace, version, step)
+
     async def read_stock(self):
         async for msg in self.stock:
             if msg.type != WSMsgType.TEXT:
                 break
             frame = json.loads(msg.data)
+            if not isinstance(frame, dict):
+                raise ValueError('Invalid stock frame')
             if 'method' in frame:
                 event = frame.get('params', {})
                 sid = event.get('session_id')
+                if (
+                    frame['method'] == 'event' and event.get('type') == 'message.complete'
+                    and isinstance(admission := event.get('admission_id'), str)
+                ):
+                    if observed := self.admissions.pop(admission, None):
+                        trace, owner = observed
+                        payload = event.get('payload')
+                        if (
+                            isinstance(payload, dict) and payload.get('status') == 'error'
+                            and payload.get('failure_reason') != 'content_policy_blocked'
+                        ):
+                            self.monitor.enqueue(
+                                owner, 'hermes', 'turn-failed', 'prompt.submit',
+                                trace, self.context[2],
+                            )
                 if (
                     frame['method'] == 'event'
                     and event.get('type') == 'session.updated'
@@ -1475,8 +1550,16 @@ class ChannelSocket:
             elif (
                 self.pending
                 and not self.pending.done()
-                and frame.get('id') == str(self.seq)
+                and frame.get('id') == self.stock_id
             ):
+                if self.stock_step == 'prompt.submit' and self.request and self.context:
+                    result = frame.get('result')
+                    admission = result.get('admission_id') if isinstance(result, dict) else None
+                    owner = self.monitor.cached(self.monitor.sessions, self.context[0])
+                    if owner and isinstance(admission, str) and re.fullmatch(SUBMISSION, admission):
+                        if len(self.admissions) == 32:
+                            self.admissions.pop(next(iter(self.admissions)))
+                        self.admissions[admission] = (self.request[1], owner)
                 self.pending.set_result(frame)
 
     def record_completion(self, sid, event):
@@ -1526,13 +1609,27 @@ class ChannelSocket:
     async def call(self, method, params):
         self.seq += 1
         self.pending = asyncio.get_running_loop().create_future()
-        await self.stock.send_json(
-            {'jsonrpc': '2.0', 'id': str(self.seq), 'method': method, 'params': params}
-        )
-        frame = await asyncio.wait_for(self.pending, 25)
+        trace = self.request[1] if self.request else None
+        self.stock_id = f'{trace}:{self.seq}' if trace else str(self.seq)
+        self.stock_step = method if method in STOCK_STEPS else None
+        try:
+            await self.stock.send_json(
+                {'jsonrpc': '2.0', 'id': self.stock_id, 'method': method, 'params': params}
+            )
+            frame = await asyncio.wait_for(self.pending, 25)
+        except TimeoutError:
+            self.incident('hermes', 'stock-timeout', self.stock_step)
+            raise
+        except (ClientError, ConnectionError):
+            self.incident('hermes', 'stock-disconnected', self.stock_step)
+            raise
+        finally:
+            self.stock_step = None
         if 'error' in frame:
             exc = Refusal('stock_refused')
             exc.error = frame['error']
+            if isinstance(exc.error, dict) and exc.error.get('code') == -32603:
+                self.incident('hermes', 'stock-rpc-error', method)
             raise exc
         return frame['result']
 
@@ -2217,12 +2314,20 @@ class ChannelSocket:
 
     async def reply(self, frame):
         answer = {'jsonrpc': '2.0', 'id': frame['id']}
+        method = frame['method']
+        if self.context and method in RPC:
+            self.request = (method, trace_id(frame['id']) or str(uuid4()))
         try:
-            answer['result'] = await self.dispatch(
-                frame['method'], frame.get('params', {})
-            )
+            answer['result'] = await self.dispatch(method, frame.get('params', {}))
         except Refusal as exc:
             answer['error'] = exc.error
+        except (TimeoutError, ClientError, ConnectionError):
+            raise  # Stock boundary already classified it; leave admission uncertain.
+        except Exception:
+            self.incident('proxy', 'proxy-rpc-error')
+            raise
+        finally:
+            self.request = None
         await self.browser.send_json(answer)
 
     async def read_browser(self):
@@ -2243,7 +2348,7 @@ class ChannelSocket:
             await self.reply(frame)
 
 
-async def websocket(request, client, upstream, headers, topics):
+async def websocket(request, client, upstream, headers, topics, monitor=None):
     if request.method != 'GET' or request.query_string not in (
         '',
         'native_dial=browser',
@@ -2252,19 +2357,36 @@ async def websocket(request, client, upstream, headers, topics):
     protocols = [
         p.strip() for p in request.headers.get('Sec-WebSocket-Protocol', '').split(',')
     ]
-    if (
-        len(protocols) != 2
-        or PROTOCOL not in protocols
-        or not any(
-            re.fullmatch(r'hermes-gateway-ticket\.[A-Za-z0-9_-]{1,128}', p)
-            for p in protocols
-        )
-    ):
+    ticket = next(
+        (p.removeprefix('hermes-gateway-ticket.') for p in protocols
+         if re.fullmatch(r'hermes-gateway-ticket\.[A-Za-z0-9_-]{1,128}', p)),
+        None,
+    )
+    if len(protocols) != 2 or PROTOCOL not in protocols or not ticket:
         raise web.HTTPForbidden()
     ws = web.WebSocketResponse(protocols=[PROTOCOL], max_msg_size=1 << 20)
     if not ws.can_prepare(request).ok:
         raise web.HTTPBadRequest()
     # The credential is presented upstream, never selected downstream or recorded in a log.
+    context = monitor.socket_context(request, ticket) if monitor else None
+    if context:
+        headers[TRACE_HEADER] = context[1]
+    try:
+        return await bridge_socket(request, client, upstream, headers, topics, ws, protocols, monitor, context)
+    except (ClientError, TimeoutError, web.HTTPBadGateway) as error:
+        if context:
+            if isinstance(error, WSServerHandshakeError) and error.status < 500:
+                monitor.refuse_socket(context)
+            else:
+                key, trace, version = context
+                monitor.server(
+                    key, 'hermes', 'stock-timeout' if isinstance(error, TimeoutError)
+                    else 'stock-upgrade-failed', 'socket', trace, version,
+                )
+        raise
+
+
+async def bridge_socket(request, client, upstream, headers, topics, ws, protocols, monitor, context):
     async with client.ws_connect(
         upstream + '/api/ws?native_dial=browser',
         protocols=protocols,
@@ -2274,20 +2396,32 @@ async def websocket(request, client, upstream, headers, topics):
         if stock.protocol != PROTOCOL:
             raise web.HTTPBadGateway()
         await ws.prepare(request)
-        peer = ChannelSocket(ws, stock, topics)
+        peer = ChannelSocket(ws, stock, topics, monitor, context)
         topics.peers.add(peer)
         pumps = [
             asyncio.create_task(peer.read_browser()),
             asyncio.create_task(peer.read_stock()),
         ]
+        code = 1000
         try:
-            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            if pumps[1] in done:
+                close = stock.close_code
+                if pumps[1].exception() is not None or close not in (1000, 1001, 1008, 4401, 4403):
+                    peer.incident('hermes', 'stock-disconnected', peer.stock_step)
+                    code = 1011
+                elif close in (1008, 4401, 4403):
+                    code = close
+            elif pumps[0].exception() is not None and not isinstance(
+                pumps[0].exception(), (ConnectionError, asyncio.CancelledError)
+            ):
+                code = 1011
         finally:
             topics.peers.discard(peer)
             for task in pumps:
                 task.cancel()
             await asyncio.gather(*pumps, return_exceptions=True)
-            await ws.close()
+            await ws.close(code=code)
         return ws
 
 
@@ -2384,7 +2518,10 @@ async def _audio(req, client, upstream, path, origin, public):
                 result = json.loads(data)
                 if isinstance(result, dict) and result.get('ok') is True:
                     return result
-        except (ClientError, TimeoutError, ValueError, RecursionError):
+        except TimeoutError:
+            http_incident('stock-timeout')
+            return None
+        except (ClientError, ValueError, RecursionError):
             return None
 
     try:
@@ -2490,16 +2627,82 @@ def application(
     upstream = f'http://127.0.0.1:{upstream_port}'
     public = urlsplit(origin)
 
+    @web.middleware
+    async def monitor_http(req, handler):
+        path = req.rel_url.raw_path
+        operation = HTTP_OPERATIONS.get((req.method, path))
+        if operation is None:
+            if req.method == 'POST':
+                if IMAGE_UPLOAD.fullmatch(path):
+                    operation = 'image-upload'
+                elif FILE_UPLOAD.fullmatch(path):
+                    operation = 'file-upload'
+            elif req.method in ('GET', 'HEAD') and (
+                MEDIA.fullmatch(path) or IMAGE_INPUT.fullmatch(path)
+                or FILE_OUTPUT.fullmatch(unquote(path))
+            ):
+                operation = 'media'
+        if (
+            not monitor or not operation or req.headers.getall('Host', []) != [public.netloc]
+            or req.headers.get('Sec-Fetch-Site') not in (None, 'same-origin')
+        ):
+            return await handler(req)
+        trace = trace_id(req.headers.get(TRACE_HEADER)) or str(uuid4())
+        req[TRACE_HEADER] = trace
+        observed = set()
+        token = HTTP_TRACE.set((monitor, req, operation, trace, observed))
+        try:
+            result = await handler(req)
+            if not observed and result.status >= 500 and result.status != 503:
+                http_incident('proxy-http-error', 'proxy', result.status)
+            return result
+        except web.HTTPException as exc:
+            if not observed and exc.status >= 500 and exc.status != 503:
+                http_incident('proxy-http-error', 'proxy', exc.status)
+            raise
+        except (ConnectionResetError, asyncio.CancelledError):
+            raise
+        except Exception:
+            http_incident('proxy-http-error', 'proxy', 500)
+            raise
+        finally:
+            HTTP_TRACE.reset(token)
+
+    async def response_headers(req, response):
+        if trace := req.get(TRACE_HEADER):
+            response.headers[TRACE_HEADER] = trace
+
+    app.middlewares.append(monitor_http)
+    app.on_response_prepare.append(response_headers)
+
+    async def upstream_start(session, context, params):
+        if current := HTTP_TRACE.get():
+            params.headers[TRACE_HEADER] = current[3]
+
+    async def upstream_end(session, context, params):
+        if params.response.status >= 500:
+            http_incident('stock-http-error', status=params.response.status)
+
+    async def upstream_exception(session, context, params):
+        if isinstance(params.exception, TimeoutError):
+            http_incident('stock-timeout')
+        elif isinstance(params.exception, ClientError):
+            http_incident('stock-unavailable')
+
     async def no_redirect(*_):
         raise web.HTTPBadGateway()  # Never follow upstream redirects, including on an upgrade.
 
     async def clients(_):
-        nonlocal client, topics, notifications
+        nonlocal client, topics, notifications, monitor
         topics = Topics(state, matrix, profile_home)
+        try:
+            monitor = IncidentMonitor(
+                state.resolve().with_name(state.name + '.diagnostics'),
+                ROOT, ASSETS, RPC, topics.images.key, topics.profile,
+            )
+        except OSError:
+            logging.getLogger(__name__).warning('Wings diagnostics unavailable')
         if push_config:
-            sys.path.insert(
-                0, str(ROOT)
-            )  # The read-only release is trusted; -I still ignores user paths.
             from channels_push import Push
 
             preview_socket = (
@@ -2512,6 +2715,9 @@ def application(
             )
         trace = TraceConfig()
         trace.on_request_redirect.append(no_redirect)
+        trace.on_request_start.append(upstream_start)
+        trace.on_request_end.append(upstream_end)
+        trace.on_request_exception.append(upstream_exception)
         async with ClientSession(
             cookie_jar=DummyCookieJar(),
             auto_decompress=False,
@@ -2520,8 +2726,12 @@ def application(
             trace_configs=[trace],
         ) as client:
             tasks = [asyncio.create_task(topics.watch_unread())] if matrix else []
+            if monitor:
+                tasks.append(asyncio.create_task(monitor.run()))
             if notifications:
                 tasks.append(asyncio.create_task(notifications.run()))
+                if monitor:
+                    tasks.append(asyncio.create_task(notifications.run_incidents(monitor.push)))
             try:
                 yield
             finally:
@@ -2530,7 +2740,7 @@ def application(
                 await asyncio.gather(*tasks, return_exceptions=True)
                 topics.close()
 
-    client = topics = notifications = None
+    client = topics = notifications = monitor = None
     app.cleanup_ctx.append(clients)
 
     async def serve(req):
@@ -2542,27 +2752,65 @@ def application(
         if req.method == 'POST' or path == '/api/ws':
             if req.headers.getall('Origin', []) != [origin]:
                 raise web.HTTPForbidden()
-        asset = 'index.html' if path == '/' else path[1:]
+        asset = 'index.html' if path in ('/', '/diagnostics') else path[1:]
         query = req.rel_url.raw_query_string
         # Installed Chromium apps skip icon downloads if the manifest entries are unchanged.
         static_query = not query or (asset in ICONS and query == 'v=compact-stack')
         if req.method in ('GET', 'HEAD') and asset in ASSETS and static_query:
+            if asset == 'index.html' and monitor:
+                return web.Response(
+                    body=monitor.document,
+                    content_type='text/html',
+                    headers={
+                        'Cache-Control': 'no-store',
+                        'Server-Timing': f'wings;desc=\"{monitor.build}\"',
+                        'X-Content-Type-Options': 'nosniff',
+                        'Content-Security-Policy': STATIC_CSP,
+                    },
+                )
             return web.FileResponse(
                 ROOT / asset,
                 headers={
                     'Cache-Control': 'no-cache',
                     'X-Content-Type-Options': 'nosniff',
-                    'Content-Security-Policy': "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                    'Content-Security-Policy': STATIC_CSP,
                 },
             )
         headers = select_headers(req.headers, REQUEST_HEADERS)
         # The externally configured scheme, never a caller-supplied forwarding header.
         headers['X-Forwarded-Proto'] = public.scheme
         params = req.query
+        if monitor and req.method == 'POST' and path == '/auth/logout':
+            monitor.forget(req, revoke=True)
+
+        async def account():
+            async with client.get(
+                upstream + '/api/auth/me',
+                headers=headers,
+                allow_redirects=False,
+                timeout=ClientTimeout(total=5),
+            ) as auth:
+                if auth.status in (401, 403):
+                    if monitor:
+                        monitor.forget(req)
+                    raise web.HTTPUnauthorized()
+                if auth.status != 200:
+                    raise web.HTTPBadGateway()
+                try:
+                    return verified_account(await auth.json())
+                except (ValueError, AttributeError):
+                    raise web.HTTPBadGateway() from None
+
         try:
             if path == '/api/ws':
-                return await websocket(req, client, upstream, headers, topics)
+                return await websocket(req, client, upstream, headers, topics, monitor)
             if not params and not req.query_string:
+                if req.method == 'POST' and path == ROUTE:
+                    if not monitor:
+                        raise web.HTTPServiceUnavailable()
+                    if req.headers.get('Sec-Fetch-Site') not in (None, 'same-origin'):
+                        raise web.HTTPForbidden()
+                    return await monitor.handle(req, account, notifications)
                 if req.method == 'GET' and path == '/api/scheduled-jobs':
                     async with client.get(
                         upstream + '/api/cron/jobs',
@@ -2593,22 +2841,8 @@ def application(
                     if not notifications:
                         raise web.HTTPNotFound()
 
-                    async def account():
-                        async with client.get(
-                            upstream + '/api/auth/me',
-                            headers=headers,
-                            allow_redirects=False,
-                        ) as auth:
-                            if auth.status != 200:
-                                raise web.HTTPUnauthorized()
-                            identity = await auth.json()
-                        if not identity.get('user_id'):
-                            raise web.HTTPUnauthorized()
-                        return json.dumps(
-                            [identity.get(k) for k in ('provider', 'org_id', 'user_id')]
-                        )
-
                     return await notifications.handle(req, account)
+
                 if req.method == 'POST' and (upload := IMAGE_UPLOAD.fullmatch(path)):
                     return await topics.images.upload(
                         req, client, upstream, headers, *upload.groups()
@@ -2678,8 +2912,28 @@ def application(
                     )
                 response = web.StreamResponse(status=stock.status, headers=outgoing)
                 await response.prepare(req)
+                proof = (
+                    bytearray() if monitor and stock.status == 200 and path in
+                    ('/api/auth/me', '/api/auth/ws-ticket') else None
+                )
                 async for chunk in stock.content.iter_chunked(64 << 10):
+                    if proof is not None:
+                        if len(proof) + len(chunk) <= 4096:
+                            proof.extend(chunk)
+                        else:
+                            proof = None
                     await response.write(chunk)
+                if proof:
+                    try:
+                        identity = json.loads(proof)
+                        if path == '/api/auth/me':
+                            monitor.remember(req, verified_account(identity))
+                        else:
+                            monitor.ticket(req, identity.get('ticket'))
+                    except (ValueError, AttributeError, RecursionError, web.HTTPUnauthorized):
+                        pass
+                elif monitor and stock.status in (401, 403) and path == '/api/auth/me':
+                    monitor.forget(req)
                 await response.write_eof()
                 return response
         except WSServerHandshakeError as error:
@@ -2688,7 +2942,11 @@ def application(
                     text='Stock Webapp refused this ticket.'
                 ) from None
             raise web.HTTPBadGateway(text='Stock Webapp upgrade failed.') from None
-        except (ClientError, TimeoutError):
+        except TimeoutError:
+            http_incident('stock-timeout')
+            raise web.HTTPBadGateway(text='Stock Webapp unavailable.') from None
+        except ClientError:
+            http_incident('stock-unavailable')
             raise web.HTTPBadGateway(text='Stock Webapp unavailable.') from None
 
     app.router.add_route('*', '/{path:.*}', serve)

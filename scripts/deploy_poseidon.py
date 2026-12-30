@@ -158,6 +158,7 @@ def validate_candidate(directory):
             'test_channels_push',
             'test_deploy_poseidon',
             'test_file_attachments',
+            'test_incident_monitor',
             'test_pwa_icons',
         ),
         cwd=directory,

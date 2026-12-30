@@ -11,7 +11,7 @@ const topic = `topic-${'a'.repeat(32)}`;
 const reply = 'reply:42';
 const scheduled = 'b'.repeat(32);
 
-function worker({actions = 0, badges = false} = {}) {
+function worker({actions = 0, badges = false, scope = '/', windows = []} = {}) {
   const handlers = {},
     shown = [],
     requests = [],
@@ -47,13 +47,20 @@ function worker({actions = 0, badges = false} = {}) {
         handlers[name] = handler;
       },
       registration: {
+        scope: `https://channels.example${scope}`,
+        pushManager: {
+          getSubscription: async () => ({
+            endpoint: 'https://fcm.googleapis.com/fcm/send/diagnostics',
+            toJSON: () => ({keys: {auth: 'local-auth', p256dh: 'local-key'}})
+          })
+        },
         getNotifications: async () => shown,
         showNotification: async (title, options) =>
           shown.push({title, ...options})
       }
     },
     clients: {
-      matchAll: async () => [],
+      matchAll: async () => windows,
       openWindow: async url => opened.push(url)
     }
   });
@@ -74,6 +81,38 @@ function worker({actions = 0, badges = false} = {}) {
     push: data => dispatch('push', {data: {json: () => ({topic, ...data})}})
   };
 }
+
+test('only the separate diagnostics worker checks opt-in and posts a content-free card', async () => {
+  const events = [];
+  const tab = {
+    url: 'https://channels.example/#/chat/unsent-draft',
+    postMessage: data => events.push(data),
+    focus: async () => events.push('focus')
+  };
+  const main = worker({actions: 2, badges: true});
+  const diagnostics = worker({scope: '/api/diagnostics/', windows: [tab], badges: true});
+  const alert = {data: {json: () => ({diagnostics: true})}};
+  await main.dispatch('push', alert);
+  assert.equal(main.shown.length, 0);
+  await diagnostics.push({event: reply});
+  assert.equal(diagnostics.shown.length, 0);
+  assert.deepEqual(diagnostics.requests, []);
+  diagnostics.respond(new Response(null, {status: 403}));
+  await diagnostics.dispatch('push', alert);
+  assert.equal(diagnostics.shown.length, 0);
+  diagnostics.respond(new Response(null, {status: 204}));
+  await diagnostics.dispatch('push', alert);
+  const [card] = diagnostics.shown;
+  assert.match(card.body, /Open Diagnostics/);
+  assert.equal(card.tag, 'wings-diagnostics');
+  assert.equal(card.data.diagnostics, true);
+  assert.equal(card.actions, undefined);
+  assert.deepEqual(diagnostics.counts, []);
+  assert.ok(diagnostics.requests.every(request => request.path === '/api/diagnostics' && request.action === 'delivery'));
+  await diagnostics.dispatch('notificationclick', {notification: {...card, close: () => events.push('close')}});
+  assert.deepEqual(events, ['close']);
+  assert.deepEqual(diagnostics.opened, ['/diagnostics']);
+});
 
 test('only failed app navigations get a no-store, network-isolated blank editor', async () => {
   const {dispatch, respond, requests} = worker();

@@ -48,6 +48,12 @@ import {
 
 import {isQuotableReplyLine, renderReplyMarkdown} from './reply-markdown.mjs';
 import {SendDiagnostics, setupSendDiagnostics} from './send-diagnostics.js';
+import {
+  closeIncidents,
+  forgetIncidentDevice,
+  incidentFetch,
+  resetIncidents
+} from './incident-client.js';
 import {fitPhoto} from './photo.js';
 import {startVoice} from './voice.js';
 import {voiceWave} from './voice-wave.js';
@@ -4474,6 +4480,7 @@ function invalidateAccount(clearDisk = true) {
 function clearAccount() {
   sendDiagnostics.use(undefined);
   diagnosticsSettings.reset();
+  resetIncidents();
   stopVoice();
   cancelAttachmentWork();
   draftAccountEpoch++;
@@ -4524,7 +4531,7 @@ function clearAccount() {
 }
 
 async function signedInAccount(owner, cancel) {
-  const response = await fetch('/api/auth/me', {
+  const response = await incidentFetch('identity', '/api/auth/me', {
     credentials: 'same-origin',
     cache: 'no-store',
     signal: AbortSignal.any([
@@ -4689,7 +4696,7 @@ async function connect(manual = false) {
     phase = 'ready';
     sendDiagnostics.use(cacheScope);
     void diagnosticsSettings.refresh();
-    void fetch('/api/audio/voice-live/status', {
+    void incidentFetch('voice-status', '/api/audio/voice-live/status', {
       credentials: 'same-origin',
       cache: 'no-store',
       redirect: 'error',
@@ -4755,6 +4762,7 @@ $('#account').addEventListener('submit', async event => {
   suspended = true;
   clearTimeout(retryTimer);
   closeConnection();
+  forgetIncidentDevice();
   const cleared = invalidateAccount();
   setUnreadBadge(0);
   await cleared;
@@ -6466,7 +6474,7 @@ jobsPanel.ontoggle = async () => {
   list.replaceChildren();
   text(status, 'Loading scheduled jobs…');
   try {
-    const response = await fetch('/api/scheduled-jobs', {
+    const response = await incidentFetch('scheduled-jobs', '/api/scheduled-jobs', {
       cache: 'no-store',
       signal: AbortSignal.any([owner.signal, AbortSignal.timeout(12000)])
     });
@@ -6585,6 +6593,7 @@ settings.addEventListener('close', () => {
   jobsPanel.open = false;
   if (settings.open) return;
   diagnosticsSettings.reset();
+  closeIncidents();
   appModel.field.hidePopover();
   appModel.request = null;
   if (appModelView?.changed) showSettingsToast('Changes saved.', true);
