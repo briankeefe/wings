@@ -122,6 +122,8 @@ await run('inbox', async ({context, page, screenshot}) => {
     }
   };
   const captures = async name => {
+    await nav.evaluate(el => (el.scrollTop = 0));
+    await page.mouse.move(viewport.width - 1, viewport.height - 1);
     await screenshot(name);
     if (phone) {
       await page.setViewportSize({...viewport, width: 320});
@@ -132,9 +134,14 @@ await run('inbox', async ({context, page, screenshot}) => {
   const matched = process.env.CHANNELS_INBOX_MATCHED === '1';
   if (matched) {
     await page.goto(start);
-    await matches(1, 'Three options made the shortlist.');
+    await row(1).waitFor();
     await matches(4, 'Morning brief is ready.');
     await matches(9, 'Restore drill is the last step.');
+    assert.equal(
+      await excerpt(1).textContent(),
+      '',
+      'Baseline omits linked prose'
+    );
     await page.evaluate(() => document.fonts.ready);
     await captures('before');
     await button(page, 'Inbox previews').click();
@@ -217,7 +224,9 @@ await run('inbox', async ({context, page, screenshot}) => {
   );
   assert.equal(await excerpt(1).textContent(), '');
   const stopped = previewRequests()[0].id;
+  await openAppearance();
   await preference.click();
+  await closeSettings();
   await eventually(
     () =>
       request.some(
@@ -233,7 +242,9 @@ await run('inbox', async ({context, page, screenshot}) => {
   );
   assert.deepEqual(previewReplies.get(stopped), []);
   await assertPrivate();
+  await openAppearance();
   await preference.click();
+  await closeSettings();
   await matches(1, 'Three options made the shortlist.');
   await matches(2, 'Tray 2: Letter, not A4.');
   await matches(4, 'Morning brief is ready.');
@@ -263,7 +274,7 @@ await run('inbox', async ({context, page, screenshot}) => {
     ),
     'Showing a preview must not attach or read'
   );
-  assert.ok(!ids.includes(topic(11)), 'Never request a below-fold row');
+  assert.ok(!ids.includes(topic(12)), 'Never request a below-fold row');
   assert.ok(
     !JSON.stringify(await recentHistoryRecords(page)).includes(
       'Kettle in stock nearby.'
@@ -277,6 +288,42 @@ await run('inbox', async ({context, page, screenshot}) => {
   await page.evaluate(() => document.fonts.ready);
   await assertAligned(loadingTitles, false);
   await captures('after');
+
+  const mixed = 'fixture:mixed-snapshot';
+  wire.send(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: mixed,
+      method: 'topic.previews',
+      params: {
+        targets: [
+          [topic(1), session(99)],
+          [session(99), session(99)],
+          [topic(2), session(2)]
+        ]
+      }
+    })
+  );
+  await eventually(
+    () => previewReplies.has(mixed),
+    'Mixed snapshot keeps only the authorized binding'
+  );
+  assert.deepEqual(previewReplies.get(mixed), [
+    [topic(2), 'Tray 2: Letter, not A4.']
+  ]);
+  await row(10).scrollIntoViewIfNeeded();
+  await matches(10, 'Preview unavailable');
+  await row(11).scrollIntoViewIfNeeded();
+  await matches(11, 'File attachment');
+  assert.doesNotMatch(
+    JSON.stringify([...previewReplies.values()]),
+    /preview-fixture-report|Private fixture document|Offscreen-only reply|private\/report\.txt|Documents\/proof\.csv/
+  );
+  assert.equal(
+    await row(10).getAttribute('aria-description'),
+    'Preview unavailable'
+  );
+  await row(1).scrollIntoViewIfNeeded();
 
   const verifyDenied = async (name, params, reason) => {
     const id = `fixture:${name}`;
@@ -325,6 +372,7 @@ await run('inbox', async ({context, page, screenshot}) => {
   await captures('after-off');
   await assertPrivate();
   assert.equal(await time(4).getAttribute('datetime'), cronTime);
+  await openAppearance();
   const warmRequests = previewRequests().length;
   assert.deepEqual(
     await preference.evaluate(control => {
@@ -343,13 +391,16 @@ await run('inbox', async ({context, page, screenshot}) => {
     ],
     'Re-enabling paints all verified excerpts in the same event turn'
   );
+  await closeSettings();
   assert.equal(previewRequests().length, warmRequests);
   assert.equal(
     await row(4).getAttribute('aria-description'),
     'Morning brief is ready.'
   );
   assert.match(await unread(4).textContent(), /1 unread/);
+  await openAppearance();
   await preference.click();
+  await closeSettings();
   await assertPrivate();
   request.length = 0;
   await page.reload();
@@ -668,6 +719,8 @@ await run('inbox', async ({context, page, screenshot}) => {
       'literal prose next to matched emphasis',
       'warm toggle with zero requests, privacy and reload',
       'new projected event',
+      'normalized paths and attachment metadata stay out of preview responses',
+      'aligned loaded and empty rows, compact titles, draft, and activity time',
       'binding refusals',
       'pins and filter',
       'offline and sign-out'

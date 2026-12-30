@@ -12,7 +12,7 @@ _CRON_ENVELOPE = re.compile(
 )
 _PRIVATE = re.compile(
     r'\b(?:media|file|data|https?|ftp|ssh|mailto):|www\.|::preview\b|@(?:file|image):'
-    r'|(?:^|[\s("\'])(?:/|[a-z]:\\|~[\w.-]*/|\.\.?/)\S|[\\|]',
+    r"""|(?:^|[\s("'*_~:=])(?:/|[a-z]:\\|~[\w.-]*/|\.\.?/)\S|[\\|]""",
     re.IGNORECASE,
 )
 _STRUCTURE = re.compile(r'[<>`{}\[\]]')
@@ -90,6 +90,8 @@ def _prose(text):
         line = _EMPHASIS.sub(r'\g<prose>', ' '.join(line.split()))
         if _INTERNAL.match(line):
             return
+        if _PRIVATE.search(line):
+            continue
         if any(char.isalnum() for char in line):
             return line if len(line) <= 140 else line[:139].rstrip() + '…'
 

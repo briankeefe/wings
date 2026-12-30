@@ -38,10 +38,13 @@ TOPICS = (
     (
         'Unsafe excerpt',
         '',
+        'Use **/private/report.txt** or [the guide](https://example.invalid).\n'
+        'See _~/Documents/proof.csv_ before continuing.\n'
         '<script>internal-template</script>\nraw-markup-private',
         3000,
     ),
-    ('Offscreen fixture', '', 'Offscreen-only reply.', 4320),
+    ('Attachment fixture', '', 'Offscreen-only reply.', 4320),
+    ('Offscreen fixture', '', 'Below initial fold.', 5760),
 )
 
 

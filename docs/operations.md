@@ -162,16 +162,29 @@ The proxy serves an allowlist of static assets. The HTML shell contains no sessi
 
 Each `/api/ws` connection uses a new stock ticket. Hermes authorizes local session, transcript, receipt, and admission operations. The browser can't choose a Telegram chat, thread, or arbitrary Hermes session. Access is scoped to the signed-in Hermes operator.
 
-### Inbox previews
+### Topic previews
 
-On the signed-in Inbox, Wings checks at most one visible, unresolved topic at a
-time against a six-row newest-first stock transcript page with no inline media.
-This check never resumes or subscribes to a session. The proxy takes only a
-listed topic's current binding and returns only a bounded plain-text excerpt.
-Absent, unverified or unsafe copy is blank. The Inbox does not persist text in
-Wings, the browser history cache, or diagnostics. **App settings → Appearance →
-Show topic previews** controls display in this browser. Offline reading and
-notification settings are separate.
+On the signed-in Topics list, Wings requests a snapshot of visible rows that
+lack a verified excerpt, up to 32 topics at a time. The proxy checks each
+listed topic's exact current binding and reads one six-row newest-first stock
+transcript page at a time, without inline media. It never resumes, subscribes,
+or marks read. The browser paints matching results together; a cold snapshot
+still waits for stock.
+
+Wings takes one line of prose from the latest eligible saved message, omitting
+complete links, images, and code. It refuses lines containing private paths,
+including after Markdown emphasis is removed. When a verified upload has no
+safe caption, the label names only the attachment type, not its filename or
+contents. Other unsafe messages show **Preview unavailable**, never an earlier
+message. Missing or unverified history stays blank.
+
+**App settings → Appearance → Show topic previews** controls display in this
+browser. Turning it off removes excerpt text and its accessibility descriptions,
+stops new preview reads, and discards any in-flight result. Showing previews
+again paints unchanged cached rows immediately. Wings keeps excerpts only in
+the connected page's memory, not in history storage or diagnostics. Offline,
+disconnect, or a failed listing clears this cache. Offline reading consent and
+notifications are separate.
 
 An outstanding stock read occupies only its Inbox slot until it returns or
 the authenticated socket closes. It cannot block foreground RPCs. Turning

@@ -15,6 +15,26 @@ class InboxPreviewTest(TestCase):
         )
         self.assertEqual(excerpt([reply(text)]), 'The shortlist has two entries.')
 
+    def test_formatted_paths_stay_private_with_or_without_links(self):
+        for text in (
+            'Use **/private/report.txt** for this.',
+            'See **/var/cache/image.png** or [the guide](https://example.invalid).',
+            'See _~/Documents/proof.csv_ for the proof.',
+            'See ~~./private/proof.csv~~ or [the guide](https://example.invalid).',
+            'Check path=**../private/result.txt** before replying.',
+            'Check result:**/private/summary.csv**.',
+            '**See /private/report.txt for the result.**',
+            '**File**: report.csv',
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(excerpt([reply(text)]))
+                self.assertEqual(
+                    excerpt([reply(f'{text}\nThe report is ready.')]),
+                    'The report is ready.',
+                )
+        text = '**Note**: 2 / 3, A/B and ~5. [the guide](https://example.invalid)'
+        self.assertEqual(excerpt([reply(text)]), 'Note: 2 / 3, A/B and ~5.')
+
     def test_uses_plain_prose_after_known_line_local_material(self):
         text = (
             '[private result](https://example.invalid/private)\n'
