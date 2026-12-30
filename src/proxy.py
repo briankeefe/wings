@@ -1138,6 +1138,7 @@ class Topics:
         self.refresh()
         self.lock = asyncio.Lock()
         self.peers = set()
+        self.reply_checks = {}  # (session, admission) -> whether the check is in flight
 
     def install_unread_bridge(self):
         # Installed in the registry transaction: only the first upgrade copies
@@ -1491,6 +1492,30 @@ class Topics:
         self.file.close()
 
 
+def reply_text(text):
+    return isinstance(text, str) and text.strip() not in ('', '[SILENT]')
+
+
+def reply_row(message, key):
+    if (
+        isinstance(message, dict)
+        and message.get('role') == 'assistant'
+        and message.get('_db_persisted') is True
+        and not message.get('archived')
+        and not message.get('display_kind')
+        and not message.get('tool_calls')
+        and type(row := message.get(key)) is int
+        and 0 < row < 2**53
+    ):
+        return row
+
+
+def reply_fence(frame):
+    epoch, generation = frame.get('authority_epoch'), frame.get('execution_generation')
+    if type(epoch) is type(generation) is int and epoch >= 0 and generation >= 0:
+        return epoch, generation
+
+
 class ChannelSocket:
     """One ticketed stock socket. Events pass through while a bounded request is in flight."""
 
@@ -1507,6 +1532,9 @@ class ChannelSocket:
         self.preview_pending = None
         self.preview_id = None
         self.preview_stopped = False
+        self.reply_pending = None
+        self.resumed_reply = None
+        self.resume_revision = 0
         self.pending = None
         self.profile = None
         self.guided_context = None
@@ -1529,8 +1557,10 @@ class ChannelSocket:
             if 'method' in frame:
                 event = frame.get('params', {})
                 sid = event.get('session_id')
+                kind = event.get('type')
                 if (
-                    frame['method'] == 'event' and event.get('type') == 'message.complete'
+                    frame['method'] == 'event'
+                    and kind == 'message.complete'
                     and isinstance(admission := event.get('admission_id'), str)
                 ):
                     if observed := self.admissions.pop(admission, None):
@@ -1544,16 +1574,29 @@ class ChannelSocket:
                                 owner, 'hermes', 'turn-failed', 'prompt.submit',
                                 trace, self.context[2],
                             )
-                if (
-                    frame['method'] == 'event'
-                    and event.get('type') == 'session.updated'
-                ):
+                if frame['method'] == 'event' and kind == 'session.updated':
                     self.guidance_revision += 1
                 if (
                     frame['method'] == 'event'
                     and self.profile == self.topics.profile
                     and self.children.get(sid, sid) in self.listed
                 ):
+                    if kind in (
+                        'message.start',
+                        'message.complete',
+                        'session.updated',
+                        'session.replay_gap',
+                    ):
+                        self.resume_revision += 1
+                        if self.resumed_reply and self.resumed_reply[0] == sid:
+                            self.resumed_reply = None
+                    if self.reply_pending and kind in (
+                        'session.updated',
+                        'session.replay_gap',
+                    ):
+                        rpc_id, key, _ = self.reply_pending
+                        if key[0] == sid:
+                            self.reply_pending = (rpc_id, key, None)
                     try:
                         changed = self.record_completion(sid, event)
                     except sqlite3.Error:
@@ -1564,6 +1607,22 @@ class ChannelSocket:
                     await self.browser.send_str(msg.data)
                     if changed:
                         await self.topics.changed(changed)
+                    if kind == 'message.complete':
+                        await self.request_reply_receipt(sid, event)
+            elif self.reply_pending and frame.get('id') == self.reply_pending[0]:
+                _, key, fence = self.reply_pending
+                self.reply_pending = None
+                checked = False
+                try:
+                    if fence is not None:
+                        checked = await self.record_reply_receipt(
+                            *key, frame.get('result'), fence
+                        )
+                finally:
+                    if checked or fence is None:
+                        self.topics.reply_checks[key] = False
+                    else:
+                        self.topics.reply_checks.pop(key, None)
             elif self.preview_pending and frame.get('id') == self.preview_id:
                 pending, self.preview_pending = self.preview_pending, None
                 if not pending.done():
@@ -1617,15 +1676,153 @@ class ChannelSocket:
             and user in rows
             and final in rows
             and (
-                isinstance(text, str) and text.strip() not in ('', '[SILENT]')
-                or not text and payload.get('response_previewed') is True
+                reply_text(text)
+                or not text
+                and payload.get('response_previewed') is True
             )
         ):
-            with self.topics.db:
-                changed = self.topics.store_unread(sid, f'reply:{final}', stamp)
-                if changed:
-                    self.topics.mirror_unread(changed)
-                return changed
+            return self.store_reply(sid, final, stamp)
+
+    def store_reply(self, sid, row, stamp):
+        with self.topics.db:
+            changed = self.topics.store_unread(sid, f'reply:{row}', stamp)
+            if changed:
+                self.topics.mirror_unread(changed)
+            return changed
+
+    def current_reply_binding(self, sid):
+        root = self.children.get(sid, sid)
+        if self.profile != self.topics.profile or root not in self.listed:
+            return False
+        try:
+            return self.topics.current(root) == sid
+        except Refusal:
+            return False
+
+    async def request_reply_receipt(self, sid, event):
+        if self.reply_pending:
+            return
+        payload = event.get('payload')
+        admission = event.get('admission_id')
+        fence = reply_fence(event)
+        if (
+            not isinstance(payload, dict)
+            or payload.get('persisted_turn') is not None
+            or payload.get('status') != 'complete'
+            or payload.get('outcome') != 'completed'
+            or payload.get('response_previewed')
+            or payload.get('response_transformed')
+            or not reply_text(payload.get('text'))
+            or not isinstance(admission, str)
+            or not re.fullmatch(SUBMISSION, admission)
+            or payload.get('admission_id') != admission
+            or fence is None
+            or not self.current_reply_binding(sid)
+        ):
+            return
+        checks, key = self.topics.reply_checks, (sid, admission)
+        if key in checks:
+            return
+        # One optional RPC per socket and one check per admission across all viewers.
+        # If the bounded window is busy, the publisher still covers missed replies.
+        if len(checks) == 256:
+            oldest = next(iter(checks))
+            if checks[oldest]:
+                return
+            checks.pop(oldest)
+        checks[key] = True
+        self.seq += 1
+        rpc_id = f'unread:{self.seq}'
+        self.reply_pending = (rpc_id, key, fence)
+        # The stock reader keeps pumping; the slot stays occupied until the reply or disconnect.
+        await self.stock.send_json(
+            {
+                'jsonrpc': '2.0',
+                'id': rpc_id,
+                'method': 'prompt.receipt',
+                'params': {
+                    'session_id': sid,
+                    'admission_id': admission,
+                    'include_result': True,
+                },
+            }
+        )
+
+    def remember_resumed_reply(self, sid, snapshot):
+        if not self.current_reply_binding(sid) or snapshot.get('messages_omitted'):
+            return
+        self.resumed_reply = None
+        messages = snapshot.get('messages')
+        if (
+            snapshot.get('running') is False
+            and (fence := reply_fence(snapshot)) is not None
+            and isinstance(messages, list)
+            and messages
+            and (row := reply_row(messages[-1], 'row_id')) is not None
+        ):
+            self.resumed_reply = (sid, fence, row)
+
+    async def record_reply_receipt(
+        self, sid, admission, receipt, fence, resumed_row=None
+    ):
+        if (
+            not self.current_reply_binding(sid)
+            or not isinstance(admission, str)
+            or not re.fullmatch(SUBMISSION, admission)
+            or not isinstance(receipt, dict)
+            or receipt.get('admission_id') != admission
+            or receipt.get('status') != 'terminal'
+            or receipt.get('outcome') != 'completed'
+            or reply_fence(receipt) != fence
+            or not isinstance(ref := receipt.get('ref'), dict)
+            or ref.get('profile_id') != self.topics.profile
+            or ref.get('session_id') != sid
+        ):
+            return False
+        result = receipt.get('result')
+        if (
+            not isinstance(result, dict)
+            or result.get('session_id') != sid
+            or result.get('completed') is not True
+            or result.get('local_viewer') is not True
+            or result.get('persisted_turn') is not None
+            or result.get('_messages_are_turn_suffix') is not True
+            or any(
+                result.get(flag)
+                for flag in (
+                    '_compressed',
+                    'failed',
+                    'partial',
+                    'interrupted',
+                    'error',
+                    'response_previewed',
+                    'response_transformed',
+                )
+            )
+            or not reply_text(text := result.get('final_response'))
+            or not isinstance(messages := result.get('messages'), list)
+            or not messages
+            or (row := reply_row(last := messages[-1], '_row_id')) is None
+            # Confirm this exact row's body; text never selects the row identity.
+            or last.get('content') != text
+            or type(stamp := last.get('timestamp')) not in (int, float)
+            or not 0 < stamp < float('inf')
+        ):
+            return True
+        if resumed_row is not None and (
+            resumed_row != row
+            or self.topics.imported_stamp is None
+            or stamp <= self.topics.matrix.generated
+        ):
+            return True  # Only recover the active head not yet covered by the index.
+        try:
+            changed = self.store_reply(sid, row, stamp)
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning('Could not record reply unread state')
+            return False
+        if changed:
+            await self.topics.changed(changed)
+        return True
 
     async def call(self, method, params):
         self.seq += 1
@@ -2262,6 +2459,7 @@ class ChannelSocket:
             return {'segments': segments, 'target': self.topics.current(root)}
         if 'expected_target' in RPC[method]:
             return await self.update_topic(method, root, sid, params)
+        resume_revision = self.resume_revision
         result = await self.call(method, params)
         if sid and root not in self.listed:
             raise Refusal('topic_not_listed')
@@ -2274,8 +2472,14 @@ class ChannelSocket:
             raise Refusal('binding_changed')
         if method == 'session.transcript':
             self.project_transcript(result, root, sid)
-        if method == 'prompt.receipt':
-            self.topics.images.output_files(result, sid, params.get('admission_id'))
+        elif method == 'session.resume' and resume_revision == self.resume_revision:
+            self.remember_resumed_reply(sid, result)
+        elif method == 'prompt.receipt':
+            admission = params.get('admission_id')
+            self.topics.images.output_files(result, sid, admission)
+            if self.resumed_reply and self.resumed_reply[0] == sid:
+                _, fence, row = self.resumed_reply
+                await self.record_reply_receipt(sid, admission, result, fence, row)
         return result
 
     def project_transcript(self, result, root, sid):
@@ -2572,6 +2776,8 @@ async def bridge_socket(request, client, upstream, headers, topics, ws, protocol
                 code = 1011
         finally:
             topics.peers.discard(peer)
+            if peer.reply_pending:
+                topics.reply_checks.pop(peer.reply_pending[1], None)
             for task in pumps:
                 task.cancel()
             await asyncio.gather(*pumps, return_exceptions=True)
