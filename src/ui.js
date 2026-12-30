@@ -190,7 +190,8 @@ const topicSettings = $('#topic-settings'),
   settingsTitle = $('#topic-settings-title');
 const pin = $('#topic-pin'),
   review = $('#review-draft'),
-  recoverDraft = $('#recover-draft');
+  recoverDraft = $('#recover-draft'),
+  dismissSteer = $('#dismiss-steer');
 const effortLabels = {
   none: 'Off',
   low: 'Low',
@@ -1913,7 +1914,8 @@ function controls() {
       : 'Delivery wasn’t confirmed.'
     : '';
   const earlierDraft = topic && recoverableDraft(topic.id);
-  const uncertainSteer = earlierDraft?.state === 'unconfirmed';
+  const uncertainSteer =
+    earlierDraft?.steer && earlierDraft.state === 'unconfirmed';
   text(
     $('#notice'),
     [
@@ -1933,14 +1935,19 @@ function controls() {
       delivery?.composition.omitted &&
         `${omittedDraftParts[delivery.composition.omitted]} not restored.`,
       uncertainSteer &&
-        'Steering wasn’t confirmed. Check the conversation before using the guidance again.',
+        (composition && !earlierDraft.textUnavailable
+          ? 'Steering wasn’t confirmed. Send or clear this draft to recover guidance.'
+          : 'Steering wasn’t confirmed.'),
       earlierDraft?.textUnavailable &&
         (uncertainSteer
-          ? 'The guidance text wasn’t saved in this tab.'
+          ? 'Guidance text wasn’t saved.'
           : 'An earlier message was not sent. Its text wasn’t saved on this device.'),
       earlierDraft?.localOnly &&
         'This text can only be recovered in this open tab.',
-      earlierDraft && !earlierDraft.textUnavailable && composition
+      earlierDraft &&
+      !uncertainSteer &&
+      !earlierDraft.textUnavailable &&
+      composition
         ? 'Send or clear the current draft to recover the earlier text.'
         : '',
       delivery?.reviewing && 'Checking delivery…',
@@ -1964,7 +1971,9 @@ function controls() {
       .filter(Boolean)
       .join(' ')
   );
-  recoverDraft.hidden = inVoice || !earlierDraft;
+  dismissSteer.hidden = inVoice || !uncertainSteer;
+  recoverDraft.hidden =
+    inVoice || !earlierDraft || (uncertainSteer && earlierDraft.textUnavailable);
   recoverDraft.disabled =
     !fence ||
     (!earlierDraft?.textUnavailable &&
@@ -1973,13 +1982,12 @@ function controls() {
   text(
     recoverDraft,
     uncertainSteer
-      ? earlierDraft.textUnavailable
-        ? 'Dismiss unconfirmed guidance'
-        : 'Recover unconfirmed guidance'
+      ? 'Recover'
       : earlierDraft?.textUnavailable
         ? 'Dismiss unsent message'
         : 'Recover unsent draft'
   );
+  recoverDraft.ariaLabel = uncertainSteer ? 'Recover unconfirmed guidance' : null;
   $('#resume-sending').hidden =
     !ready ||
     !unresolved ||
@@ -6637,6 +6645,18 @@ $('#dismiss-delivery').onclick = () => {
   renderTopicMessages(current, false);
   controls();
   draft.focus({preventScroll: true});
+};
+dismissSteer.onclick = () => {
+  if (dismissSteer.hidden || !current) return;
+  const recovery = recoverableDraft(current.id);
+  if (!recovery?.steer || recovery.state !== 'unconfirmed') return;
+  const moveFocus =
+    !compact.matches &&
+    !draft.disabled &&
+    document.activeElement === dismissSteer;
+  removeDelivery(recovery);
+  controls();
+  if (moveFocus) draft.focus({preventScroll: true});
 };
 recoverDraft.onclick = () => {
   if (recoverDraft.hidden || recoverDraft.disabled) return;

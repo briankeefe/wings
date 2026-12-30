@@ -606,6 +606,10 @@
   font-size: 0.875rem;
   font-weight: 600;
 }
+#dismiss-steer {
+  border-color: transparent;
+  color: var(--muted);
+}
 .connection-status {
   display: flex;
   align-items: center;
