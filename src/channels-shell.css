@@ -56,6 +56,7 @@
   font-size: 0.875rem;
   text-align: center;
 }
+#add-image,
 #voice-start {
   color: var(--link);
 }
@@ -341,14 +342,10 @@
     }
   }
 }
-#add-image,
 #draft-images button {
   min-width: 44px;
   min-height: 44px;
   color: var(--link);
-}
-#add-image,
-#draft-images button {
   display: grid;
   place-items: center;
 }
@@ -447,6 +444,16 @@
 }
 #remove-reply:is(:hover, :focus-visible, :active) {
   color: var(--link);
+}
+#add-image {
+  /* Use the rounded button background instead of Chromium's square overlay. */
+  -webkit-tap-highlight-color: transparent;
+}
+#add-image:enabled:not([aria-disabled='true']):is(
+    :active,
+    :has(+ #attachment-options:popover-open)
+  ) {
+  background-color: var(--hover);
 }
 #attachment-options {
   position: fixed;
