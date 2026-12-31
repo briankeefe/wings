@@ -23,7 +23,7 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   const earlier = page
     .getByRole('article', {name: 'Assistant', exact: true})
     .filter({hasText: 'Earlier observations.'});
-  const earlierActions = button(earlier, 'Message actions');
+  const earlierActions = earlier.locator('.message-actions');
   const submissions = [];
   let gate;
   await page.routeWebSocket('**/api/ws?*', browser => {
@@ -45,7 +45,7 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   await createTopic(page, 'Field guides');
   await draft(page).fill('Show earlier observations');
   await button(page, 'Send').click();
-  await page.getByText('Earlier observations.', {exact: true}).waitFor();
+  await earlier.getByText('Earlier observations.', {exact: true}).waitFor();
   await status(page, 'Ready');
 
   // Hold stock validation to compare the same text at the tail before and after settlement.
@@ -67,14 +67,7 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   assert.ok(
     Math.abs((await earlier.boundingBox()).height - settled.height) <= 1
   );
-  assert.equal(
-    await earlierActions.evaluate(el => {
-      const box = el.getBoundingClientRect();
-      return el.contains(document.elementFromPoint(box.x + 22, box.y + 22));
-    }),
-    false,
-    'The unrevealed ellipsis cannot receive pointer input'
-  );
+  assert.equal(await button(earlier, 'Copy').count(), 0);
   await screenshot('settled-plain-reply');
 
   await draft(page).fill('Show the links');
@@ -89,20 +82,63 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const touchHolds = [];
   const notes = 'An older field note.\n'.repeat(40);
+  const plain = `Earlier observations.\n\n${notes}`.trimEnd();
   const targeted = `${notes.slice(0, 500).trimEnd()}…`;
-  if (phone) {
-    // Keep the long reply's end offscreen, then press at both edges of the feed.
+  const touch = phone ? await context.newCDPSession(page) : null;
+  const holdAt = async press => {
+    await touch.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [press]
+    });
+    await delay(650);
+    await touch.send('Input.dispatchTouchEvent', {
+      type: 'touchEnd',
+      touchPoints: []
+    });
+  };
+  {
+    // Exercise both vertical edges with the end of the long reply offscreen.
     const viewport = page.viewportSize();
-    await page.setViewportSize({width: 360, height: 540});
+    if (phone) await page.setViewportSize({width: 360, height: 540});
     await earlier
       .getByText('Earlier observations.', {exact: true})
       .evaluate(el => el.scrollIntoView({block: 'start'}));
-    const touch = await context.newCDPSession(page);
+    if (phone) {
+      const frame = await feed.boundingBox();
+      const before = await feed.evaluate(el => el.scrollTop);
+      const x = Math.round(frame.x + frame.width / 2);
+      const y = Math.round(frame.y + frame.height / 2);
+      await touch.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{x, y}]
+      });
+      for (const distance of [35, 70, 120, 170]) {
+        await touch.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{x, y: y - distance}]
+        });
+        await delay(40);
+      }
+      await touch.send('Input.dispatchTouchEvent', {
+        type: 'touchEnd',
+        touchPoints: []
+      });
+      await eventually(
+        async () => (await feed.evaluate(el => el.scrollTop)) > before + 20,
+        'A real swipe scrolls the feed'
+      );
+      assert.equal(await button(earlier, 'Copy').count(), 0);
+      await earlier
+        .locator('p')
+        .first()
+        .evaluate(el => el.scrollIntoView({block: 'start'}));
+    }
     const scroll = () => feed.evaluate(el => el.scrollTop);
     const hold = async edge => {
       const frame = await feed.boundingBox();
+      const body = await prose.boundingBox();
       const press = {
-        x: Math.round(frame.x + frame.width - 20),
+        x: Math.round(body.x + body.width - 8),
         y: Math.round(frame.y + (edge === 'top' ? 76 : frame.height - 30))
       };
       assert.ok(
@@ -115,15 +151,8 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
       const row = await earlier.boundingBox();
       assert.ok(row.y + row.height > frame.y + frame.height);
       const before = await scroll();
-      await touch.send('Input.dispatchTouchEvent', {
-        type: 'touchStart',
-        touchPoints: [press]
-      });
-      await delay(650);
-      await touch.send('Input.dispatchTouchEvent', {
-        type: 'touchEnd',
-        touchPoints: []
-      });
+      if (phone) await holdAt(press);
+      else await page.mouse.click(press.x, press.y, {button: 'right'});
       const group = earlier.getByRole('group', {name: 'Message actions'});
       await group.waitFor();
       const popup = await group.boundingBox();
@@ -138,10 +167,6 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
       const gap =
         edge === 'top' ? popup.y - press.y : press.y - popup.y - popup.height;
       assert.ok(gap >= 0 && gap <= 10, 'The popup opens adjacent to the press');
-      assert.equal(
-        await earlierActions.evaluate(el => getComputedStyle(el).opacity),
-        '0'
-      );
       for (const label of ['Copy', 'Reply']) {
         const target = await button(group, label).boundingBox();
         assert.ok(target.width >= 44 && target.height >= 44);
@@ -153,24 +178,28 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
       return before;
     };
     const beforeCopy = await hold('top');
-    await button(earlier, 'Copy').tap();
+    if (phone) await button(earlier, 'Copy').tap();
+    else await button(earlier, 'Copy').click();
     await earlier
       .getByRole('status')
       .filter({hasText: /^Copied$/})
       .waitFor();
-    const plain = `Earlier observations.\n\n${notes}`.trimEnd();
     assert.equal(
       await page.evaluate(() => navigator.clipboard.readText()),
       plain
     );
     assert.ok(Math.abs((await scroll()) - beforeCopy) <= 1);
     const beforeReply = await hold('bottom');
-    await button(earlier, 'Reply').tap();
-    assert.equal(await page.locator('#reply-excerpt').textContent(), targeted);
+    if (phone) await button(earlier, 'Reply').tap();
+    else await button(earlier, 'Reply').click();
+    assert.equal(
+      await page.locator('#reply-excerpt').textContent(),
+      phone ? targeted : `${plain.slice(0, 500).trimEnd()}…`
+    );
     assert.ok(await draft(page).evaluate(el => el === document.activeElement));
     assert.ok(Math.abs((await scroll()) - beforeReply) <= 1);
-    await button(page, 'Remove reply quote').tap();
-    await page.setViewportSize(viewport);
+    await button(page, 'Remove reply quote').click();
+    if (phone) await page.setViewportSize(viewport);
   }
   // Reopen the settled conversation without the send anchor.
   await page.reload();
@@ -186,31 +215,23 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
       ),
     'A scrollable transcript opens at the last reply'
   );
-  const actions = button(last, 'Message actions');
+  const group = last.getByRole('group', {name: 'Message actions'});
   const copy = button(last, 'Copy');
   const reply = button(last, 'Reply');
   assert.equal(await copy.count(), 0);
-  const opacity = () => actions.evaluate(el => getComputedStyle(el).opacity);
-  if (phone) {
+  if (phone)
     assert.ok(await link.evaluate(el => el.getClientRects().length > 1));
-    assert.equal(await opacity(), '1');
-  } else {
-    assert.equal(await opacity(), '0');
-    const before = await last.boundingBox();
-    const scroll = await feed.evaluate(el => el.scrollTop);
-    await last.hover();
-    assert.equal(await opacity(), '1');
-    assert.deepEqual(await last.boundingBox(), before);
-    assert.equal(await feed.evaluate(el => el.scrollTop), scroll);
-    await page.mouse.move(1, 1);
-    await last.focus();
-    for (let i = 0; i < 3; i++) await page.keyboard.press('Tab');
-    assert.ok(await actions.evaluate(el => el === document.activeElement));
-    assert.deepEqual(await last.boundingBox(), before);
-    assert.equal(await feed.evaluate(el => el.scrollTop), scroll);
-    const trigger = await actions.boundingBox();
-    assert.ok(trigger.x + trigger.width <= before.x);
-  }
+  const before = await last.boundingBox();
+  const scroll = await feed.evaluate(el => el.scrollTop);
+  if (!phone) await last.hover();
+  assert.equal(
+    await button(last, 'Message actions').evaluate(
+      el => getComputedStyle(el).clipPath
+    ),
+    'inset(50%)'
+  );
+  assert.deepEqual(await last.boundingBox(), before);
+  assert.equal(await feed.evaluate(el => el.scrollTop), scroll);
   await screenshot('settled');
 
   await context.route(northURL, route =>
@@ -224,15 +245,45 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   await destination.getByText('Northern field guide', {exact: true}).waitFor();
   await destination.close();
   assert.equal(await copy.count(), 0, 'Link activation does not open actions');
+  async function nativeContext(target) {
+    await target.evaluate(el => {
+      const article = el.closest('article');
+      delete article.dataset.nativeContext;
+      document.addEventListener(
+        'contextmenu',
+        event => {
+          article.dataset.nativeContext = String(!event.defaultPrevented);
+        },
+        {once: true}
+      );
+    });
+    await target.click({button: 'right'});
+    assert.equal(await last.getAttribute('data-native-context'), 'true');
+    assert.equal(
+      await group.count(),
+      0,
+      'The native target does not open actions'
+    );
+  }
+  if (!phone) await nativeContext(link);
 
   const open = async () => {
-    if (phone) await actions.tap();
-    else {
-      await actions.focus();
-      await page.keyboard.press('Enter');
-    }
+    if (phone) {
+      const body = await last.locator('.reply-copy').boundingBox();
+      const line = await link.evaluate(el => el.getClientRects()[1].toJSON());
+      const point = {
+        x: Math.round(body.x + body.width - 12),
+        y: Math.round(line.y + line.height / 2)
+      };
+      assert.ok(
+        await last.evaluate((row, {x, y}) => {
+          const hit = document.elementFromPoint(x, y);
+          return row.contains(hit) && !hit.closest('a');
+        }, point)
+      );
+      await holdAt(point);
+    } else await last.press('Enter');
     await copy.waitFor();
-    const group = last.getByRole('group', {name: 'Message actions'});
     const popup = await group.boundingBox();
     const compose = await composer.boundingBox();
     const viewport = page.viewportSize();
@@ -260,14 +311,23 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
     await page.keyboard.press('Tab');
     await page.keyboard.press('Enter');
   }
-  assert.equal(await page.locator('#reply-excerpt').textContent(), expected);
+  assert.equal(
+    await page.locator('#reply-excerpt').textContent(),
+    phone ? `[${north}](${northURL})` : expected
+  );
   assert.ok(await draft(page).evaluate(el => el === document.activeElement));
   assert.equal(await button(page, 'Send').isEnabled(), false);
   await button(page, 'Remove reply quote').click();
+  if (phone) {
+    await last.press('Enter');
+    await reply.tap();
+    assert.equal(await page.locator('#reply-excerpt').textContent(), expected);
+    await button(page, 'Remove reply quote').click();
+  }
   if (!phone) {
     const first = prose.locator('p').first();
     await first.click({clickCount: 3});
-    await earlierActions.press('Enter');
+    await first.click({button: 'right', position: {x: 20, y: 13}});
     await button(earlier, 'Reply').click();
     assert.equal(
       await page.locator('#reply-excerpt').textContent(),
@@ -277,9 +337,9 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
     await button(page, 'Remove reply quote').click();
   }
   const paragraph = prose.locator('p').last();
-  await earlierActions.evaluate(el => el.scrollIntoView({block: 'center'}));
+  await paragraph.evaluate(el => el.scrollIntoView({block: 'center'}));
   await paragraph.evaluate(el => getSelection().selectAllChildren(el));
-  await earlierActions.press('Enter');
+  await earlier.press('Enter');
   await button(earlier, 'Reply').click();
   assert.equal(await page.locator('#reply-excerpt').textContent(), targeted);
   const followup = 'Which note was most useful?';
@@ -298,10 +358,11 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
   await button(page, 'Send').click();
   await last.getByText('Two options:', {exact: true}).waitFor();
   await status(page, 'Ready');
+  if (!phone) await nativeContext(last.locator('pre').first());
   for (const expected of ['echo morning', 'echo evening']) {
     const code = last.locator('pre code').filter({hasText: expected});
     await code.evaluate(el => getSelection().selectAllChildren(el));
-    await actions.press('Enter');
+    await last.press('Enter');
     await reply.click();
     assert.equal(await page.locator('#reply-excerpt').textContent(), expected);
     await button(page, 'Remove reply quote').click();
@@ -314,7 +375,7 @@ await run('link-reply-actions', async ({context, page, screenshot}) => {
       const from = text.data.indexOf('private');
       getSelection().setBaseAndExtent(text, from, text, from + 7);
     });
-  await actions.press('Enter');
+  await last.press('Enter');
   await reply.click();
   await last
     .getByText('This passage can’t be quoted.', {exact: true})

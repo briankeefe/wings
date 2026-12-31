@@ -156,7 +156,7 @@ await run('topic-instructions', async ({context, page, screenshot}) => {
   assert.deepEqual(await body(users.nth(5)), []);
 
   const quotedReply = assistant.nth(2);
-  await button(quotedReply, 'Message actions').press('Enter');
+  await quotedReply.press('Enter');
   await button(quotedReply, 'Reply').click();
   const followup = 'Keep this reply context.';
   await send(followup, guidanceReply);

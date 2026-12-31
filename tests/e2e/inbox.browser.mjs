@@ -364,7 +364,12 @@ await run('inbox', async ({context, page, screenshot}) => {
   await captures('after');
   request.length = 0;
   await page.reload();
-  await matches(1, 'Three options made the shortlist.');
+  const warmExcerpts = [
+    [1, 'Three options made the shortlist.'],
+    [2, 'Tray 2: Letter, not A4.'],
+    [4, 'Morning brief is ready.']
+  ];
+  for (const [number, text] of warmExcerpts) await matches(number, text);
   assert.equal(previewRequests().length, 1, 'Fast cold load stays batched');
   const fastTiming = await timings();
   if (fastTiming.excerpt - fastTiming.request < 150)
@@ -457,20 +462,19 @@ await run('inbox', async ({context, page, screenshot}) => {
   await openAppearance();
   const warmRequests = previewRequests().length;
   assert.deepEqual(
-    await preference.evaluate(control => {
-      control.click();
-      return [1, 2, 4].map(
-        number =>
-          document.querySelector(
-            `[data-topic-id="topic-${number.toString(16).padStart(32, '0')}"] .topic-preview`
-          ).textContent
-      );
-    }),
-    [
-      'Three options made the shortlist.',
-      'Tray 2: Letter, not A4.',
-      'Morning brief is ready.'
-    ],
+    await preference.evaluate(
+      (control, numbers) => {
+        control.click();
+        return numbers.map(
+          number =>
+            document.querySelector(
+              `[data-topic-id="topic-${number.toString(16).padStart(32, '0')}"] .topic-preview`
+            ).textContent
+        );
+      },
+      warmExcerpts.map(([number]) => number)
+    ),
+    warmExcerpts.map(([, text]) => text),
     'Re-enabling paints all verified excerpts in the same event turn'
   );
   await closeSettings();
@@ -482,6 +486,66 @@ await run('inbox', async ({context, page, screenshot}) => {
     'Morning brief is ready.'
   );
   assert.match(await unread(4).textContent(), /1 unread/);
+
+  // Run the raster probe after the normal-scale cache and scroll assertions.
+  // Compare the same glyphs with and without the clip at fractional scales.
+  // Sample the bottom of the text run, away from the horizontal clip edges.
+  const paint = async clip =>
+    page.evaluate(
+      async ({png, x, y, width, height}) => {
+        const image = await createImageBitmap(
+          new Blob([Uint8Array.from(atob(png), byte => byte.charCodeAt(0))]),
+          x,
+          y,
+          width,
+          height
+        );
+        const crop = document.createElement('canvas');
+        crop.width = width;
+        crop.height = height;
+        crop.getContext('2d').drawImage(image, 0, 0);
+        image.close();
+        return crop.toDataURL();
+      },
+      {...clip, png: (await page.screenshot()).toString('base64')}
+    );
+  for (const zoom of [0.9, 0.95, 1.25]) {
+    await page.evaluate(zoom => {
+      document.documentElement.style.zoom = zoom;
+    }, zoom);
+    for (const [ink, text] of [
+      [row(5).locator('.topic-name'), 'Shopping'],
+      [excerpt(4), 'Morning brief is ready.']
+    ]) {
+      await eventually(async () => (await ink.textContent()) === text, text);
+      const clip = await ink.evaluate(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const text = range.getBoundingClientRect();
+        const x = Math.ceil(text.left) + 2;
+        const y = Math.floor(text.y + text.height * 0.65);
+        return {
+          x,
+          y,
+          width: Math.floor(text.right) - x - 2,
+          height: Math.ceil(text.bottom) - y + 1
+        };
+      });
+      const actual = await paint(clip);
+      await ink.evaluate(el => (el.style.overflow = 'visible'));
+      const reference = await paint(clip);
+      await ink.evaluate(el => el.style.removeProperty('overflow'));
+      assert.equal(await ink.textContent(), text);
+      assert.ok(
+        actual === reference,
+        `Descender ink is clipped in ${text} at ${zoom}`
+      );
+    }
+  }
+  await page.evaluate(() => {
+    document.documentElement.style.removeProperty('zoom');
+  });
+
   await openAppearance();
   await preference.click();
   await closeSettings();

@@ -55,6 +55,8 @@ cold saved and scheduled excerpts, the 220px rail and 320px phone, non-reading
 previews, current binding, static pinned grouping, filtering, and the Appearance
 switch through reload, new activity, disconnect and sign-out. Compare loaded,
 empty and pending preview rows with the centered single-line rows.
+The inbox check also compares descender ink with the same text unclipped at
+fractional zoom, without storing a font-specific screenshot baseline.
 
 For unread changes, run `topic-open-unread`, `visible-unread`, `fast-switch-unread`, `unread-read-queue`, `unread-read-retry`, and `unread-landing` on phone and desktop. They cover quick opens and returns, saved completions and late publication, legacy batches, same-socket retry, mixed contexts, explicit targets, and draft and scroll continuity.
 
@@ -87,9 +89,9 @@ Use `--suite background-work` to check a real detached stock Hermes delegation a
 Use [`--suite reply-attachments`](../tests/e2e/reply-attachments.browser.mjs) to check JPEG and PNG previews, original download names and bytes, reload, and Files Jump through authenticated stock receipts. A steered turn exercises two attachments on a receipt that identifies the committed reply without proving the whole turn. The suite also checks ordinary links and file downloads, and that Markdown images, scratch paths, and Desktop preview directives don't become attachments.
 
 Use [`--suite reply-to-message`](../tests/e2e/reply-to-message.browser.mjs) to check the exact quoted prompt at the model after **Start fresh**, warnings for lines omitted on Copy, refusing partial selections of file paths, cancel, failed upload, topic switching, and the no-Steer guard.
-It also checks **Edit and resend** on both layouts: keyboard or touch access, exact draft text, blocked replacement and busy states, a single fresh Send, unchanged saved history after reload, and no editor for warm previews, quoted prompts, or earlier contexts.
+It also checks **Edit and resend** on both layouts: right-click, keyboard and touch access, no ellipsis or layout movement, exact draft text, blocked replacement and busy states, a single fresh Send, unchanged saved history after reload, and no editor for warm previews, quoted prompts, attachments, or earlier contexts.
 
-Use `--suite link-reply-actions` to compare plain reply geometry across warm history validation, check that unrevealed actions are not pointer targets, and verify a wrapped link-only reply, exact clipboard Markdown, and Reply focus on both layouts. The phone check also holds visible prose while the end of a long reply is offscreen, then taps Copy and Reply without moving the transcript.
+Use `--suite link-reply-actions` to compare reply geometry across warm history validation and on hover, exercise native link context and activation, and verify exact clipboard Markdown and Reply focus on both layouts. It opens reply actions at both edges of a long transcript by right-click or touch hold, then uses Copy and Reply without moving the transcript.
 
 Use `--suite clipboard-paste` for Chromium clipboard and Ctrl+V checks, synthetic mixed and over-limit payloads, and deliberate sending through stock Hermes on both layouts. After checking draft recovery from a rejected upload, it holds the retry to verify the decoded outgoing preview before submission, then checks reuse without a sender download and persisted images on a fresh page.
 

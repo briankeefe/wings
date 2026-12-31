@@ -93,8 +93,7 @@ await run('draft-continuity', async ({context, page, screenshot}) => {
     .last();
   await assistant.waitFor();
   await status(page, 'Ready');
-  const actions = button(assistant, 'Message actions');
-  await actions.press('Enter');
+  await assistant.press('Enter');
   await button(assistant, 'Reply').click();
   await page.locator('#reply-draft').waitFor();
   await message.fill(textA);

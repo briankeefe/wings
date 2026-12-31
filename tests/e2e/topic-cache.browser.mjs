@@ -417,10 +417,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
   assert.equal(await messages.count(), 60);
   assert.equal(await page.locator('#send').isDisabled(), true);
   assert.equal(await page.locator('#search').isDisabled(), true);
-  assert.equal(
-    await page.getByRole('button', {name: 'Message actions'}).count(),
-    0
-  );
+  assert.equal(await page.locator('#thread .message-actions').count(), 0);
   assert.ok(!background.some(frame => frame.method === 'topic.read'));
   assert.deepEqual(await persisted(), beforePreview);
   await screenshot('cached-before-live');
@@ -432,7 +429,7 @@ await run('topic-cache', async ({context, page, screenshot}) => {
     'Only validated history acknowledges the unread reply'
   );
   assert.equal(
-    await button(messages.last(), 'Message actions').count(),
+    await messages.last().locator('.message-actions').count(),
     1,
     'Validated history restores message actions'
   );
