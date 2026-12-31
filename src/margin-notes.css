@@ -454,15 +454,20 @@
   box-shadow: none;
   border-radius: 13px;
 }
-.compose-box:focus-within {
+.compose-box:has(#draft:focus) {
   border-color: var(--focus);
 }
 .compose-box:has(#draft:focus-visible) {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
+.compose-box > button:focus-visible {
+  outline-color: currentColor;
+  outline-offset: -4px;
+}
 @media (forced-colors: active) {
-  .compose-box:has(#draft:focus-visible) {
+  .compose-box:has(#draft:focus-visible),
+  .compose-box > button:focus-visible {
     outline-color: Highlight;
   }
 }

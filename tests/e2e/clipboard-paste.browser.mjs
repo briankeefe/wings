@@ -130,6 +130,66 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   assert.equal(await field.inputValue(), caption);
   assert.equal(await chips.count(), 0);
 
+  const attach = button(page, 'Attach files');
+  const composer = page.locator('#typed-entry');
+  const options = page.getByRole('group', {name: 'Attachment options'});
+  await button(page, 'Topic actions').focus();
+  const frameBorder = () =>
+    composer.evaluate(el => getComputedStyle(el).borderColor);
+  const frameColor = await frameBorder();
+  await field.fill(`${caption}\nSecond line\nThird line`);
+  assert.equal(
+    await field.evaluate(el => {
+      const frame = getComputedStyle(el.parentElement);
+      return (
+        el.matches(':focus-visible') &&
+        frame.outlineStyle === 'solid' &&
+        frame.outlineWidth === '2px' &&
+        getComputedStyle(el).outlineWidth === '0px'
+      );
+    }),
+    true,
+    'Draft focus belongs to the composer perimeter'
+  );
+  assert.notEqual(await frameBorder(), frameColor);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(
+    await attach.evaluate(el => {
+      const {outlineStyle, outlineWidth, outlineOffset} = getComputedStyle(el);
+      return (
+        el.matches(':focus-visible') &&
+        outlineStyle === 'solid' &&
+        parseFloat(outlineWidth) >= 2 &&
+        parseFloat(outlineOffset) < 0
+      );
+    }),
+    true,
+    'Attach has a visible keyboard ring inside its target'
+  );
+  assert.equal(await frameBorder(), frameColor);
+  await page.keyboard.press('Enter');
+  await options.waitFor();
+  const gap = () =>
+    options.evaluate(
+      el => el.parentElement.getBoundingClientRect().top - el.getBoundingClientRect().bottom
+    );
+  assert.ok(
+    Math.abs((await gap()) - 4) < 0.1,
+    'Picker clears the multiline composer'
+  );
+  assert.equal(await frameBorder(), frameColor);
+  const viewport = page.viewportSize();
+  await page.setViewportSize({...viewport, height: viewport.height - 120});
+  await eventually(
+    async () => Math.abs((await gap()) - 4) < 0.1,
+    'Picker follows viewport resize'
+  );
+  await page.keyboard.press('Escape');
+  await options.waitFor({state: 'hidden'});
+  assert.equal(await attach.evaluate(el => el === document.activeElement), true);
+  await page.setViewportSize(viewport);
+  await field.fill(caption);
+
   await page.evaluate(
     blob => navigator.clipboard.write([new ClipboardItem({'image/png': blob})]),
     png
@@ -149,7 +209,6 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   assert.equal(await field.evaluate(el => el === document.activeElement), true);
   await screenshot('staged');
   const pasted = button(page, 'Remove image.png');
-  const attach = button(page, 'Attach files');
   await checkRemoveAlignment(pasted);
   await attach.focus();
   await page.keyboard.press('Shift+Tab');
