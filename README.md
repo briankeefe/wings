@@ -106,7 +106,7 @@ When a scheduled result arrives, its timestamp updates the topic order even if W
 
 On a phone, Return adds a line. Tap **Send** to start a turn or **Steer** to guide an active reply. On desktop, Enter sends or steers; Shift+Enter adds a line.
 
-To correct a saved text prompt without retyping, hold the message on a phone or open **Message actions** on desktop, then choose **Edit and resend**. It fills an empty composer for review. **Send** starts a new turn and leaves the original in history.
+Right-click or touch and hold a saved text prompt, then choose **Edit and resend**. It fills an empty composer for review. **Send** starts a new turn and leaves the original in history. The same gestures on an eligible reply open **Copy** and **Reply**. With a keyboard, Tab to the message and press Enter, Space, Shift+F10, or the Menu key.
 
 Wings keeps [recent messages](docs/operations.md#recent-topic-history) for quick reopening. Online, it checks your sign-in and the topic before showing saved text. Background checks cover a few active or changed topics and don’t mark replies as read.
 

@@ -222,7 +222,7 @@ await run('fast-switch-unread', async ({page, screenshot}) => {
   });
   const seeSavedReply = async ({scroll = false} = {}) => {
     const message = assistants.nth(prior.length);
-    await button(message, 'Message actions').waitFor({state: 'attached'});
+    await message.locator('.message-actions').waitFor({state: 'attached'});
     await status(page, 'Ready');
     if (scroll) await feed.evaluate(el => (el.scrollTop = el.scrollHeight));
     await eventually(

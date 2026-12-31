@@ -387,21 +387,19 @@ function addMessageActions(article, {reply, edit}) {
   }
   let target;
   const actions = node('div', 'message-actions');
-  const trigger = button('message-actions-trigger', '');
-  trigger.innerHTML =
-    '<svg class="icon" aria-hidden="true"><use href="#i-overflow"/></svg>';
-  trigger.setAttribute('aria-label', 'Message actions');
+  const activate = button('sr message-actions-key', 'Message actions', () =>
+    openAt(null, selection())
+  );
+  activate.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');
+  activate.setAttribute('aria-expanded', 'false');
   const popup = node('div', 'message-actions-popup');
   popup.popover = 'auto';
   popup.setAttribute('role', 'group');
   popup.setAttribute('aria-label', 'Message actions');
-  trigger.popoverTargetElement = popup;
   popup.addEventListener('beforetoggle', event => {
-    if (event.newState === 'open') {
-      target ??= selection();
-    } else {
+    activate.setAttribute('aria-expanded', String(event.newState === 'open'));
+    if (event.newState === 'closed') {
       target = undefined;
-      delete actions.dataset.touchOpen;
       popup.removeAttribute('style');
     }
   });
@@ -414,7 +412,6 @@ function addMessageActions(article, {reply, edit}) {
     });
     control.autofocus = true;
     popup.append(control);
-    actions.append(trigger, popup);
   } else {
     const status = node('span', 'message-copy-status');
     status.setAttribute('role', 'status');
@@ -465,99 +462,184 @@ function addMessageActions(article, {reply, edit}) {
       action('Copy', 'i-copy', doCopy),
       action('Reply', 'i-reply', doReply)
     );
-    actions.append(trigger, popup, inline, status);
-    // A pointer activation can collapse a native selection before click.
+    actions.append(inline, status);
+    // Activating the inline buttons can collapse a native selection.
     actions.addEventListener('pointerdown', () => {
       if (!popup.matches(':popover-open')) target = selection();
     });
   }
+  actions.prepend(activate, popup);
   article.append(actions);
 
-  // Observe without capturing the pointer or canceling native scrolling, links or text selection.
+  const nativeTarget = target =>
+    target.closest(
+      'a,button,input,select,textarea,label,summary,[contenteditable],video,audio,img,pre,code,.reply-code,.message-actions'
+    );
+  const selecting = () => getSelection()?.isCollapsed === false;
+  const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
+
+  function openAt(point, passage, touch = false) {
+    if (!actions.isConnected || !article.checkVisibility()) return;
+    const frame = feed.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const vx = viewport?.offsetLeft ?? 0;
+    const vy = viewport?.offsetTop ?? 0;
+    const left = Math.max(frame.left, vx);
+    const top = Math.max(frame.top, vy);
+    const right = Math.min(frame.right, vx + (viewport?.width ?? innerWidth));
+    const bottom = Math.min(
+      frame.bottom,
+      vy + (viewport?.height ?? innerHeight)
+    );
+    const edge = 6;
+    if (right - left <= edge * 2 || bottom - top <= edge * 2) return;
+    const row = point ?? article.getBoundingClientRect();
+    const x = clamp(point?.x ?? row.left, left, right);
+    const y = clamp(point?.y ?? row.bottom, top, bottom);
+    target = passage;
+    Object.assign(popup.style, {
+      left: `${x}px`,
+      top: `${y}px`,
+      maxWidth: `${right - left - edge * 2}px`,
+      maxHeight: `${bottom - top - edge * 2}px`
+    });
+    if (!popup.matches(':popover-open')) popup.showPopover({source: article});
+    const {width, height} = popup.getBoundingClientRect();
+    const offset = touch ? 8 : 0;
+    const above = y - height - offset;
+    const near =
+      (touch || y + height > bottom - edge) && above >= top + edge
+        ? above
+        : y + offset;
+    popup.style.left = `${clamp(x, left + edge, right - width - edge)}px`;
+    popup.style.top = `${clamp(near, top + edge, bottom - height - edge)}px`;
+  }
+
+  article.addEventListener('keydown', event => {
+    const context =
+      event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10');
+    const activateRow =
+      event.target === article &&
+      !event.shiftKey &&
+      (event.key === 'Enter' || event.key === ' ');
+    if (
+      (event.target !== article && event.target !== activate) ||
+      event.isComposing ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey ||
+      !(context || activateRow)
+    )
+      return;
+    event.preventDefault();
+    if (!event.repeat) openAt(null, selection());
+  });
+
   let press;
-  article.addEventListener('pointerdown', event => {
-    press = undefined;
+  article.addEventListener('contextmenu', event => {
+    if (event.defaultPrevented || nativeTarget(event.target)) return;
     if (
-      event.pointerType !== 'touch' ||
-      !event.isPrimary ||
-      trigger.getClientRects().length === 0 ||
-      event.target.closest('button,a,video,audio,.reply-code,pre')
-    )
+      press ||
+      event.pointerType === 'touch' ||
+      event.sourceCapabilities?.firesTouchEvents
+    ) {
+      if (!press) return;
+      press.context = true;
+      event.preventDefault();
+      // Android Chrome can select a word before dispatching contextmenu.
+      // This press started with no selection, so discard only that new one.
+      getSelection()?.removeAllRanges();
       return;
-    press = {
-      id: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      block: event.target.closest('[data-reply-lines]'),
-      time: event.timeStamp
-    };
+    }
+    event.preventDefault();
+    const point = {x: event.clientX, y: event.clientY};
+    const selected = selection();
+    // Avoid light-dismiss when a browser dispatches contextmenu on mouse-down.
+    const open = () =>
+      requestAnimationFrame(() => {
+        if (article.contains(document.elementFromPoint(point.x, point.y)))
+          openAt(point, selected);
+      });
+    if (!event.buttons) {
+      open();
+      return;
+    }
+    const release = new AbortController();
+    const options = {once: true, signal: release.signal};
+    const cancel = () => release.abort();
+    document.addEventListener(
+      'pointerup',
+      event => {
+        cancel();
+        if (article.contains(event.target)) open();
+      },
+      options
+    );
+    document.addEventListener('pointercancel', cancel, options);
+    window.addEventListener('blur', cancel, options);
   });
-  article.addEventListener('pointermove', event => {
-    if (
-      press?.id === event.pointerId &&
-      Math.hypot(press.x - event.clientX, press.y - event.clientY) > 10
-    )
+
+  // Touch events still track the contact when native context-menu handling
+  // cancels its pointer. Leave normal taps, selection and scrolling native.
+  article.addEventListener(
+    'touchstart',
+    event => {
       press = undefined;
-  });
-  article.addEventListener('pointercancel', () => {
-    press = undefined;
-  });
-  article.addEventListener('pointerup', event => {
-    if (press?.id !== event.pointerId) return;
-    const {x, y, time, block} = press;
-    press = undefined;
-    if (
-      event.timeStamp - time < 500 ||
-      getSelection()?.isCollapsed === false ||
-      popup.matches(':popover-open')
-    )
-      return;
-    // Open after the touch-generated click so it cannot light-dismiss its own popover.
-    requestAnimationFrame(() => {
       if (
-        !trigger.checkVisibility() ||
-        getSelection()?.isCollapsed === false ||
-        popup.matches(':popover-open')
+        event.touches.length !== 1 ||
+        nativeTarget(event.target) ||
+        selecting()
       )
         return;
-      const frame = feed.getBoundingClientRect();
-      const viewport = window.visualViewport;
-      const viewportX = viewport?.offsetLeft ?? 0;
-      const viewportY = viewport?.offsetTop ?? 0;
-      const left = Math.max(frame.left, viewportX);
-      const top = Math.max(frame.top, viewportY);
-      const right = Math.min(
-        frame.right,
-        viewportX + (viewport?.width ?? innerWidth)
-      );
-      const bottom = Math.min(
-        frame.bottom,
-        viewportY + (viewport?.height ?? innerHeight)
-      );
-      if (x < left || x >= right || y < top || y >= bottom) return;
-
-      const edge = 6;
-      target = block ? passage(block) : undefined;
-      actions.dataset.touchOpen = '';
-      Object.assign(popup.style, {
-        left: `${x}px`,
-        top: `${y}px`,
-        maxWidth: `${Math.max(0, right - left - edge * 2)}px`,
-        maxHeight: `${Math.max(0, bottom - top - edge * 2)}px`
-      });
-      popup.showPopover();
-      const {width, height} = popup.getBoundingClientRect();
-      const above = y - height - 8;
-      const near = above >= top + edge ? above : y + 8;
-      const clampedX = Math.max(left + edge, Math.min(x, right - width - edge));
-      const clampedY = Math.max(
-        top + edge,
-        Math.min(near, bottom - height - edge)
-      );
-      popup.style.left = `${clampedX}px`;
-      popup.style.top = `${clampedY}px`;
+      const {identifier, clientX: x, clientY: y} = event.changedTouches[0];
+      press = {
+        identifier,
+        x,
+        y,
+        block: event.target.closest('[data-reply-lines]'),
+        time: event.timeStamp
+      };
+    },
+    {passive: true}
+  );
+  article.addEventListener(
+    'touchmove',
+    event => {
+      if (!press) return;
+      const touch = event.touches[0];
+      if (
+        event.touches.length !== 1 ||
+        Math.hypot(press.x - touch.clientX, press.y - touch.clientY) > 10
+      )
+        press = undefined;
+    },
+    {passive: true}
+  );
+  function finishTouch(event) {
+    const held = press;
+    press = undefined;
+    if (
+      !held ||
+      event.touches.length ||
+      event.changedTouches[0]?.identifier !== held.identifier ||
+      (event.type === 'touchcancel'
+        ? !held.context
+        : event.timeStamp - held.time < 500) ||
+      selecting()
+    )
+      return;
+    // Only a completed hold consumes the release click.
+    if (event.cancelable) event.preventDefault();
+    requestAnimationFrame(() => {
+      if (
+        !selecting() &&
+        article.contains(document.elementFromPoint(held.x, held.y))
+      )
+        openAt(held, held.block ? passage(held.block) : undefined, true);
     });
-  });
+  }
+  article.addEventListener('touchend', finishTouch);
+  article.addEventListener('touchcancel', finishTouch);
 }
 
 function insertMessageBody(article, message, before = null) {

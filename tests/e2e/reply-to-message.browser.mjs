@@ -41,6 +41,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
     });
   });
   await createTopic(page, 'Vocabulary fixture');
+  const topic = page.getByRole('button', {name: /^Vocabulary fixture\b/});
   const message = draft(page),
     send = button(page, 'Send');
   const excerpt = page.locator('#reply-excerpt'),
@@ -48,58 +49,69 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   const user = page.getByRole('article', {name: 'User', exact: true});
   const assistant = page.getByRole('article', {name: 'Assistant', exact: true});
   const question = 'Show the vocabulary card';
-  const correction = 'Show a different vocabulary card.\nKeep it concise.';
+  const correction =
+    'Show a different vocabulary card.\nKeep the definition concise and include one example sentence an English learner can read without looking up more words.';
   const sentQuestion = user.filter({
     has: page.getByText(question, {exact: true})
   });
-  const userActions = button(sentQuestion, 'Message actions');
+  const userActions = sentQuestion.locator('.message-actions');
   const edit = button(sentQuestion, 'Edit and resend');
   const submittedText = () => submissions.map(({text}) => text);
   const definition = 'Laconic means using very few words.';
   const followup = 'Use it in a sentence.';
   const original = assistant.filter({hasText: definition});
-  const actions = button(original, 'Message actions'),
-    reply = button(original, 'Reply');
+  const reply = button(original, 'Reply');
   const phone = process.argv[2] === 'phone';
   const touch = phone ? await context.newCDPSession(page) : null;
   async function hold({
     move = false,
-    select = false,
+    cancel = false,
+    androidSelection = false,
     duration = 650,
     row = original
   } = {}) {
-    await row.scrollIntoViewIfNeeded();
-    const box = await row.boundingBox();
-    const start = {
-      x: Math.round(box.x + box.width - (row === original ? 12 : 5)),
-      y: Math.round(box.y + 14)
-    };
+    const text = row.locator('p').first();
+    await text.scrollIntoViewIfNeeded();
+    const start = await text.evaluate(el => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const box = range.getClientRects()[0];
+      return {
+        x: Math.round(box.x + box.width / 2),
+        y: Math.round(box.y + box.height / 2)
+      };
+    });
     await touch.send('Input.dispatchTouchEvent', {
       type: 'touchStart',
       touchPoints: [start]
     });
+    if (androidSelection)
+      await text.evaluate(el => {
+        // Native Chrome selects a word before its contextmenu and touchcancel.
+        getSelection().setBaseAndExtent(el.firstChild, 0, el.firstChild, 7);
+        el.dispatchEvent(
+          new PointerEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            pointerType: 'touch'
+          })
+        );
+      });
     if (move)
       await touch.send('Input.dispatchTouchEvent', {
         type: 'touchMove',
         touchPoints: [{x: start.x - 45, y: start.y}]
       });
     await new Promise(resolve => setTimeout(resolve, duration));
-    if (select)
-      await original
-        .locator('.reply-copy p')
-        .first()
-        .evaluate(el => getSelection().selectAllChildren(el));
     await touch.send('Input.dispatchTouchEvent', {
-      type: 'touchEnd',
+      type: cancel ? 'touchCancel' : 'touchEnd',
       touchPoints: []
     });
   }
+  const rightClick = row => row.locator('p').first().click({button: 'right'});
   const openActions = async () => {
     if (phone) await hold();
-    else {
-      await original.hover();
-      await actions.click();
-    }
+    else await rightClick(original);
     await reply.waitFor();
   };
   const selectReply = async () => {
@@ -108,10 +120,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   };
   async function openEdit() {
     if (phone) await hold({row: sentQuestion});
-    else {
-      await sentQuestion.hover();
-      await userActions.click();
-    }
+    else await rightClick(sentQuestion);
     await edit.waitFor();
   }
   await message.fill(question);
@@ -123,64 +132,71 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   const originalText = await original.locator('.reply-copy').textContent();
   assert.match(originalText, /cache\/scratch\/card\.html/);
   const questionRow = await sentQuestion.getAttribute('data-id');
-  await userActions.waitFor();
+  await userActions.waitFor({state: 'attached'});
   assert.equal(await edit.count(), 0, 'Closed user actions are not exposed');
-  assert.equal(
-    await userActions.evaluate(el => getComputedStyle(el).opacity),
-    '0'
-  );
+  const originalKey = button(original, 'Message actions');
+  const userKey = button(sentQuestion, 'Message actions');
   const copy = button(original, 'Copy');
   assert.equal(await copy.count(), 0, 'Closed actions are not exposed');
-  const opacity = () => actions.evaluate(el => getComputedStyle(el).opacity);
+  const heading = page.getByRole('heading', {name: 'Vocabulary fixture'});
   if (!phone) {
-    assert.equal(await opacity(), '0');
     await original.hover();
-    assert.equal(await opacity(), '1');
-    await page.mouse.move(1, 1);
-    assert.equal(await opacity(), '0');
-    await original.focus();
-    await page.keyboard.press('Tab');
-    assert.ok(await actions.evaluate(el => el === document.activeElement));
-    assert.equal(await opacity(), '1');
-    await page.keyboard.press('Enter');
-    assert.ok(await copy.evaluate(el => el === document.activeElement));
-    await page.keyboard.press('Escape');
-    assert.equal(await copy.count(), 0);
-    assert.ok(await actions.evaluate(el => el === document.activeElement));
+    await screenshot('hover-reply');
     assert.equal(
-      await opacity(),
-      '1',
-      'Escape restores a visible keyboard trigger'
+      await originalKey.evaluate(el => getComputedStyle(el).clipPath),
+      'inset(50%)'
     );
+    await original.locator('p').first().click();
+    assert.equal(await copy.count(), 0, 'Ordinary click does not open actions');
+    await page.locator('#feed').focus();
+    await page.keyboard.press('Tab');
+    assert.ok(await userKey.evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Tab');
+    assert.ok(await originalKey.evaluate(el => el === document.activeElement));
+    assert.equal(
+      await original.evaluate(el => getComputedStyle(el).outlineStyle),
+      'solid'
+    );
+    for (const key of ['Enter', 'Space', 'Shift+F10', 'ContextMenu']) {
+      await page.keyboard.press(key);
+      assert.ok(await copy.evaluate(el => el === document.activeElement));
+      await page.keyboard.press('Escape');
+      assert.equal(await copy.count(), 0);
+      assert.ok(
+        await originalKey.evaluate(el => el === document.activeElement)
+      );
+    }
   } else {
-    assert.equal(await opacity(), '0');
     await hold({duration: 50});
     assert.equal(await copy.count(), 0, 'A tap does not open actions');
     await hold({move: true});
     assert.equal(await copy.count(), 0, 'A drag does not open actions');
-    // Headless touch does not expose the OS selection UI. Establish the selection before release.
-    await hold({select: true});
+    await hold({duration: 100, cancel: true});
+    assert.equal(
+      await copy.count(),
+      0,
+      'A canceled press does not open actions'
+    );
+    await original
+      .locator('.reply-copy p')
+      .first()
+      .evaluate(el => getSelection().selectAllChildren(el));
+    await hold();
     assert.match(
       await page.evaluate(() => getSelection().toString()),
-      /Laconic/,
-      'The gesture leaves selection intact'
+      /Laconic/
     );
     assert.equal(await copy.count(), 0, 'Text selection takes precedence');
-    await page.getByRole('heading', {name: 'Vocabulary fixture'}).tap();
+    await heading.tap();
     await openActions();
-    assert.equal(
-      await opacity(),
-      '0',
-      'Long press shows the popover without the ellipsis'
-    );
     await screenshot('long-press-open');
-    await page.getByRole('heading', {name: 'Vocabulary fixture'}).tap();
+    await heading.tap();
     assert.equal(await copy.count(), 0, 'Tapping outside closes actions');
-    assert.equal(
-      await opacity(),
-      '0',
-      'Dismissing a touch popover keeps the ellipsis hidden'
-    );
+    await hold({androidSelection: true, cancel: true, duration: 100});
+    await copy.waitFor();
+    assert.equal(await page.evaluate(() => getSelection().toString()), '');
+    await heading.tap();
+    assert.equal(await copy.count(), 0);
   }
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await openActions();
@@ -200,7 +216,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   );
   assert.equal(await copy.count(), 0, 'Copy closes actions');
   await screenshot('copy-omitted');
-  await actions.focus();
+  await original.focus();
   await page.keyboard.press('Enter');
   await page.keyboard.press('Tab');
   await page.keyboard.press('Enter');
@@ -225,10 +241,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   await message.fill('');
   if (phone) await openEdit();
   else {
-    await sentQuestion.focus();
-    await page.keyboard.press('Tab');
-    assert.ok(await userActions.evaluate(el => el === document.activeElement));
-    await page.keyboard.press('Enter');
+    await sentQuestion.press('Enter');
     assert.ok(await edit.evaluate(el => el === document.activeElement));
   }
   await screenshot('edit-and-resend-action');
@@ -254,6 +267,51 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
       ),
     'The exact corrected turn is saved to the preview cache'
   );
+  if (!phone) {
+    const wide = page.viewportSize();
+    const correctedRow = user.filter({
+      has: page.getByText(correction, {exact: true})
+    });
+    for (const viewport of [wide, {width: 800, height: 760}]) {
+      await page.setViewportSize(viewport);
+      for (const [kind, row] of [
+        ['short', sentQuestion],
+        ['wrapped', correctedRow]
+      ]) {
+        await row.scrollIntoViewIfNeeded();
+        const before = await row.boundingBox();
+        const gap = await row.evaluate(
+          el =>
+            el.nextElementSibling.getBoundingClientRect().top -
+            el.getBoundingClientRect().bottom
+        );
+        assert.ok(gap < 44, 'The message reserves no separate action row');
+        await row.hover();
+        assert.equal(
+          await button(row, 'Message actions').evaluate(
+            el => getComputedStyle(el).clipPath
+          ),
+          'inset(50%)'
+        );
+        await screenshot(`actions-${viewport.width}-${kind}`);
+        const group = row.getByRole('group', {name: 'Message actions'});
+        await rightClick(row);
+        await group.waitFor();
+        const popup = await group.boundingBox();
+        const feed = await page.locator('#feed').boundingBox();
+        assert.ok(
+          popup.x >= feed.x && popup.x + popup.width <= feed.x + feed.width
+        );
+        assert.ok(
+          popup.y >= feed.y && popup.y + popup.height <= feed.y + feed.height
+        );
+        assert.deepEqual(await row.boundingBox(), before);
+        await page.keyboard.press('Escape');
+        await group.waitFor({state: 'hidden'});
+      }
+    }
+    await page.setViewportSize(wide);
+  }
   const gate = (heldHistory = Promise.withResolvers());
   await page.reload();
   await sentQuestion.waitFor();
@@ -268,7 +326,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   await status(page, 'Ready');
   assert.equal(await sentQuestion.getAttribute('data-id'), questionRow);
   await user.getByText(correction, {exact: true}).waitFor();
-  await userActions.waitFor();
+  await userActions.waitFor({state: 'attached'});
   assert.deepEqual(
     submittedText(),
     [question, correction],
@@ -315,7 +373,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   assert.equal(await message.inputValue(), '');
   if (await button(page, 'Back to Topics').isVisible())
     await button(page, 'Back to Topics').click();
-  await button(page, 'Vocabulary fixture').click();
+  await topic.click();
   await status(page, 'Ready');
   assert.equal(await excerpt.textContent(), definition);
   assert.equal(await message.inputValue(), followup);
@@ -343,7 +401,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   const reject = await uploading;
   const pending = page.getByRole('article', {name: 'Unconfirmed user message'});
   assert.match(await pending.textContent(), /note\.txt/);
-  assert.equal(await button(pending, 'Message actions').count(), 0);
+  assert.equal(await pending.locator('.message-actions').count(), 0);
   assert.equal(await message.inputValue(), '');
   assert.equal(await excerpt.isVisible(), false);
   assert.equal(await button(page, 'Remove note.txt').isVisible(), false);
@@ -356,7 +414,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   assert.equal(await message.inputValue(), 'Unrelated topic draft');
   assert.equal(await button(page, 'Recover unsent draft').isVisible(), false);
   if (phone) await button(page, 'Back to Topics').click();
-  await button(page, 'Vocabulary fixture').click();
+  await topic.click();
   await eventually(
     async () =>
       (await page.locator('#notice').textContent()).includes(
@@ -415,7 +473,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
     `Replying to an earlier assistant message:\n> ${definition}\n\n${followup}`
   ]);
   assert.equal(
-    await button(user.filter({hasText: followup}), 'Message actions').count(),
+    await user.filter({hasText: followup}).locator('.message-actions').count(),
     0,
     'A generated quote is not offered for editing'
   );
@@ -433,12 +491,13 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   await always.click();
   const settings = page.getByRole('dialog').filter({has: always});
   await button(settings, 'Back').click();
-  if (phone) await button(page, 'Vocabulary fixture').click();
+  if (phone) await topic.click();
   await copy.waitFor();
-  assert.equal(await actions.count(), 0, 'Direct actions replace the ellipsis');
+  const menu = original.getByRole('group', {name: 'Message actions'});
+  assert.equal(await menu.count(), 0);
   await page.reload();
   await copy.waitFor();
-  assert.equal(await actions.count(), 0, 'Direct actions persist after reload');
+  assert.equal(await menu.count(), 0);
   await reply.click();
   assert.equal(
     await excerpt.textContent(),
@@ -466,6 +525,37 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   assert.match(
     await original.getByRole('status').textContent(),
     /can’t be quoted/
+  );
+  await heading.click();
+  if (phone) await hold();
+  else await rightClick(original);
+  await button(menu, 'Copy').waitFor();
+  await page.keyboard.press('Escape');
+  await menu.waitFor({state: 'hidden'});
+  assert.equal(await reply.count(), 1, 'Direct Reply stays available');
+
+  await page.unroute('**/media/file-uploads/*');
+  const attachment = await attachmentPicker(page);
+  await attachment.setFiles({
+    name: 'layout-note.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Fixture')
+  });
+  const caption = 'Review the attached note.';
+  await message.fill(caption);
+  await send.click();
+  const attached = user.filter({hasText: caption});
+  await attached
+    .getByText('Attached: layout-note.txt', {exact: true})
+    .waitFor();
+  await status(page, 'Ready');
+  await page.reload();
+  await status(page, 'Ready');
+  await attached.waitFor();
+  assert.equal(
+    await attached.locator('.message-actions').count(),
+    0,
+    'A saved user attachment never acquires the editor or its target'
   );
   return {
     stockModelReceivedExactQuote: true,

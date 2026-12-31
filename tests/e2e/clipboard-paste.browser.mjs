@@ -102,6 +102,9 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   const notice = page.locator('#notice');
   const userMessage = '#thread article[data-role=user]';
   const userMessages = page.locator(userMessage);
+  const modelReply = page
+    .getByRole('article', {name: 'Assistant', exact: true})
+    .getByText('Model received image and caption.', {exact: true});
   const caption = 'Paste this caption';
   const key = 'Control+v';
 
@@ -336,9 +339,7 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
     heldUpload.continue()
   ]);
   assert.equal(receipt.ok(), true);
-  await page
-    .getByText('Model received image and caption.', {exact: true})
-    .waitFor();
+  await modelReply.waitFor();
   await eventually(
     () => userMessages.locator('img').evaluateAll(decodedFixture),
     'The persisted user message should display its image'
@@ -528,9 +529,7 @@ await run('clipboard-paste', async ({context, page, screenshot}) => {
   assert.equal(await userMessages.count(), 0);
 
   await button(page, 'Send').click();
-  await page
-    .getByText('Model received image and caption.', {exact: true})
-    .waitFor();
+  await modelReply.waitFor();
   await status(page, 'Ready');
   await page.reload();
   await status(page, 'Ready');

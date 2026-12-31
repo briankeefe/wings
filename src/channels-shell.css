@@ -381,75 +381,27 @@
   font-size: 0.8125rem;
 }
 .message-actions {
-  position: relative;
   overflow-anchor: none;
-  display: flex;
-  align-items: center;
   color: var(--muted);
 }
-.message-actions-trigger,
+.msg:has(.message-actions-key) {
+  position: relative;
+}
+.message-actions-key {
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  min-width: 0;
+  min-height: 0;
+}
+.msg:has(.message-actions-key:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 #remove-reply {
   color: var(--muted);
   border-radius: 6px;
 }
-.message-actions-trigger {
-  display: grid;
-  place-items: center;
-  position: absolute;
-  inset-block-end: 0;
-  opacity: 0;
-  pointer-events: none;
-}
-.yours:has(.message-actions) {
-  position: relative;
-}
-.yours .message-actions {
-  position: absolute;
-  inset-inline-end: 100%;
-  inset-block-start: 50%;
-  --message-trigger-position: absolute;
-}
-.yours .message-actions-trigger {
-  inset-inline-end: 0;
-  inset-block-end: -22px;
-}
-.message-actions-trigger:focus-visible,
-.msg:is(:focus-visible, :has(:focus-visible))
-  .message-actions:not([data-touch-open])
-  .message-actions-trigger,
-.message-actions:not([data-touch-open]):has(:popover-open)
-  .message-actions-trigger {
-  position: var(--message-trigger-position, static);
-  opacity: 1;
-  pointer-events: auto;
-}
-@media (hover: hover) and (pointer: fine) {
-  .msg:hover .message-actions:not([data-touch-open]) .message-actions-trigger {
-    position: var(--message-trigger-position, static);
-    opacity: 1;
-    pointer-events: auto;
-  }
-}
-@media (min-width: 741px) and (min-height: 601px),
-  (min-width: 741px) and (orientation: portrait) {
-  /* Keep the revealed target in the gutter, outside selectable prose. */
-  #app #thread {
-    width: min(var(--measure), calc(100% - 96px));
-  }
-  .message-actions-trigger {
-    --message-trigger-position: absolute;
-    inset-inline-end: 100%;
-  }
-  .message-actions-trigger:focus-visible {
-    outline-offset: -2px;
-  }
-}
 .message-actions-inline {
-  display: none;
-}
-:root[data-always-show-message-actions]
-  .msg:not(.yours)
-  .message-actions-trigger {
   display: none;
 }
 :root[data-always-show-message-actions] .message-actions-inline {
@@ -457,43 +409,17 @@
   flex-wrap: wrap;
 }
 .message-actions-popup {
+  inset: 0 auto auto 0;
+  width: max-content;
+  margin: 0;
+  box-sizing: border-box;
+  overflow: auto;
   border: 1px solid var(--control-border);
   border-radius: 8px;
   padding: 4px;
   background: var(--panel);
   color: var(--text);
   box-shadow: 0 8px 24px #0005;
-}
-@supports (position-area: bottom span-right) {
-  .message-actions:not([data-touch-open]) .message-actions-popup {
-    inset: auto;
-    margin: 0;
-    position-area: bottom span-right;
-    position-try-fallbacks: flip-block, flip-inline;
-  }
-}
-@media (max-width: 740px),
-  (orientation: landscape) and (max-height: 600px),
-  (pointer: coarse) {
-  .msg:has(.reply-copy a) .message-actions-trigger {
-    position: var(--message-trigger-position, static);
-    opacity: 1;
-    pointer-events: auto;
-  }
-  @supports (position-area: top span-right) {
-    .msg:has(.reply-copy a)
-      .message-actions:not([data-touch-open])
-      .message-actions-popup {
-      position-area: top span-right;
-    }
-  }
-}
-.message-actions[data-touch-open] .message-actions-popup {
-  inset: 0 auto auto 0;
-  width: max-content;
-  margin: 0;
-  box-sizing: border-box;
-  overflow: auto;
 }
 :is(.message-actions-popup, .message-actions-inline) button {
   display: flex;
@@ -519,11 +445,7 @@
 .message-copy-status {
   font: 500 0.8125rem/1.25 var(--sans);
 }
-:is(.message-actions-trigger, #remove-reply):is(
-  :hover,
-  :focus-visible,
-  :active
-) {
+#remove-reply:is(:hover, :focus-visible, :active) {
   color: var(--link);
 }
 #attachment-options {
