@@ -33,3 +33,7 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 }
 for (const type of ['blur', 'hashchange', 'pagehide'])
   window.addEventListener(type, clearTouchPress);
+// Route pushes can keep the same document without dispatching hashchange.
+window.navigation?.addEventListener('navigate', event => {
+  if (event.destination.url !== location.href) clearTouchPress();
+});
