@@ -40,6 +40,49 @@ await run('topic-running', async ({context, page, screenshot}) => {
     await release('wait-late');
     await status(page, 'Receiving reply');
   };
+  const assertPaintedEdge = async () => {
+    await page.emulateMedia({reducedMotion: 'reduce'});
+    const {x, y, width} = await subject.boundingBox();
+    const left = Math.round(x);
+    const center = Math.round(x + width / 2);
+    const strip = await page.screenshot({
+      clip: {x: left - 1, y: Math.round(y), width: center - left + 2, height: 7}
+    });
+    const [rail, above, corner, track, join, fill] = await page.evaluate(
+      async ({png, middle}) => {
+        const image = await createImageBitmap(
+          new Blob([Uint8Array.from(atob(png), byte => byte.charCodeAt(0))])
+        );
+        const canvas = new OffscreenCanvas(image.width, image.height);
+        const ink = canvas.getContext('2d');
+        ink.drawImage(image, 0, 0);
+        return [
+          [0, 0],
+          [middle, 1],
+          [1, 2],
+          [middle, 3],
+          [3, 3],
+          [middle, 4]
+        ].map(([x, y]) => [...ink.getImageData(x, y, 1, 1).data].join(','));
+      },
+      {png: strip.toString('base64'), middle: center - left + 1}
+    );
+    assert.equal(above, rail, 'The Comet does not paint above the 2px inset');
+    assert.equal(
+      corner,
+      rail,
+      'The Comet does not overhang the rounded corner'
+    );
+    assert.notEqual(track, rail, 'The Comet paints the top of the highlight');
+    assert.notEqual(join, rail, 'The track stays attached at the left curve');
+    assert.notEqual(
+      fill,
+      rail,
+      'The highlight begins directly below the track'
+    );
+    assert.notEqual(track, fill, 'The track is distinct from the highlight');
+    await page.emulateMedia({reducedMotion: 'no-preference'});
+  };
 
   await createTopic(page, 'Other conversation');
   if (phone) await back();
@@ -115,6 +158,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
   if (!phone) {
     assert.equal(await subject.getAttribute('aria-current'), 'true');
     await indicator.waitFor();
+    await assertPaintedEdge();
   }
 
   if (phone) await back();
@@ -140,10 +184,21 @@ await run('topic-running', async ({context, page, screenshot}) => {
     'Showing the indicator moves neither the title nor the other markers'
   );
   const {x, y, width} = await subject.boundingBox();
+  if (!phone) {
+    await subject.hover();
+    await assertPaintedEdge();
+    await page.mouse.move(0, 0);
+  }
+  const trackBox = (inset = phone ? 0 : 2) => ({
+    x,
+    y: y + inset,
+    width,
+    height: 2
+  });
   assert.deepEqual(
     await indicator.boundingBox(),
-    {x, y, width, height: 2},
-    'The track spans the top edge of the topic row'
+    trackBox(),
+    'The track spans the painted top edge of the topic row'
   );
   await page.emulateMedia({reducedMotion: 'no-preference'});
   const sweep = indicator.locator('.topic-reply-sweep');
@@ -158,7 +213,10 @@ await run('topic-running', async ({context, page, screenshot}) => {
   }, 'The sweep moves horizontally along the row');
   for (const media of [{reducedMotion: 'reduce'}, {forcedColors: 'active'}]) {
     await page.emulateMedia({reducedMotion: 'no-preference', ...media});
-    assert.deepEqual(await indicator.boundingBox(), {x, y, width, height: 2});
+    assert.deepEqual(
+      await indicator.boundingBox(),
+      trackBox(media.forcedColors ? 0 : undefined)
+    );
     const {paint, ink, animations} = await indicator.evaluate(el => {
       const style = getComputedStyle(el);
       return {
@@ -257,7 +315,7 @@ await run('topic-running', async ({context, page, screenshot}) => {
     draft: 'not running',
     switchedTopic: true,
     progressTrack:
-      '2px at row top; left entry before synchronization; static in reduced motion and forced colors',
+      '2px at the painted edge, including selected and hovered desktop corners; left entry before synchronization; static in reduced motion and forced colors',
     nameAndMarkersDoNotMove: true,
     reconnect: 'hidden offline; restored while running',
     backgroundCompletion: 'cleared while keeping unread and pinned',

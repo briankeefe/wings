@@ -48,6 +48,7 @@ Use the stock revision pinned in `tests/e2e/run.py`. If Chromium can't start bec
 For changes to the Chat reply comet, run `native-timeline` on phone and desktop. It measures horizontal motion along the header divider, compares idle and active control positions, and checks that reduced motion leaves a steady accent line. Run `active-steering` for continuity through Steer, live tools, and history refresh, plus recovery after a failed read. `accepted-history` distinguishes Send intake from a confirmed reply.
 
 For changes to Topics reply progress, run `--suite topic-running` on phone and desktop. It checks the 2px top-edge track, synchronized horizontal motion across independently running rows, and a steady line in reduced motion and forced colors. It also checks stable title and unread positions, accessible pin state, isolation, reconnect, completion, and Stop.
+On desktop, the Comet shares the inset highlight's rounded edge, leaving a 4px gap between adjacent highlighted rows without shrinking either click target.
 
 Use `--suite inbox --previous-app /path/to/unchanged-wings` for matched phone
 and desktop captures against the same disposable stock Hermes. The check covers
