@@ -256,6 +256,9 @@
     font-size: 0.71875rem;
   }
 }
+.topic-row-paint {
+  display: contents;
+}
 .running-mark {
   inset-block-start: 0;
 }
@@ -951,19 +954,24 @@ button.channel-item:active {
     --topic-fill: transparent;
     isolation: isolate;
   }
-  /* Inset the paint, not the hit area or the Comet track. */
-  #topic-rows .channel-item::before {
-    content: '';
+  /* Clip the Comet and highlight together without insetting the hit target. */
+  #topic-rows .topic-row-paint {
+    display: block;
     position: absolute;
     inset: 2px 0;
     z-index: -1;
     pointer-events: none;
     border-radius: inherit;
+    overflow: hidden;
   }
-  #topic-rows .channel-item:is([aria-current='true'], :active)::before {
+  #topic-rows
+    .channel-item:is([aria-current='true'], :active)
+    .topic-row-paint {
     background: var(--topic-selection);
   }
-  #topic-rows .channel-item:hover:not([aria-current='true'], :active)::before {
+  #topic-rows
+    .channel-item:hover:not([aria-current='true'], :active)
+    .topic-row-paint {
     background: var(--topic-hover);
   }
 }
