@@ -680,6 +680,11 @@ dialog .scope-bar button:not(.primary) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+:is(.topic-name, .topic-preview:not(:empty)) {
+  /* Let descenders clear the ellipsis clip without moving either baseline. */
+  padding-block-end: 2px;
+  margin-block-end: -2px;
+}
 .topic-name {
   flex: 1;
 }
