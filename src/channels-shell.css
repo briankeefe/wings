@@ -56,6 +56,7 @@
   font-size: 0.875rem;
   text-align: center;
 }
+#add-image,
 #voice-start {
   color: var(--link);
 }
@@ -341,14 +342,10 @@
     }
   }
 }
-#add-image,
 #draft-images button {
   min-width: 44px;
   min-height: 44px;
   color: var(--link);
-}
-#add-image,
-#draft-images button {
   display: grid;
   place-items: center;
 }
