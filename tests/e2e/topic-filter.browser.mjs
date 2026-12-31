@@ -26,6 +26,8 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   const target = button(page, 'Research notes 23');
   const press = key => page.keyboard.press(key);
   const activate = el => (phone ? el.tap() : el.click());
+  const fill = el =>
+    el.evaluate(node => getComputedStyle(node).backgroundColor);
   const focused = el => el.evaluate(node => node === document.activeElement);
   const scroll = () => list.evaluate(el => el.scrollTop);
   const names = () =>
@@ -58,7 +60,25 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   const unfiltered = await names();
   assert.equal(unfiltered[0], 'Research notes 13');
   assert.equal(await pinnedHeading.isVisible(), true);
+  const closedFill = await fill(open);
+  if (phone) {
+    const input = await context.newCDPSession(page);
+    const {x, y, width, height} = await open.boundingBox();
+    await input.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{x: x + width / 2, y: y + height / 2}]
+    });
+    assert.notEqual(await fill(open), closedFill, 'Finger-down paints press');
+    await input.send('Input.dispatchTouchEvent', {
+      type: 'touchCancel',
+      touchPoints: []
+    });
+    assert.equal(await fill(open), closedFill, 'Cancelled press clears paint');
+    assert.equal(await field.isVisible(), false);
+    await input.detach();
+  }
   await activate(open);
+  assert.notEqual(await fill(close), closedFill, 'Open filter stays marked');
   await field.fill('13');
   assert.deepEqual(await names(), ['Research notes 13']);
   assert.equal(await pinned.isVisible(), true);
@@ -66,6 +86,13 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   await activate(clear);
   assert.equal(await pinnedHeading.isVisible(), true);
   await activate(close);
+  if (phone) {
+    assert.equal(
+      await fill(open),
+      closedFill,
+      'Closing tap leaves no hover fill'
+    );
+  }
   assert.deepEqual(await names(), unfiltered);
   await screenshot('closed');
   await list.evaluate(el => (el.scrollTop = 360));
@@ -163,6 +190,25 @@ await run('topic-filter', async ({context, page, screenshot}) => {
   await status(page, 'Ready');
   assert.equal(page.url(), targetChat);
   assert.equal(await draft(page).inputValue(), 'Draft in Research notes 23');
+
+  if (!phone) {
+    const headerPaint = el =>
+      el.evaluate(node => {
+        const {backgroundColor, borderRadius, boxShadow, color} =
+          getComputedStyle(node);
+        return {backgroundColor, borderRadius, boxShadow, color};
+      });
+    const actions = button(page, 'Topic actions');
+    const search = button(page, 'Search');
+    await search.hover();
+    const searchHover = await headerPaint(search);
+    await actions.hover();
+    assert.deepEqual(await headerPaint(actions), searchHover);
+    await actions.click();
+    await button(page, 'Topic settings').waitFor();
+    assert.deepEqual(await headerPaint(actions), searchHover);
+    await press('Escape');
+  }
 
   await activate(button(page, 'Search'));
   await page

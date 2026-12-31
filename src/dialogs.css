@@ -54,6 +54,9 @@
 #options .settings-bar .back {
   color: var(--text);
 }
+#app-back {
+  border-radius: 6px;
+}
 #topic-settings-back {
   display: inline-flex;
   align-items: center;

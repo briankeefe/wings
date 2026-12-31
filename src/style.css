@@ -40,11 +40,39 @@ button {
   text-align: inherit;
 }
 button:hover:not(:disabled) {
-  background-color: var(--hover);
+  background-color: var(--button-hover, var(--hover));
 }
 button:disabled {
   opacity: 0.5;
   cursor: default;
+}
+/* Replace the native tap overlay only on controls with rounded press feedback. */
+.control-feedback {
+  --control-fill: var(--selected);
+  --button-hover: transparent;
+  -webkit-tap-highlight-color: transparent;
+
+  &:enabled:not([aria-disabled='true']):is(
+      [data-touch-pressed],
+      :root:not([data-touch-controls]) :active
+    ) {
+    background-color: var(--control-fill);
+  }
+  @media (hover: hover) {
+    :root:not([data-touch-controls]) &:enabled:not([aria-disabled='true']) {
+      --button-hover: var(--control-fill);
+    }
+  }
+  @media (forced-colors: active) {
+    &:enabled:not([aria-disabled='true'], :focus-visible):is(
+        :root:not([data-touch-controls]) :active,
+        [data-touch-pressed],
+        [aria-expanded='true']:not(#topics-toggle)
+      ) {
+      outline: 1px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
 }
 :focus-visible {
   outline: 2px solid var(--focus);
@@ -255,8 +283,7 @@ body:has(dialog[open]) #reply-comet,
     color: Highlight;
   }
 }
-.channel-action,
-#reset {
+.channel-action {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -267,13 +294,31 @@ body:has(dialog[open]) #reply-comet,
 #search {
   margin-inline-start: auto;
 }
-.channel-action[aria-expanded='true'] {
-  background: var(--selected);
-  color: var(--active);
-  box-shadow: inset 0 -2px var(--active);
+:is(.chat-head, #topic-header) > .channel-action {
+  border-radius: 7px;
 }
-#reset {
-  color: var(--link);
+:where(.chat-head, #topic-header)
+  > :is(#search, #files, #topic-overflow, #topics-toggle):enabled:is(
+    [data-touch-pressed],
+    :root:not([data-touch-controls]) :active
+  ) {
+  color: var(--accent);
+}
+@media (hover: hover) {
+  :root:not([data-touch-controls])
+    :where(.chat-head, #topic-header)
+    > :is(#search, #files, #topic-overflow, #topics-toggle):enabled:hover {
+    color: var(--accent);
+  }
+}
+:is(
+    #search,
+    #files,
+    #topic-overflow,
+    #topic-filter-toggle
+  ):enabled[aria-expanded='true'] {
+  background-color: var(--control-fill);
+  color: var(--accent);
 }
 @container channel-chrome (max-width:24rem) {
   .channel-action .icon {
@@ -564,7 +609,20 @@ dialog {
   background: var(--send);
   color: var(--on-send);
 }
-#send:hover:not(:disabled),
+#send {
+  --control-fill: var(--accent-hover);
+}
+#send:enabled:is(
+    [data-touch-pressed],
+    :root:not([data-touch-controls]) :active
+  ) {
+  background-color: var(--control-fill);
+}
+@media (hover: hover) {
+  :root:not([data-touch-controls]) #send:enabled:hover {
+    background-color: var(--control-fill);
+  }
+}
 .primary:hover:not(:disabled) {
   background: var(--accent-hover);
 }

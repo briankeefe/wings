@@ -118,6 +118,10 @@
 :root:is([data-palette='clay'], [data-palette='electric']) #send:disabled {
   background: var(--selected);
 }
+:root:is([data-palette='clay'], [data-palette='electric'])
+  :is(#add-image, #voice-start, #voice-choice > button) {
+  --control-fill: color-mix(in oklch, var(--selected) 95%, var(--heading));
+}
 :root:is([data-palette='clay'], [data-palette='electric']) #reset-confirm {
   background: var(--menu);
 }
@@ -473,19 +477,6 @@
 #send:not(:disabled) {
   max-width: 100%;
 }
-#app :is(#search, #files, #reset, #more) {
-  border-radius: 7px;
-  color: var(--muted);
-}
-#app
-  :is(#search, #files, #reset, #more):is(
-    :hover:not(:disabled),
-    [aria-expanded='true']
-  ) {
-  background: var(--selected);
-  color: var(--accent);
-  box-shadow: none;
-}
 
 /* Keep the native top layer, focus trap, Back and viewport handling. Channel
    settings is a right sheet; the separate App settings dialog is unchanged. */
@@ -655,10 +646,6 @@
   place-items: center;
   border-radius: 7px;
   color: var(--muted);
-}
-#topics-toggle:is(:hover, :active) {
-  background: var(--selected);
-  color: var(--accent);
 }
 #topics-toggle:focus-visible {
   outline-offset: -2px;

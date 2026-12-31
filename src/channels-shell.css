@@ -445,15 +445,13 @@
 #remove-reply:is(:hover, :focus-visible, :active) {
   color: var(--link);
 }
-#add-image {
-  /* Use the rounded button background instead of Chromium's square overlay. */
-  -webkit-tap-highlight-color: transparent;
+:is(#typed-entry, #voice-choice) > button:not(:where(#send)) {
+  --control-fill: var(--hover);
 }
-#add-image:enabled:not([aria-disabled='true']):is(
-    :active,
-    :has(+ #attachment-options:popover-open)
+#add-image:enabled:not([aria-disabled='true']):has(
+    + #attachment-options:popover-open
   ) {
-  background-color: var(--hover);
+  background-color: var(--control-fill);
 }
 #attachment-options {
   position: fixed;

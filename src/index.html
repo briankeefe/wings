@@ -108,6 +108,7 @@
       <div id="topic-header">
         <button
           id="topics-back"
+          class="control-feedback"
           type="button"
           aria-label="Back to Topics"
           title="Back to Topics"
@@ -117,8 +118,9 @@
         <button
           id="topic-overflow"
           type="button"
-          class="channel-action"
+          class="channel-action control-feedback"
           aria-label="Topic actions"
+          title="Topic actions"
           popovertarget="topic-actions"
           aria-expanded="false"
           aria-controls="topic-actions"
@@ -133,7 +135,7 @@
         >
         <button
           id="topic-filter-toggle"
-          class="channel-action"
+          class="channel-action control-feedback"
           type="button"
           aria-label="Search topics"
           title="Search topics"
@@ -144,7 +146,7 @@
         ></button>
         <button
           id="new-topic"
-          class="channel-action"
+          class="channel-action control-feedback"
           type="button"
           aria-label="New topic"
           title="New topic"
@@ -155,7 +157,7 @@
         ></button>
         <button
           type="button"
-          class="settings-gear"
+          class="settings-gear control-feedback"
           id="app-gear"
           title="App settings"
           aria-label="App settings"
@@ -178,6 +180,7 @@
               />
               <button
                 id="topic-filter-clear"
+                class="control-feedback"
                 type="button"
                 aria-label="Clear topic search"
                 title="Clear topic search"
@@ -192,7 +195,7 @@
               <button
                 type="button"
                 id="topic-cancel"
-                class="square"
+                class="square control-feedback"
                 aria-label="Cancel new topic"
                 title="Cancel new topic"
                 ><svg class="icon" aria-hidden="true">
@@ -310,6 +313,7 @@
         <header class="head chat-head">
           <button
             id="topics-toggle"
+            class="control-feedback"
             type="button"
             aria-controls="topics"
             aria-expanded="true"
@@ -327,7 +331,7 @@
           <button
             type="button"
             id="jump-latest"
-            class="timeline-jump"
+            class="timeline-jump control-feedback"
             title="Jump to latest"
             hidden
           >
@@ -340,7 +344,7 @@
           <button
             type="button"
             id="search"
-            class="channel-action"
+            class="channel-action control-feedback"
             aria-label="Search"
             title="Search"
             aria-expanded="false"
@@ -351,7 +355,7 @@
           <button
             type="button"
             id="files"
-            class="channel-action"
+            class="channel-action control-feedback"
             aria-label="Files"
             title="Files"
             aria-expanded="false"
@@ -486,7 +490,7 @@
                 />
                 <button
                   id="add-image"
-                  class="square"
+                  class="square control-feedback"
                   type="button"
                   aria-label="Attach files"
                   title="Attach files"
@@ -530,7 +534,7 @@
                 ></textarea>
                 <button
                   id="voice-start"
-                  class="square"
+                  class="square control-feedback"
                   type="button"
                   aria-label="Start voice"
                   title="Start voice"
@@ -540,7 +544,7 @@
                 ></button>
                 <button
                   id="send"
-                  class="square"
+                  class="square control-feedback"
                   type="submit"
                   aria-label="Send"
                   title="Send"
@@ -561,15 +565,22 @@
                 aria-label="Voice engine"
                 hidden
               >
-                <button id="hermes-voice" class="voice-action" type="button"
+                <button
+                  id="hermes-voice"
+                  class="voice-action control-feedback"
+                  type="button"
                   >Wings Voice</button
                 >
-                <button id="gpt-live" class="voice-action" type="button" hidden
+                <button
+                  id="gpt-live"
+                  class="voice-action control-feedback"
+                  type="button"
+                  hidden
                   >GPT-Live</button
                 >
                 <button
                   id="cancel-voice"
-                  class="square"
+                  class="square control-feedback"
                   type="button"
                   aria-label="Cancel voice"
                   title="Cancel voice"
@@ -635,7 +646,7 @@
             ></div>
             <button
               id="dismiss"
-              class="channel-action"
+              class="channel-action control-feedback"
               type="button"
               aria-label="Back to chat"
               ><svg class="icon" aria-hidden="true"><use href="#i-back" /></svg
@@ -644,7 +655,10 @@
           <div class="work"
             ><div class="work-inner">
               <form id="find" role="search" hidden>
-                <button type="submit" aria-label="Find messages"
+                <button
+                  type="submit"
+                  class="control-feedback"
+                  aria-label="Find messages"
                   ><svg class="icon" aria-hidden="true">
                     <use href="#i-search" /></svg
                 ></button>
@@ -659,6 +673,7 @@
                 />
                 <button
                   id="clear-search"
+                  class="control-feedback"
                   type="button"
                   aria-label="Clear search"
                   ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -1002,7 +1017,7 @@
       >
         <header class="settings-bar"
           ><div
-            ><button type="button" id="app-back" class="back"
+            ><button type="button" id="app-back" class="back control-feedback"
               ><span aria-hidden="true">‹</span>&ensp;Back</button
             ><span>Workspace</span></div
           ></header

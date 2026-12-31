@@ -49,11 +49,6 @@
 #topic-filter-toggle {
   margin-inline-start: auto;
 }
-#topic-filter-toggle[aria-expanded='true'] {
-  background: var(--hover);
-  color: var(--accent);
-  box-shadow: none;
-}
 #topic-list-tools {
   position: sticky;
   inset-block-start: 0;
@@ -784,9 +779,6 @@ dialog .scope-bar button:not(.primary) {
 }
 #topic-actions .topic-action-label {
   display: inline;
-}
-#app #topic-actions #files {
-  border-radius: 0;
 }
 #topic-actions #action-note:not(:empty) {
   padding: 8px 12px;
