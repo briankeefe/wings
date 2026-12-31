@@ -1113,6 +1113,16 @@ server.run()'''
                         'INSERT INTO file_inputs VALUES (?,?,?)',
                         (sid, submission, json.dumps(refs)),
                     )
+                    # Mirror the historical unread state before publishing the
+                    # index so its first import does not queue change notices.
+                    registry.executemany(
+                        'INSERT INTO scheduled_unread(topic,event,stamp,seen) '
+                        'SELECT topic,?,?,0 FROM segments WHERE segment=?',
+                        (
+                            (event, stamp, sid)
+                            for sid, event, stamp in (*inbox_fixture['cron'], *inbox_fixture['replies'])
+                        ),
+                    )
                 staged = index.with_suffix('.next')
                 staged.write_text(json.dumps({
                     **json.loads(index.read_text()),
