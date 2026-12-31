@@ -42,10 +42,6 @@ export async function checkBlockedReturn(page) {
   const before = await field.inputValue();
   await field.press('Control+End');
   await field.press('Enter');
-  if (process.argv[2] === 'phone') {
-    assert.equal(await field.inputValue(), `${before}\n`);
-    await field.press('Backspace');
-  }
   assert.equal(await field.inputValue(), before);
 }
 

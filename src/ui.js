@@ -6617,15 +6617,16 @@ window.addEventListener('keydown', event => {
 });
 draft.onkeydown = event => {
   if (event.key === 'Tab' || event.key === 'Escape') rememberDraftView();
+  // Onscreen Return can arrive without a physical key code. Leave it native.
   if (
     event.key === 'Enter' &&
-    !compact.matches &&
+    (event.code === 'Enter' || event.code === 'NumpadEnter') &&
     !event.shiftKey &&
     !event.isComposing &&
     event.keyCode !== 229
   ) {
     event.preventDefault();
-    if (!send.disabled) $('#composer').requestSubmit();
+    if (!event.repeat && !send.disabled) $('#composer').requestSubmit();
   }
 };
 review.onclick = () => {
@@ -6712,7 +6713,6 @@ topicsToggle.onclick = () => {
 function placeActions() {
   syncChatBack();
   const narrow = compact.matches;
-  draft.enterKeyHint = narrow ? 'enter' : 'send';
   $('#keyboard-help').hidden = narrow;
   if (narrow) {
     draft.removeAttribute('aria-keyshortcuts');
