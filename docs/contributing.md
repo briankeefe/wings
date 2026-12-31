@@ -55,6 +55,8 @@ cold saved and scheduled excerpts, the 220px rail and 320px phone, non-reading
 previews, current binding, static pinned grouping, filtering, and the Appearance
 switch through reload, new activity, disconnect and sign-out. Compare loaded,
 empty and pending preview rows with the centered single-line rows.
+The inbox check also compares descender ink with the same text unclipped at
+fractional zoom, without storing a font-specific screenshot baseline.
 
 For unread changes, run `topic-open-unread`, `visible-unread`, `fast-switch-unread`, `unread-read-queue`, `unread-read-retry`, and `unread-landing` on phone and desktop. They cover quick opens and returns, saved completions and late publication, legacy batches, same-socket retry, mixed contexts, explicit targets, and draft and scroll continuity.
 

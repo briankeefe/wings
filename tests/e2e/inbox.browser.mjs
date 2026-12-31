@@ -362,6 +362,63 @@ await run('inbox', async ({context, page, screenshot}) => {
   await page.evaluate(() => document.fonts.ready);
   await assertAligned(loadingTitles, false);
   await captures('after');
+  // Compare the same glyphs with and without the clip at fractional scales.
+  // Sample the bottom of the text run, away from the horizontal clip edges.
+  const paint = async clip =>
+    page.evaluate(
+      async ({png, x, y, width, height}) => {
+        const image = await createImageBitmap(
+          new Blob([Uint8Array.from(atob(png), byte => byte.charCodeAt(0))]),
+          x,
+          y,
+          width,
+          height
+        );
+        const crop = document.createElement('canvas');
+        crop.width = width;
+        crop.height = height;
+        crop.getContext('2d').drawImage(image, 0, 0);
+        image.close();
+        return crop.toDataURL();
+      },
+      {...clip, png: (await page.screenshot()).toString('base64')}
+    );
+  for (const zoom of [0.9, 0.95, 1.25]) {
+    await page.evaluate(zoom => {
+      document.documentElement.style.zoom = zoom;
+    }, zoom);
+    for (const [ink, text] of [
+      [row(5).locator('.topic-name'), 'Shopping'],
+      [excerpt(4), 'Morning brief is ready.']
+    ]) {
+      await eventually(async () => (await ink.textContent()) === text, text);
+      const clip = await ink.evaluate(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const text = range.getBoundingClientRect();
+        const x = Math.ceil(text.left) + 2;
+        const y = Math.floor(text.y + text.height * 0.65);
+        return {
+          x,
+          y,
+          width: Math.floor(text.right) - x - 2,
+          height: Math.ceil(text.bottom) - y + 1
+        };
+      });
+      const actual = await paint(clip);
+      await ink.evaluate(el => (el.style.overflow = 'visible'));
+      const reference = await paint(clip);
+      await ink.evaluate(el => el.style.removeProperty('overflow'));
+      assert.equal(await ink.textContent(), text);
+      assert.ok(
+        actual === reference,
+        `Descender ink is clipped in ${text} at ${zoom}`
+      );
+    }
+  }
+  await page.evaluate(() => {
+    document.documentElement.style.removeProperty('zoom');
+  });
   request.length = 0;
   await page.reload();
   await matches(1, 'Three options made the shortlist.');
