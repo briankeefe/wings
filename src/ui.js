@@ -64,6 +64,7 @@ const app = $('#app'),
 const picker = $('#image-picker'),
   photoPicker = $('#photo-picker'),
   attachmentOptions = $('#attachment-options'),
+  typedEntry = $('#typed-entry'),
   addImage = $('#add-image'),
   draftImages = $('#draft-images');
 const replyDraft = $('#reply-draft'),
@@ -1661,7 +1662,7 @@ function controls() {
   if (topicVoiceIntent?.view && !canOpenTopicVoice(topicVoiceIntent))
     cancelTopicVoice();
   gptLive.hidden = connection?.gptLive !== true;
-  $('#typed-entry').hidden = inVoice;
+  typedEntry.hidden = inVoice;
   voiceChoices.hidden = !choosingVoice;
   voiceControls.hidden = !voiceSession;
   draft.disabled = !editingFence(topic);
@@ -6389,16 +6390,22 @@ function cancelAttachmentWork() {
 }
 
 function positionAttachmentOptions() {
-  const {left, top} = addImage.getBoundingClientRect();
-  const viewport = window.visualViewport;
+  const {left} = addImage.getBoundingClientRect();
+  const bottom = typedEntry.getBoundingClientRect().top - 4;
+  const {
+    offsetLeft = 0,
+    offsetTop = 0,
+    width = window.innerWidth
+  } = window.visualViewport ?? {};
   attachmentOptions.style.setProperty(
     '--attach-left',
-    `${Math.max(8, left)}px`
+    `clamp(${offsetLeft + 8}px, ${left}px, ${offsetLeft + width - 8}px - 11rem)`
   );
-  attachmentOptions.style.setProperty('--attach-top', `${top - 4}px`);
+  attachmentOptions.style.maxWidth = `${Math.max(0, width - 16)}px`;
+  attachmentOptions.style.setProperty('--attach-top', `${bottom}px`);
   attachmentOptions.style.setProperty(
     '--attach-space',
-    `${Math.max(0, top - (viewport?.offsetTop ?? 0) - 12)}px`
+    `${Math.max(0, bottom - offsetTop - 8)}px`
   );
 }
 
@@ -6407,8 +6414,10 @@ function repositionAttachmentOptions() {
 }
 
 window.addEventListener('resize', repositionAttachmentOptions);
+window.addEventListener('scroll', repositionAttachmentOptions);
 window.visualViewport?.addEventListener('resize', repositionAttachmentOptions);
 window.visualViewport?.addEventListener('scroll', repositionAttachmentOptions);
+new ResizeObserver(repositionAttachmentOptions).observe(typedEntry);
 attachmentOptions.addEventListener('beforetoggle', event => {
   if (event.newState !== 'open') return;
   if (!attachmentFence() || photoConversion) event.preventDefault();
