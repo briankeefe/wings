@@ -58,6 +58,32 @@ function inspect(page, requests) {
   }, requests);
 }
 
+function trackRecovery() {
+  const states = (window.recoveryStates = []);
+  const sample = () => {
+    const status = document.querySelector('#chat-status')?.textContent;
+    const notice = document.querySelector('#notice')?.textContent ?? '';
+    const warning =
+      /Delivery wasn’t confirmed|Check delivery before dismissing|isn’t in history/.test(
+        notice
+      );
+    const action = ['resume-sending', 'copy-delivery', 'dismiss-delivery'].some(
+      id => document.getElementById(id)?.getClientRects().length
+    );
+    if (status || warning || action) {
+      const state = JSON.stringify({status, warning, action});
+      if (states.at(-1) !== state) states.push(state);
+    }
+  };
+  new MutationObserver(sample).observe(document, {
+    attributes: true,
+    childList: true,
+    characterData: true,
+    subtree: true
+  });
+  sample();
+}
+
 await run('delivery-restart', async ({context, page, screenshot}) => {
   const attempts = [],
     faults = new Map();
@@ -71,6 +97,19 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
       .getByRole('article', {name: 'User', exact: true})
       .getByText(text, {exact: true});
   const report = target => target.locator('#notice');
+  let holdProof, releaseProof, refuseHistory, failProofPage;
+  async function quiet(target, label) {
+    const states = await target.evaluate(() =>
+      window.recoveryStates.map(state => JSON.parse(state))
+    );
+    assert.ok(states.length, `${label}: the rendered states were sampled`);
+    assert.deepEqual(
+      states.filter(({warning, action}) => warning || action),
+      [],
+      `${label}: no uncertainty warning or action flashed`
+    );
+    return [...new Set(states.map(({status}) => status))];
+  }
   const proofPage = await context.newPage();
   await proofPage.goto(`${origin}/channels-icon.svg`);
 
@@ -78,9 +117,33 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
     await target.routeWebSocket('**/api/ws?*', browser => {
       const server = browser.connectToServer();
       const submissions = new Map();
-      let blockSession;
+      let blockSession, proofRequest;
+      const refuseRead = ({id}) =>
+        browser.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            error: {code: -32000, message: 'Fixture read unavailable'}
+          })
+        );
       browser.onMessage(raw => {
         const frame = JSON.parse(raw);
+        if (
+          target === page &&
+          frame.method === 'topic.history' &&
+          frame.params.session_id === refuseHistory
+        ) {
+          refuseHistory = undefined;
+          return refuseRead(frame);
+        }
+        if (frame.method === 'topic.delivery-check') {
+          if (target === failProofPage) {
+            failProofPage = undefined;
+            return refuseRead(frame);
+          }
+          if (target === page && frame.params.submission_id === holdProof)
+            proofRequest = frame.id;
+        }
         if (frame.method !== 'prompt.submit') return server.send(raw);
         const mode = faults.get(frame.params.text);
         const attempt = {params: frame.params, mode};
@@ -100,6 +163,11 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
       });
       server.onMessage(raw => {
         const frame = JSON.parse(raw);
+        if (proofRequest && frame.id === proofRequest) {
+          proofRequest = holdProof = undefined;
+          releaseProof = () => browser.send(raw);
+          return;
+        }
         const attempt = submissions.get(frame.id);
         if (attempt) {
           attempt.answer = frame.result ?? frame.error;
@@ -249,7 +317,15 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
       'attempted'
     );
     assert.equal(await dismiss(page).isVisible(), true);
+    refuseHistory = legacy.params.topic_id;
+    await check(page).click();
+    await status(page, 'History unavailable');
+    await copy(page).waitFor();
+    assert.equal(await check(page).isVisible(), true);
+    await copy(page).click();
+    await report(page).getByText(/Copied/).waitFor();
     await dismiss(page).click();
+    assert.doesNotMatch(await report(page).textContent(), /Copied/);
   }
   const opened = await describe();
   const boot = opened.wings_delivery_origin;
@@ -353,12 +429,22 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
   assert.equal(queue.params.require_idle, false);
 
   await createTopic(page, 'Not forwarded during restart');
+  const originalPicker = await attachmentPicker(page);
+  await originalPicker.setFiles({
+    name: 'original.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Keep original attachment')
+  });
+  const originalAttachment = button(page, 'Remove original.txt');
+  await originalAttachment.waitFor();
   const unsent = await send(
     page,
     'Keep this original with its newer draft',
     'before'
   );
-  assert.equal((await journal(page, unsent.params.submission_id))[8], boot);
+  const lostRow = await journal(page, unsent.params.submission_id);
+  assert.equal(lostRow[8], boot);
+  holdProof = unsent.params.submission_id;
   await draft(page).fill(newest);
   const chooser = await attachmentPicker(page);
   await chooser.setFiles({
@@ -368,6 +454,10 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
   });
   const attachment = button(page, 'Remove newer.txt');
   await attachment.waitFor();
+  for (const target of [page, committed, queued])
+    await target.evaluate(trackRecovery);
+  await committed.addInitScript(trackRecovery);
+  await legacyAccepted.addInitScript(trackRecovery);
   await restart();
   assert.equal((await fetch(`${model}/release`, {method: 'POST'})).status, 204);
   const reopened = await describe();
@@ -395,6 +485,18 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
     {not_submitted: false},
     'Pre-forward guidance is not proof of acceptance'
   );
+  await eventually(
+    () => releaseProof,
+    'Authenticated non-submission proof held'
+  );
+  await status(page, 'Checking delivery…');
+  assert.equal(await check(page).isVisible(), false);
+  await screenshot('checking-no-warning');
+  releaseProof();
+  const acceptedBeforeReload = await quiet(
+    committed,
+    'Accepted during restart'
+  );
 
   await committed.reload();
   await verified(committed, accepted.params.text).waitFor();
@@ -404,6 +506,7 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
     'Accepted old outbox settled from exact history'
   );
   assert.equal(await dismiss(committed).isVisible(), false);
+  const acceptedAfterReload = await quiet(committed, 'Accepted on refresh');
   await legacyAccepted.goto(acceptedTopic);
   await verified(legacyAccepted, accepted.params.text).waitFor();
   await status(legacyAccepted, 'Ready');
@@ -412,26 +515,61 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
     'Legacy admitted entry settled without new provenance'
   );
   assert.equal(await dismiss(legacyAccepted).isVisible(), false);
+  const legacyStates = await quiet(
+    legacyAccepted,
+    'Legacy accepted on refresh'
+  );
   await legacyAccepted.close();
   await eventually(
     async () => (await draft(queued).inputValue()) === queuedText,
     'Lost Queue restored without sending'
   );
   assert.equal(await dismiss(queued).isVisible(), false);
+  const queueStates = await quiet(queued, 'Queued during restart');
 
   await button(page, 'Recover unsent draft').waitFor();
   assert.equal(await draft(page).inputValue(), newest);
   assert.equal(await attachment.isVisible(), true);
   assert.equal(await dismiss(page).isVisible(), false);
   assert.equal(await button(page, 'Recover unsent draft').isEnabled(), false);
+  assert.doesNotMatch(await report(page).textContent(), /intact/);
+  const unsentStates = await quiet(page, 'Proven unsent during restart');
   await screenshot('proven-unsent');
   await attachment.click();
   await draft(page).fill('');
   await button(page, 'Recover unsent draft').click();
   assert.equal(await draft(page).inputValue(), unsent.params.text);
+  assert.equal(await originalAttachment.isVisible(), true);
+  await originalAttachment.click();
   await page.reload();
   await status(page, 'Ready');
   assert.equal(await draft(page).inputValue(), unsent.params.text);
+
+  // A reload can retain the exact attempt but not its text or file bytes.
+  const noText = await context.newPage();
+  await watch(noText);
+  failProofPage = noText;
+  await noText.addInitScript(
+    ({storage, data}) => sessionStorage.setItem(storage, JSON.stringify(data)),
+    {
+      storage,
+      data: [scope, [], [lostRow.map((value, i) => (i === 7 ? null : value))]]
+    }
+  );
+  await noText.goto(page.url());
+  await check(noText).waitFor();
+  assert.match(await report(noText).textContent(), /Could not check delivery/);
+  assert.equal(await dismiss(noText).isVisible(), false);
+  await check(noText).click();
+  await button(noText, 'Dismiss unsent message').waitFor();
+  assert.match(await report(noText).textContent(), /text wasn’t saved/);
+  assert.match(
+    await report(noText).textContent(),
+    /Attached files were not restored/
+  );
+  assert.doesNotMatch(await report(noText).textContent(), /intact/);
+  assert.equal(await draft(noText).inputValue(), '');
+  await noText.close();
 
   const evidence = {};
   for (const [kind, attempt, expected] of [
@@ -460,6 +598,13 @@ await run('delivery-restart', async ({context, page, screenshot}) => {
   return {
     boot,
     resumedBoot: reopened.wings_delivery_origin,
+    quietRecovery: {
+      acceptedBeforeReload,
+      acceptedAfterReload,
+      legacyStates,
+      queueStates,
+      unsentStates
+    },
     evidence,
     submittedFrames: attempts.length
   };
