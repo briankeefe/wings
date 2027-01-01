@@ -104,7 +104,7 @@ Open [http://wings.localhost:8500/](http://wings.localhost:8500/) and sign in as
 
 When a scheduled result arrives, its timestamp updates the topic order even if Wings is closed. Pinned topics stay above unpinned topics.
 
-On a phone, Return adds a line. Tap **Send** to start a turn or **Steer** to guide an active reply. On desktop, Enter sends or steers; Shift+Enter adds a line.
+On a physical keyboard, Enter (including numpad Enter) sends or steers at any window size. Shift+Enter adds a line. On an onscreen keyboard, Return adds a line; tap **Send** to start a turn or **Steer** to guide an active reply.
 
 Right-click or touch and hold a saved text prompt, then choose **Edit and resend**. It fills an empty composer for review. **Send** starts a new turn and leaves the original in history. The same gestures on an eligible reply open **Copy** and **Reply**. With a keyboard, Tab to the message and press Enter, Space, Shift+F10, or the Menu key.
 

@@ -35,6 +35,7 @@ SUITES = (
     'settings-toasts',
     'settings-stability',
     'keyboard',
+    'composer-keys',
 )
 
 

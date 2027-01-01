@@ -124,12 +124,8 @@ await run('active-steering', async ({context, page, screenshot}) => {
   const comet = page.locator('#reply-comet');
   assert.equal(await live.count(), 0);
   await message.fill('Steering tool turn');
-  if (phone) {
-    await message.press('Enter');
-    assert.equal(await message.inputValue(), 'Steering tool turn\n');
-    assert.deepEqual(submits, []);
-    await send.tap();
-  } else await send.click();
+  if (phone) await send.tap();
+  else await send.click();
   await status(page, 'Receiving reply');
   await comet.waitFor();
   assert.equal(
@@ -207,11 +203,6 @@ await run('active-steering', async ({context, page, screenshot}) => {
   await screenshot('steer-refused');
   fault = undefined;
   await message.press('Enter');
-  if (phone) {
-    assert.equal(await message.inputValue(), 'Change the tool turn answer\n');
-    assert.equal(steers.length, 2, 'Return cannot issue new guidance');
-    await steer.tap();
-  }
   const guidance = user.getByText('Change the tool turn answer', {exact: true});
   await guidance.waitFor();
   assert.equal(await message.inputValue(), '');
