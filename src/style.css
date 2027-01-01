@@ -640,6 +640,11 @@ dialog {
   overflow: auto;
   max-height: 30dvh;
 }
+#queue-status:not(:empty) {
+  padding: 4px 8px;
+  color: var(--muted);
+  font: 0.8125rem/1.25 var(--sans);
+}
 .background-work {
   display: flex;
   align-items: center;

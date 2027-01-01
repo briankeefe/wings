@@ -43,6 +43,16 @@ await run('composer-keys', async ({context, page}) => {
     await page.keyboard.type('Second paragraph');
     const expected = `${text}\n\nSecond paragraph`;
     assert.equal(await message.inputValue(), expected);
+    if (!hold) {
+      await message.press('Control+Enter');
+      await message.press('Meta+Enter');
+      assert.equal(
+        await message.inputValue(),
+        expected,
+        'Idle queue shortcuts never send'
+      );
+      assert.equal(sends.length, 0);
+    }
 
     for (const ime of [{isComposing: true}, {keyCode: 229}]) {
       const native = await message.evaluate(
@@ -91,7 +101,7 @@ await run('composer-keys', async ({context, page}) => {
     await user.getByText(text).waitFor();
     assert.deepEqual(sends.slice(before), [expected]);
     evidence.push(
-      `${layout}: Shift+Enter and code-less Return each inserted a line; composing and 229 Enter stayed native; physical Enter sent once${hold ? '; code-less and repeated Enter did not steer; numpad Enter steered once' : ''}`
+      `${layout}: Shift+Enter and code-less Return inserted lines; composing and 229 Enter stayed native; physical Enter sent once${hold ? '; repeated Enter did not steer; numpad Enter steered once' : '; idle queue shortcuts did not send'}`
     );
   }
   return evidence;

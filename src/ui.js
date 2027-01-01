@@ -61,6 +61,10 @@ const app = $('#app'),
   send = $('#send'),
   stop = $('#stop'),
   resume = $('#resume');
+const queueOptions = $('#queue-options');
+let queueAllowed = false,
+  queueIntent,
+  draftRevision = 0;
 const picker = $('#image-picker'),
   photoPicker = $('#photo-picker'),
   attachmentOptions = $('#attachment-options'),
@@ -473,7 +477,7 @@ const omittedDraftParts = [
 let loadedDraftScope,
   draftSaveTimer,
   draftAccountEpoch = 0;
-const stopRequested = new Set(),
+const stopRequested = new Map(),
   notices = new Map();
 const acknowledgedSteers = new Map();
 const historyChecks = [250, 750, 1500];
@@ -525,8 +529,13 @@ function operationKey(id) {
 const pendingSend = entry => !entry.steer && entry.state !== 'failed';
 
 function marker(id) {
+  let queued;
   for (const entry of outbox.values())
-    if (entry.id === id && pendingSend(entry) && !entry.savedRow) return entry;
+    if (entry.id === id && pendingSend(entry) && !entry.savedRow) {
+      if (!entry.queue) return entry;
+      queued ??= entry;
+    }
+  return queued;
 }
 
 function recoverableDraft(id) {
@@ -982,7 +991,11 @@ function saveTabDrafts(leaving = false) {
       id,
       fence,
       submissionId,
-      entry.steer && state !== 'failed' ? 'steer' : state,
+      entry.queue
+        ? `queue:${state}`
+        : entry.steer && state !== 'failed'
+          ? 'steer'
+          : state,
       admission,
       time,
       draftFlags(composition)
@@ -1101,9 +1114,11 @@ function loadTabDrafts() {
     }
     for (const entry of state[2] ?? []) {
       if (!Array.isArray(entry)) continue;
-      const [id, fence, submissionId, status, admission, time, flags, value] =
+      const [id, fence, submissionId, kind, admission, time, flags, value] =
         entry;
-      const steer = status === 'steer';
+      const queue = typeof kind === 'string' && kind.startsWith('queue:');
+      const status = queue ? kind.slice(6) : kind;
+      const steer = !queue && status === 'steer';
       if (
         !topics.has(id) ||
         (topics.get(id).historyTarget !== fence &&
@@ -1131,6 +1146,7 @@ function loadTabDrafts() {
         time,
         composition,
         steer,
+        queue,
         // An opener can copy sessionStorage while the original tab is still
         // sending. Only a completed pagehide or explicit refusal proves unsent.
         state: steer
@@ -1158,6 +1174,7 @@ function loadTabDrafts() {
 }
 
 function rememberDraft(id, composition) {
+  if (id === current?.id) draftRevision++;
   const existed = drafts.delete(id);
   if (
     composition.value ||
@@ -1222,7 +1239,7 @@ function discardTopicDeliveries(id, {except, keepPreparing, deleting} = {}) {
       entry.id === id &&
       (deleting || !entry.steer) &&
       entry.fence !== except &&
-      !(keepPreparing && entry.state === 'prepared')
+      !(keepPreparing && (entry.state === 'prepared' || entry.submitting))
     )
       removeDelivery(entry);
 }
@@ -1629,17 +1646,46 @@ function controls() {
   const active = execution(topic);
   const busy = active?.busy ?? topic?.snapshot?.busy;
   const running = active?.running;
-  if (active && !busy) stopRequested.delete(key);
+  if (active && stopRequested.get(key) !== active.runningGeneration)
+    stopRequested.delete(key);
   const delivery = topic && marker(topic.id);
   const admitted = delivery?.state === 'accepted';
   const awaitingHistory = admitted && delivery.checks < historyChecks.length;
   const starting = phase === 'connecting';
   const pendingStop = stopRequested.has(key);
-  const unresolved = delivery && op !== 'send' && !awaitingHistory;
+  const unresolved =
+    delivery && op !== 'send' && !awaitingHistory && (!delivery.queue || !busy);
   const composition = topic && drafts.get(topic.id);
+  const cannotSteer =
+    composition?.reply || composition?.sendOnly || composition?.images.length;
   const fence = composerFence(topic);
   const staleDraft = composition && fence && composition.fence !== fence;
   const omitted = composition?.omitted;
+  const action =
+    active?.busy && !composition?.sendOnly && cannotSteer
+      ? 'queue'
+      : !cannotSteer && Number.isSafeInteger(active?.runningGeneration)
+        ? 'steer'
+        : 'send';
+  const queueing = action === 'queue';
+  let pendingQueue = false,
+    unconfirmedQueue = false,
+    queued = 0;
+  for (const entry of outbox.values()) {
+    if (!entry.queue || entry.id !== topic?.id || entry.fence !== fence)
+      continue;
+    if (entry.submitting && pendingSend(entry)) pendingQueue = true;
+    else if (entry.state === 'attempted') unconfirmedQueue = true;
+    else if (
+      entry.state === 'accepted' &&
+      active?.pending?.some(
+        pending =>
+          pending.admission_id === entry.admission &&
+          pending.status === 'queued'
+      )
+    )
+      queued++;
+  }
   const canSend =
     navigator.onLine &&
     !op &&
@@ -1683,42 +1729,76 @@ function controls() {
   removeReply.disabled = draft.readOnly;
   const images = composition?.images ?? [];
   draftImages.hidden = inVoice || !images.length;
-  const sendOnly = reply || composition?.sendOnly;
-  const steering = !sendOnly && Number.isSafeInteger(active?.runningGeneration);
-  const sending =
-    op === 'send' || (ready && awaitingHistory && !busy && !topic.readFailed);
-  send.dataset.action = steering ? 'steer' : 'send';
-  send.toggleAttribute('data-sending', sending);
-  const sendLabel = sending ? 'Sending message' : steering ? 'Steer' : 'Send';
-  send.setAttribute('aria-label', sendLabel);
-  send.title =
-    !sending && steering
-      ? 'Steer this reply (text only)'
-      : sendOnly && busy
-        ? 'Send when Hermes is idle'
-        : sendLabel;
-  if (!sending && steering) send.setAttribute('aria-describedby', 'steer-hint');
-  else send.removeAttribute('aria-describedby');
-  send.disabled =
+  const hasText = Boolean(draft.value.trim());
+  const blocked =
     inVoice ||
     Boolean(photoConversion) ||
     !composition ||
     staleDraft ||
     Boolean(omitted) ||
-    outbox.size >= outboxLimit ||
-    (steering
-      ? !active ||
-        Boolean(op) ||
-        topic.readFailed ||
-        pendingStop ||
-        (delivery && !admitted) ||
-        !draft.value.trim() ||
-        images.length > 0
-      : !canSend ||
-        busy ||
-        Boolean(delivery) ||
-        images.some(item => item.invalid) ||
-        (!draft.value.trim() && (reply || !images.length)));
+    pendingQueue ||
+    outbox.size >= outboxLimit;
+  const hasMessage =
+    (hasText || (!reply && images.length)) &&
+    !images.some(item => item.invalid);
+  queueAllowed = Boolean(
+    active?.busy &&
+    !blocked &&
+    !composition.sendOnly &&
+    hasMessage &&
+    navigator.onLine &&
+    fence &&
+    topics.get(topic.id)?.historyTarget === fence &&
+    !op &&
+    !topic.readFailed &&
+    !pendingStop
+  );
+  const sending =
+    op === 'send' ||
+    (ready && awaitingHistory && !delivery.queue && !busy && !topic.readFailed);
+  send.dataset.action = action;
+  send.toggleAttribute('data-sending', sending);
+  const sendLabel = sending
+    ? 'Sending message'
+    : queueing
+      ? 'Queue'
+      : action === 'steer'
+        ? 'Steer'
+        : 'Send';
+  send.setAttribute('aria-label', sendLabel);
+  send.title =
+    !sending && action === 'steer'
+      ? 'Steer this reply (text only); hold or right-click to queue'
+      : !sending && queueing
+        ? 'Queue for a separate reply'
+        : (reply || composition?.sendOnly) && busy
+          ? 'Send when Hermes is idle'
+          : sendLabel;
+  const canOpenQueue = !sending && action === 'steer' && queueAllowed;
+  if (!sending && action === 'steer')
+    send.setAttribute('aria-describedby', 'steer-hint');
+  else send.removeAttribute('aria-describedby');
+  if (queueIntent && (!canOpenQueue || !ownsSubmitIntent(queueIntent)))
+    queueOptions.hidePopover();
+  if (canOpenQueue) {
+    send.setAttribute('aria-controls', queueOptions.id);
+    send.setAttribute('aria-expanded', String(Boolean(queueIntent)));
+    send.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');
+  } else {
+    send.removeAttribute('aria-controls');
+    send.removeAttribute('aria-expanded');
+    send.removeAttribute('aria-keyshortcuts');
+  }
+  send.disabled = queueing
+    ? !queueAllowed
+    : blocked ||
+      (action === 'steer'
+        ? Boolean(op) ||
+          topic.readFailed ||
+          pendingStop ||
+          (delivery && !admitted) ||
+          !hasText
+        : !canSend || busy || Boolean(delivery) || !hasMessage);
   review.hidden = inVoice || !confirmed || !(staleDraft || omitted);
   text(review, omitted ? 'Use draft as shown' : 'Use draft in this context');
   deviceToggle.disabled = !registryKnown || changingDevice;
@@ -1890,6 +1970,18 @@ function controls() {
   $('#chat-status').classList.toggle('sr', !recovery);
   $('#chat-status').hidden = Boolean(voiceSession);
   text(
+    $('#queue-status'),
+    inVoice
+      ? ''
+      : [
+          queued && `${queued} queued`,
+          pendingQueue && 'Queueing…',
+          unconfirmedQueue && busy && 'Queue delivery wasn’t confirmed.'
+        ]
+          .filter(Boolean)
+          .join(' · ')
+  );
+  text(
     $('#background-status'),
     ready && !busy && !topicsNote && topics.get(topic?.id)?.backgroundRunning
       ? 'Background work running'
@@ -1914,6 +2006,7 @@ function controls() {
       ? 'Hermes accepted the message, but it isn’t in history yet.'
       : 'Delivery wasn’t confirmed.'
     : '';
+  const deliveryCopy = delivery?.queue && !unresolved ? undefined : delivery;
   const earlierDraft = topic && recoverableDraft(topic.id);
   const uncertainSteer =
     earlierDraft?.steer && earlierDraft.state === 'unconfirmed';
@@ -1930,11 +2023,12 @@ function controls() {
         (delivery.reviewed
           ? 'Dismissing removes this local copy, including any attachments. Nothing will be resent.'
           : 'Check delivery before dismissing. Nothing will be resent.'),
-      delivery?.textUnavailable && 'Message text wasn’t saved on this device.',
-      delivery?.localOnly &&
+      deliveryCopy?.textUnavailable &&
+        'Message text wasn’t saved on this device.',
+      deliveryCopy?.localOnly &&
         'This send can only be recovered in this open tab.',
-      delivery?.composition.omitted &&
-        `${omittedDraftParts[delivery.composition.omitted]} not restored.`,
+      deliveryCopy?.composition.omitted &&
+        `${omittedDraftParts[deliveryCopy.composition.omitted]} not restored.`,
       uncertainSteer &&
         (composition && !earlierDraft.textUnavailable
           ? 'Steering wasn’t confirmed. Send or clear this draft to recover guidance.'
@@ -1952,10 +2046,11 @@ function controls() {
         ? 'Send or clear the current draft to recover the earlier text.'
         : '',
       delivery?.reviewing && 'Checking delivery…',
-      !delivery &&
-        outbox.size >= outboxLimit &&
-        'Check earlier sends before sending more.',
-      reply && busy && !op ? 'Send your reply when Hermes is idle.' : '',
+      outbox.size >= outboxLimit &&
+        'Wait for an earlier message or check delivery before sending more.',
+      reply && busy && !op && !queueing
+        ? 'Send your reply when Hermes is idle.'
+        : '',
       deviceGeneration &&
         composition?.deviceError &&
         'Couldn’t update this device draft. Another tab may have changed it. Copy your text before closing.',
@@ -4298,6 +4393,26 @@ function turnDelivery(id, fence, turn) {
   )
     return delivery;
 }
+
+function confirmQueued(id, fence, execution) {
+  let changed = false;
+  for (const pending of execution?.pending ?? []) {
+    const entry = outbox.get(pending.input_id);
+    if (
+      !entry?.queue ||
+      entry.id !== id ||
+      entry.fence !== fence ||
+      (entry.state !== 'attempted' && entry.state !== 'accepted') ||
+      (entry.admission && entry.admission !== pending.admission_id)
+    )
+      continue;
+    changed ||= entry.state !== 'accepted';
+    entry.state = 'accepted';
+    entry.admission = pending.admission_id;
+    entry.submitting = false;
+  }
+  if (changed) saveTabDrafts();
+}
 function diagnosticView(id) {
   if (
     current?.id === id &&
@@ -4328,11 +4443,15 @@ function renderTopicMessages(target, live, settlingCache, sent) {
   const since = messages.findLastIndex(row => row.role === 'separator') + 1;
   const owner = connection;
   const turn = phase === 'ready' && owner.client.liveTurn(id, fence);
+  const active = execution(target);
+  confirmQueued(id, fence, active);
+  const executingDelivery = turn && turnDelivery(id, fence, turn);
   const stopping =
-    stopRequested.has(operationKey(id)) ||
+    (active?.running &&
+      stopRequested.get(operationKey(id)) === active.runningGeneration) ||
     operations.get(operationKey(id)) === 'stop';
   if (target.notification === undefined && turn) {
-    const delivery = turnDelivery(id, fence, turn);
+    const delivery = executingDelivery;
     if (
       delivery &&
       turn.closed &&
@@ -4374,7 +4493,9 @@ function renderTopicMessages(target, live, settlingCache, sent) {
     if (
       delivery.id !== id ||
       delivery.fence !== fence ||
-      !pendingSend(delivery)
+      !pendingSend(delivery) ||
+      // A waiting queue entry is not a timeline row or boundary of a live turn.
+      (delivery.queue && delivery !== executingDelivery && !delivery.savedRow)
     )
       continue;
     const saved = messages.findIndex(
@@ -4451,7 +4572,7 @@ function renderTopicMessages(target, live, settlingCache, sent) {
     acknowledgedSteers.delete(id);
   }
   target.toolLabel = '';
-  const running = execution(target)?.running;
+  const running = active?.running;
   const toolActivity = (preview, live) => {
     const activity = {
       role: 'activity',
@@ -4605,6 +4726,7 @@ function pruneDeliveries() {
       !topic ||
       (pendingSend(entry) &&
         entry.fence !== topic.historyTarget &&
+        !entry.submitting &&
         !(entry.id === current?.id && entry.fence === current.initialized) &&
         operations.get(operationKey(entry.id)) !== 'send')
     )
@@ -4929,6 +5051,7 @@ async function connect(manual = false) {
             refreshCurrent();
           } else if (!readAck && phase === 'ready' && marker(id)) {
             const fence = topics.get(id)?.historyTarget;
+            confirmQueued(id, fence, active.execution(id, fence));
             const turn = active.liveTurn(id, fence);
             if (turn?.closed && turn.user && turn.final) {
               const delivery = turnDelivery(id, fence, turn);
@@ -5882,7 +6005,13 @@ async function changeTopic(
 }
 
 async function chatAction(action, voice) {
-  if (!voice && (action === 'stop' ? stop : send).disabled) return;
+  if (
+    !voice &&
+    (action === 'queue'
+      ? !canQueueNow()
+      : (action === 'stop' ? stop : send).disabled)
+  )
+    return;
   const started = action === 'send' && !voice ? performance.now() : undefined;
   if (action === 'stop') stopVoice();
   const view = current;
@@ -5902,9 +6031,13 @@ async function chatAction(action, voice) {
     ? {value: voice.value, fence, images: []}
     : drafts.get(id);
   if (action === 'steer' && composition?.sendOnly) return;
-  const intent = action === 'send' && new AbortController();
+  const queue = action === 'queue';
+  const intent = (action === 'send' || queue) && new AbortController();
   const deferred =
-    intent && !view.fresh && !(active && !active.busy && view.terminalGap);
+    intent &&
+    !queue &&
+    !view.fresh &&
+    !(active && !active.busy && view.terminalGap);
   const submission = (intent || action === 'steer') && {
     id,
     fence,
@@ -5912,6 +6045,8 @@ async function chatAction(action, voice) {
     composition,
     voice: Boolean(voice),
     steer: action === 'steer',
+    queue,
+    submitting: queue,
     state: 'prepared',
     admission: null,
     time: Date.now(),
@@ -5930,7 +6065,7 @@ async function chatAction(action, voice) {
       view.finishSendCheck?.();
     };
   }
-  operations.set(key, action);
+  if (!queue) operations.set(key, action);
   notices.delete(key);
   if (action !== 'stop' && document.activeElement === send)
     draft.focus({preventScroll: true});
@@ -5968,7 +6103,7 @@ async function chatAction(action, voice) {
       // saved history arrives before a settled optimistic row is rendered.
       if (message.stagedImages.length) message.uploadedImages = [];
       delivery.message = message;
-      renderTopicMessages(view, false, false, submissionId);
+      if (!queue) renderTopicMessages(view, false, false, submissionId);
       if (timing && diagnosticView(id)) timing.mark('optimistic');
       const notSent = () =>
         Object.assign(new Error('Send no longer current.'), {
@@ -5992,7 +6127,10 @@ async function chatAction(action, voice) {
               location.hash === chatHash + encodeURIComponent(id) &&
               !view.readFailed &&
               composerFence(view) === target)) &&
-          !(owner?.client.execution(id, target)?.busy ?? view.snapshot?.busy) &&
+          (queue ||
+            !(
+              owner?.client.execution(id, target)?.busy ?? view.snapshot?.busy
+            )) &&
           target === delivery.fence &&
           (listed === target || (listed === fence && target !== fence))
         );
@@ -6036,6 +6174,7 @@ async function chatAction(action, voice) {
           ack: ack.signal,
           timing,
           voice: voice?.params,
+          queue,
           onInitialize(target) {
             if (!ownsSubmission()) return;
             delivery.fence = composition.fence = message.fence = target;
@@ -6063,7 +6202,7 @@ async function chatAction(action, voice) {
             saveTabDrafts();
           },
           onSubmit(fence, uploadedImages) {
-            delete view.cancelSend;
+            if (deferred) delete view.cancelSend;
             if (uploadedImages) message.uploadedImages?.push(...uploadedImages);
             delivery.state = 'attempted';
             if (voiceCall)
@@ -6149,7 +6288,7 @@ async function chatAction(action, voice) {
         sameDraftAccount() &&
         execution(view)?.runningGeneration === generation
       )
-        stopRequested.add(key);
+        stopRequested.set(key, generation);
     }
   } catch (error) {
     if (timing && !timing.dispatched) timing.finish('not-sent');
@@ -6208,9 +6347,10 @@ async function chatAction(action, voice) {
     }
   } finally {
     if (voiceCall) delete voiceCall.cancel;
-    if (intent) delete view.cancelSend;
+    if (deferred) delete view.cancelSend;
     if (delivery) delete delivery.abortAck;
-    if (sameDraftAccount()) operations.delete(key);
+    if (queue) submission.submitting = false;
+    else if (sameDraftAccount()) operations.delete(key);
     if (account === actor) refreshTopics();
     if (current?.id === id && key === operationKey(id)) refreshCurrent();
     controls();
@@ -6262,23 +6402,164 @@ window.addEventListener('keydown', event => {
     finishVoice();
   }
 });
+function captureSubmitIntent() {
+  const active = execution(current);
+  return {
+    view: current,
+    action: send.dataset.action,
+    fence: composerFence(current),
+    subscription: active?.subscription,
+    generation: active?.runningGeneration,
+    revision: draftRevision
+  };
+}
+
+function ownsSubmitIntent(intent) {
+  const active = execution(current);
+  return (
+    current === intent.view &&
+    send.dataset.action === intent.action &&
+    composerFence(current) === intent.fence &&
+    active?.subscription === intent.subscription &&
+    active?.runningGeneration === intent.generation &&
+    draftRevision === intent.revision
+  );
+}
+
+function canQueueNow() {
+  return (
+    queueAllowed &&
+    !document.hidden &&
+    attachmentFence() &&
+    execution(current)?.busy
+  );
+}
+
+function openQueueOptions(intent) {
+  if (
+    !canQueueNow() ||
+    intent.action !== 'steer' ||
+    !ownsSubmitIntent(intent) ||
+    queueOptions.matches(':popover-open')
+  )
+    return;
+  queueIntent = intent;
+  positionQueueOptions();
+  send.setAttribute('aria-expanded', 'true');
+  queueOptions.showPopover({source: send});
+}
+queueOptions.addEventListener('beforetoggle', event => {
+  if (event.newState !== 'closed') return;
+  queueIntent = undefined;
+  if (send.hasAttribute('aria-expanded'))
+    send.setAttribute('aria-expanded', 'false');
+});
+$('#queue-draft').onclick = () => {
+  const intent = queueIntent;
+  queueOptions.hidePopover();
+  if (!intent || !ownsSubmitIntent(intent) || !canQueueNow()) return;
+  draft.focus({preventScroll: true});
+  void chatAction('queue');
+};
+
 let pressedAction;
-send.addEventListener('pointerdown', () => {
-  pressedAction = {view: current, action: send.dataset.action};
+send.addEventListener('pointerdown', event => {
+  if (!event.isPrimary || (event.button !== 0 && event.button !== 2)) return;
+  pressedAction = {
+    ...captureSubmitIntent(),
+    pointer: event.pointerId,
+    button: event.button,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp
+  };
+});
+document.addEventListener('pointermove', event => {
+  const press = pressedAction;
+  if (
+    press?.pointer === event.pointerId &&
+    Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10
+  )
+    pressedAction.cancelled = true;
+});
+document.addEventListener('pointercancel', event => {
+  if (pressedAction?.pointer === event.pointerId)
+    pressedAction.cancelled = true;
+});
+window.addEventListener('blur', () => {
+  if (pressedAction) pressedAction.cancelled = true;
+  queueOptions.hidePopover();
+});
+document.addEventListener('pointerup', event => {
+  const press = pressedAction;
+  if (
+    !press ||
+    press.pointer !== event.pointerId ||
+    press.button !== event.button ||
+    press.cancelled ||
+    press.action !== 'steer' ||
+    (press.button === 0 && event.timeStamp - press.time < 500)
+  )
+    return;
+  press.cancelled = true;
+  if (send.contains(document.elementFromPoint(event.clientX, event.clientY))) {
+    // Let the release click pass through its guard before opening a light-dismiss popover.
+    requestAnimationFrame(() => openQueueOptions(press));
+  }
+});
+send.addEventListener('contextmenu', event => {
+  if (send.dataset.action !== 'steer' && pressedAction?.action !== 'steer')
+    return;
+  event.preventDefault();
+  if (
+    !pressedAction &&
+    !event.pointerType &&
+    !event.sourceCapabilities?.firesTouchEvents
+  )
+    openQueueOptions(captureSubmitIntent());
 });
 send.addEventListener('click', event => {
+  if (!pressedAction || (!event.detail && !(event.pointerId >= 0))) return;
+  const press = pressedAction;
+  pressedAction = undefined;
   if (
-    event.detail &&
-    pressedAction &&
-    (pressedAction.view !== current ||
-      pressedAction.action !== send.dataset.action)
+    press.cancelled ||
+    press.view !== current ||
+    press.action !== send.dataset.action ||
+    (press.action !== 'send' && !ownsSubmitIntent(press))
   )
     event.preventDefault();
-  pressedAction = undefined;
+});
+function physicalSubmit(event) {
+  return (
+    event.key === 'Enter' &&
+    (event.code === 'Enter' || event.code === 'NumpadEnter') &&
+    !event.shiftKey &&
+    !event.altKey &&
+    !event.isComposing &&
+    event.keyCode !== 229
+  );
+}
+
+send.addEventListener('keydown', event => {
+  const queueKey = event.ctrlKey || event.metaKey;
+  if (physicalSubmit(event) && (queueKey || event.repeat)) {
+    event.preventDefault();
+    if (queueKey && !event.repeat) void chatAction('queue');
+  } else if (
+    send.dataset.action === 'steer' &&
+    !event.altKey &&
+    !queueKey &&
+    !event.isComposing &&
+    (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
+  ) {
+    event.preventDefault();
+    if (!event.repeat) openQueueOptions(captureSubmitIntent());
+  }
 });
 // Tapping Send while typing must not take focus from the draft.
 send.addEventListener('mousedown', event => {
-  if (send.dataset.action === 'send' && document.activeElement === draft)
+  if (send.dataset.action !== 'steer' && document.activeElement === draft)
     event.preventDefault();
 });
 $('#thread').addEventListener('message-reply', event => {
@@ -6409,15 +6690,33 @@ function positionAttachmentOptions() {
   );
 }
 
-function repositionAttachmentOptions() {
-  if (attachmentOptions.matches(':popover-open')) positionAttachmentOptions();
+function positionQueueOptions() {
+  const {right} = send.getBoundingClientRect();
+  const bottom = typedEntry.getBoundingClientRect().top - 4;
+  const {
+    offsetLeft = 0,
+    offsetTop = 0,
+    width = innerWidth
+  } = window.visualViewport ?? {};
+  const edge = Math.min(right, offsetLeft + width - 8);
+  Object.assign(queueOptions.style, {
+    left: `${edge}px`,
+    top: `${bottom}px`,
+    maxWidth: `${Math.max(0, edge - offsetLeft - 8)}px`,
+    maxHeight: `${Math.max(0, bottom - offsetTop - 8)}px`
+  });
 }
 
-window.addEventListener('resize', repositionAttachmentOptions);
-window.addEventListener('scroll', repositionAttachmentOptions);
-window.visualViewport?.addEventListener('resize', repositionAttachmentOptions);
-window.visualViewport?.addEventListener('scroll', repositionAttachmentOptions);
-new ResizeObserver(repositionAttachmentOptions).observe(typedEntry);
+function repositionComposerOptions() {
+  if (attachmentOptions.matches(':popover-open')) positionAttachmentOptions();
+  if (queueOptions.matches(':popover-open')) positionQueueOptions();
+}
+
+window.addEventListener('resize', repositionComposerOptions);
+window.addEventListener('scroll', repositionComposerOptions);
+window.visualViewport?.addEventListener('resize', repositionComposerOptions);
+window.visualViewport?.addEventListener('scroll', repositionComposerOptions);
+new ResizeObserver(repositionComposerOptions).observe(typedEntry);
 attachmentOptions.addEventListener('beforetoggle', event => {
   if (event.newState !== 'open') return;
   if (!attachmentFence() || photoConversion) event.preventDefault();
@@ -6618,16 +6917,11 @@ window.addEventListener('keydown', event => {
 draft.onkeydown = event => {
   if (event.key === 'Tab' || event.key === 'Escape') rememberDraftView();
   // Onscreen Return can arrive without a physical key code. Leave it native.
-  if (
-    event.key === 'Enter' &&
-    (event.code === 'Enter' || event.code === 'NumpadEnter') &&
-    !event.shiftKey &&
-    !event.isComposing &&
-    event.keyCode !== 229
-  ) {
-    event.preventDefault();
-    if (!event.repeat && !send.disabled) $('#composer').requestSubmit();
-  }
+  if (!physicalSubmit(event)) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  if (event.ctrlKey || event.metaKey) void chatAction('queue');
+  else if (!send.disabled) $('#composer').requestSubmit();
 };
 review.onclick = () => {
   if (review.hidden) return;
@@ -6653,6 +6947,7 @@ $('#dismiss-delivery').onclick = () => {
   if (!delivery?.reviewed) return;
   removeDelivery(delivery);
   renderTopicMessages(current, false);
+  refreshCurrent();
   controls();
   draft.focus({preventScroll: true});
 };

@@ -28,6 +28,7 @@ SUITES = (
     'native-timeline',
     'accepted-history',
     'active-steering',
+    'queued-follow-ups',
     'topic-emoji',
     'topic-loading',
     'appearance',
@@ -146,7 +147,9 @@ for path, colors in zip(sys.argv[1:], (
         monitoring = suite == 'incident-monitor'
         # The incident monitor pins the document at proxy startup.
         restart_matched = previous_app is not None and suite in (
-            'inbox', 'settings-stability'
+            'inbox',
+            'settings-stability',
+            'queued-follow-ups',
         )
         swap_proxy = None
         rotate_fixture_account = None
@@ -378,6 +381,19 @@ for path, colors in zip(sys.argv[1:], (
                         late_started.clear()
                         release.clear()
                 if (
+                    suite == 'queued-follow-ups'
+                    and 'Queue the first follow-up' in last_user
+                ):
+                    if not release_reply.wait(40):
+                        self.send_error(504, 'Browser did not release the queued reply')
+                        return
+                    reply = 'The first queued reply finished.'
+                elif (
+                    suite == 'queued-follow-ups'
+                    and 'Queue the second follow-up' in last_user
+                ):
+                    reply = 'The second queued reply finished.'
+                elif (
                     suite == 'reply-to-message'
                     and 'Show the vocabulary card' in last_user
                 ):
@@ -534,7 +550,7 @@ for path, colors in zip(sys.argv[1:], (
                             'Earlier observations.\n\n' + 'An older field note.\n' * 40
                         )
                 live = (
-                    suite in ('live-reply', 'weak-link-delivery')
+                    suite in ('live-reply', 'weak-link-delivery', 'queued-follow-ups')
                     and 'field notes' in last_user
                 )
                 if live:
@@ -1264,6 +1280,8 @@ server.run()'''
                 )
             if suite == 'settings-stability':
                 browser_env['CHANNELS_SETTINGS_MATCHED'] = str(int(restart_matched))
+            if suite == 'queued-follow-ups':
+                browser_env['CHANNELS_QUEUE_MATCHED'] = str(int(restart_matched))
             if suite == 'inbox':
                 browser_env.update(
                     CHANNELS_INBOX_MATCHED=str(int(restart_matched)),
@@ -1327,6 +1345,7 @@ def main():
             'visible-unread',
             'incident-monitor',
             'settings-stability',
+            'queued-follow-ups',
         )
         or not (previous_app / 'src/push-worker.js').is_file()
     ):

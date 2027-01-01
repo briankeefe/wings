@@ -392,6 +392,7 @@
                     >Retry</button
                   >
                 </div>
+                <p id="queue-status" role="status"></p>
                 <p id="notice" role="status"></p>
                 <button id="resume" type="button" hidden>Try again</button>
                 <button
@@ -437,7 +438,11 @@
                   hidden
                   >Review offline note here</button
                 >
-                <span id="steer-hint" class="sr">Text only.</span>
+                <span id="steer-hint" class="sr"
+                  >Text only. Hold, right-click, or press Shift+F10 for Queue.
+                  Ctrl+Enter or Command+Enter queues from the message
+                  field.</span
+                >
               </div>
               <div id="reply-draft" hidden>
                 <div role="status">
@@ -553,11 +558,26 @@
                   ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
                     <path class="send-arrow" d="M12 19V5m-6 6 6-6 6 6" />
                     <path
+                      class="queue-icon"
+                      d="M4 6h16M4 12h9m-9 6h9m4-3v6m-3-3h6"
+                    />
+                    <path
                       class="steer-arrow"
                       d="M5 19v-4a5 5 0 0 1 5-5h9m-5-5 5 5-5 5"
                     />
                     <path class="send-spinner" d="M12 5a7 7 0 1 1-7 7" /></svg
                 ></button>
+                <div
+                  id="queue-options"
+                  class="message-actions-popup"
+                  popover="auto"
+                  role="group"
+                  aria-label="Send options"
+                >
+                  <button id="queue-draft" type="button" autofocus
+                    >Queue message</button
+                  >
+                </div>
               </div>
               <div
                 id="voice-choice"
@@ -1338,8 +1358,10 @@
                 <!-- prettier-ignore -->
                 <p>On a Topic row, <kbd>Page Up</kbd> and <kbd>Page Down</kbd> move focus about one visible page without opening a topic. In desktop Chat, they scroll message history when you’re not using another control.</p>
                 <p
-                  >In the message field, <kbd>Enter</kbd> sends or steers.
-                  <kbd>Shift</kbd> + <kbd>Enter</kbd> adds a new line.</p
+                  >In the message field, <kbd>Enter</kbd> uses the composer
+                  button. <kbd>Shift</kbd> + <kbd>Enter</kbd> adds a new line.
+                  While Hermes is busy, <kbd>Ctrl</kbd> or <kbd>⌘</kbd> +
+                  <kbd>Enter</kbd> queues a separate message.</p
                 >
                 <p
                   >In desktop Chat, press <kbd>Esc</kbd> on its own to focus the

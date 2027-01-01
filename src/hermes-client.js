@@ -479,6 +479,7 @@ export class HermesClient {
       busy: topic.busy,
       running,
       runningGeneration: running ? topic.generation : null,
+      pending: topic.pending,
       subscription: topic.mount.subscription
     };
   }
@@ -1179,12 +1180,23 @@ export class HermesClient {
     topic.generation = generation;
     topic.busy =
       topic.running || pending.some(entry => entry.status !== 'terminal');
-    for (const entry of pending)
-      if (
+    const previous = topic.pending;
+    topic.pending = pending.filter(
+      entry =>
         entry.ref?.session_id === topic.target &&
-        entry.ref?.profile_id === this.#profile
+        entry.ref?.profile_id === this.#profile &&
+        ADMISSION_ID.test(entry.admission_id ?? '')
+    );
+    for (const entry of topic.pending)
+      remember(topic, entry.admission_id, entry.input_id);
+    return (
+      previous?.length !== topic.pending.length ||
+      topic.pending.some(
+        (entry, i) =>
+          entry.admission_id !== previous[i].admission_id ||
+          entry.status !== previous[i].status
       )
-        remember(topic, entry.admission_id, entry.input_id);
+    );
   }
 
   #discover(topic, event) {
@@ -1380,10 +1392,9 @@ export class HermesClient {
         const generation = topic.generation;
         const wasRunning = topic.running;
         const payload = event.payload;
-        if (
+        const changed =
           typeof payload?.running === 'boolean' &&
-          Array.isArray(payload.pending)
-        )
+          Array.isArray(payload.pending) &&
           this.#state(topic, payload);
         if (wasRunning !== topic.running || generation !== topic.generation)
           topic.historyRevision = (topic.historyRevision ?? 0) + 1;
@@ -1391,6 +1402,7 @@ export class HermesClient {
           typeof payload?.title === 'string' && payload.title !== topic.title;
         if (renamed) topic.title = payload.title;
         return (
+          changed ||
           wasBusy !== topic.busy ||
           wasRunning !== topic.running ||
           generation !== topic.generation ||
@@ -2002,7 +2014,7 @@ export class HermesClient {
     submissionId,
     fence,
     attachments,
-    {guard, ack, voice, timing, onInitialize, onSubmit}
+    {guard, ack, voice, timing, queue = false, onInitialize, onSubmit}
   ) {
     let link, topic, uploads;
     try {
@@ -2028,6 +2040,7 @@ export class HermesClient {
         throw new Error('Send no longer current.');
       // An empty fence identifies a reviewed context, not an execution session.
       if (EMPTY_TARGET.test(fence)) {
+        if (queue) throw new Error('Queue requires an existing session.');
         const initialized = await this.#call(link, 'topic.initialize', {
           session_id: id,
           expected_target: fence
@@ -2038,7 +2051,7 @@ export class HermesClient {
         onInitialize(fence);
       }
       topic = await this.#mount(link, fence, id);
-      if (topic.busy || !guard.canSubmit(fence))
+      if ((!queue && topic.busy) || !guard.canSubmit(fence))
         throw new Error('Send no longer current.');
       link.abort.signal.throwIfAborted();
     } catch (error) {
@@ -2060,7 +2073,7 @@ export class HermesClient {
           session_id,
           topic_id: id,
           expected_target: fence,
-          require_idle: true,
+          require_idle: !queue,
           text,
           submission_id: submissionId,
           ...(voice?.voice_turn === true

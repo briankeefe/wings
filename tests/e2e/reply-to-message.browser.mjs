@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import {
   attachmentPicker,
   button,
-  checkBlockedReturn,
   createTopic,
   draft,
   eventually,
@@ -333,7 +332,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
     'Reload never resubmits'
   );
 
-  // A selected quote is still a normal Send, even while a different turn is running.
+  // A quote offers Queue while another reply runs, but selecting it never submits.
   await message.fill('Timeline first turn, held by the fixture');
   await send.click();
   await status(page, 'Receiving reply');
@@ -346,8 +345,7 @@ await run('reply-to-message', async ({context, page, screenshot}) => {
   await message.fill(followup);
   assert.equal(await excerpt.textContent(), definition);
   assert.equal(await button(page, 'Steer').count(), 0);
-  assert.equal(await send.isEnabled(), false);
-  await checkBlockedReturn(page);
+  assert.equal(await button(page, 'Queue').isEnabled(), true);
   assert.equal(submissions.length, 3);
   assert.deepEqual(steering, []);
   assert.equal(

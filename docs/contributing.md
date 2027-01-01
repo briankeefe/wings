@@ -144,6 +144,14 @@ checks that a newer identical draft survives the acknowledgement and history.
 `active-steering` checks the equivalent editor handoff for Steer, including
 separate recovery after a lost acknowledgement and no automatic retry.
 
+Use `--suite queued-follow-ups --previous-app /path/to/unchanged-wings`
+for matched phone and desktop captures during the same held reply. It checks
+two real FIFO admissions, quote and file delivery, live text and tool order,
+a real binding refusal, lost acknowledgement, topic switching, reload, and
+generation-fenced Stop. It also checks hold, right-click, keyboard access,
+gesture cancellation and explicit queue shortcuts. Run `composer-keys` for
+physical and onscreen Enter and `active-steering` for default Steer and recovery.
+
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and control when the real metadata projection is published. A verified reply seen before publication must not flash an unread badge after a follow-up or topic switch. A reply first rendered offscreen, in Search or Files, or behind a menu stays unread until revealed. Neither prefetch nor repeated projection should mark or count an event twice.
 
 Use `--suite topic-open-unread` for two scheduled and two regular chats with real stock history. It checks a cold failed open, a fast return from painted warm Chat with the transcript and receipts held, a newer arrival outside the selected snapshot, exact server commits after reload off-topic, and an independent client's listing.
