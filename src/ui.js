@@ -61,6 +61,14 @@ const app = $('#app'),
   send = $('#send'),
   stop = $('#stop'),
   resume = $('#resume');
+const sendIcon = send.querySelector('path');
+const sendGlyphs = {
+  'send-arrow': sendIcon.getAttribute('d'),
+  'queue-icon': 'M4 6h16M4 12h9m-9 6h9m4-3v6m-3-3h6',
+  'steer-arrow': 'M5 19v-4a5 5 0 0 1 5-5h9m-5-5 5 5-5 5',
+  'send-spinner': 'M12 5a7 7 0 1 1-7 7'
+};
+let sendGlyph = 'send-arrow';
 const queueOptions = $('#queue-options');
 let queueAllowed = false,
   queueIntent,
@@ -1785,6 +1793,18 @@ function controls() {
     (ready && awaitingHistory && !delivery.queue && !busy && !topic.readFailed);
   send.dataset.action = action;
   send.toggleAttribute('data-sending', sending);
+  const glyph = sending
+    ? 'send-spinner'
+    : queueing
+      ? 'queue-icon'
+      : action === 'steer'
+        ? 'steer-arrow'
+        : 'send-arrow';
+  if (glyph !== sendGlyph) {
+    sendIcon.setAttribute('d', sendGlyphs[glyph]);
+    sendIcon.setAttribute('class', glyph);
+    sendGlyph = glyph;
+  }
   const sendLabel = sending
     ? 'Sending message'
     : queueing
@@ -6773,6 +6793,7 @@ function positionQueueOptions() {
   Object.assign(queueOptions.style, {
     left: `${edge}px`,
     top: `${bottom}px`,
+    transform: 'translate(-100%, -100%)',
     maxWidth: `${Math.max(0, edge - offsetLeft - 8)}px`,
     maxHeight: `${Math.max(0, bottom - offsetTop - 8)}px`
   });

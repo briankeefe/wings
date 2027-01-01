@@ -498,6 +498,11 @@ await run('accepted-history', async ({context, page, screenshot}) => {
   const sending = button(page, 'Sending message');
   const spinner = sending.locator('.send-spinner');
   await spinner.waitFor();
+  assert.equal(
+    await sending.locator('svg path:visible').count(),
+    1,
+    'Only the spinner is visible during Send intake'
+  );
   assert.equal(await sending.isEnabled(), false);
   assert.equal(await comet.isVisible(), false);
   assert.equal(await sending.locator('.send-arrow').isVisible(), false);
