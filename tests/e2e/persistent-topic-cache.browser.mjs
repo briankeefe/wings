@@ -211,7 +211,7 @@ await run('persistent-topic-cache', async ({context, page}) => {
   for (let i = 1; i <= 10; i++) {
     await page.goto(bookmark(i));
     await settled();
-    await page.getByText(`Fixture answer ${i}`, {exact: true}).waitFor();
+    await articles().getByText(`Fixture answer ${i}`, {exact: true}).waitFor();
   }
   if (!baseline) {
     await eventually(
@@ -250,14 +250,14 @@ await run('persistent-topic-cache', async ({context, page}) => {
 
   const short = await reopen(bookmark(1), shortSession);
   if (!baseline)
-    await page.getByText('Fixture answer 1', {exact: true}).waitFor();
+    await articles().getByText('Fixture answer 1', {exact: true}).waitFor();
   const shortPreviewRows = await articles().count();
   assert.equal(shortPreviewRows, baseline ? 0 : 2);
   await assertReadOnly(short);
   const shortBefore = stats(short);
   await capture('short-held');
   short.hold.resolve();
-  await page.getByText('Fixture answer 1', {exact: true}).waitFor();
+  await articles().getByText('Fixture answer 1', {exact: true}).waitFor();
   const shortFirstMs = await firstFrame();
   await settled();
   const shortSettled = stats(short);
@@ -273,7 +273,7 @@ await run('persistent-topic-cache', async ({context, page}) => {
     assert.equal(delta.held.cursor, true);
     await assertReadOnly(delta);
     delta.hold.resolve();
-    await page.getByText('New garden reply', {exact: true}).waitFor();
+    await articles().getByText('New garden reply', {exact: true}).waitFor();
     await settled();
     assert.equal(await articles().count(), 3);
     assert.equal(stats(delta).transcript.rows, 1);

@@ -51,6 +51,7 @@ SUITES += (
     'inbox',
     'topic-running',
     'background-work',
+    'async-media',
     'internal-transcript',
     'scheduled-context',
     'topic-cache',
@@ -98,7 +99,7 @@ def run_check(hermes, python, suite, device, artifacts, previous_app=None):
         profile = home / 'profile'
         generated = profile / 'cache/generated'
         generated.mkdir(parents=True)
-        if suite in ('native-timeline', 'reply-attachments'):
+        if suite in ('native-timeline', 'reply-attachments', 'async-media'):
             (generated / 'files').mkdir()
             (profile / 'cache/scratch').mkdir()
             subprocess.run(
@@ -141,6 +142,10 @@ for path, colors in zip(sys.argv[1:], (
                 artifacts / 'fixture.png', profile / 'cache/scratch/fixture.png'
             )
             (generated / 'files/notes.txt').write_text('Synthetic notes\n')
+            if suite == 'async-media':
+                for case in ('baseline', 'live', 'cold', 'ordinary'):
+                    shutil.copyfile(artifacts / 'fixture.png', generated / f'files/{case}.png')
+                    (generated / f'files/{case}.txt').write_bytes(b'Synthetic notes\n')
             (profile / 'cache/scratch/example-preview.html').write_text(
                 '<p>Synthetic preview</p>'
             )
@@ -153,6 +158,7 @@ for path, colors in zip(sys.argv[1:], (
             'settings-stability',
             'queued-follow-ups',
             'delivery-restart',
+            'async-media',
         )
         swap_proxy = None
         rotate_fixture_account = None
@@ -161,6 +167,7 @@ for path, colors in zip(sys.argv[1:], (
         release_reply = Event()
         release_update = Event()
         survey_replies = {}
+        media_jobs = {case: (Event(), Event()) for case in ('baseline', 'live', 'cold')}
         late_started = Event()
         process_gate = home / 'process.fifo'
         process_writer = None
@@ -186,7 +193,7 @@ for path, colors in zip(sys.argv[1:], (
                     self.end_headers()
                     return
                 if (
-                    (restart_matched or suite == 'delivery-restart')
+                    (restart_matched or suite in ('delivery-restart', 'async-media'))
                     and self.path == '/wings-release/candidate'
                 ):
                     swap_proxy('candidate')
@@ -213,6 +220,15 @@ for path, colors in zip(sys.argv[1:], (
 
             def do_POST(self):
                 nonlocal process_writer
+                if suite == 'async-media' and (match := re.fullmatch(
+                    r'/(wait|release)-media/(baseline|live|cold)', self.path
+                )):
+                    started, released = media_jobs[match[2]]
+                    if match[1] == 'release':
+                        released.set()
+                    self.send_response(204 if started.wait(15) else 504)
+                    self.end_headers()
+                    return
                 if suite == 'background-work' and self.path == '/wait-process':
                     deadline = time.monotonic() + 10
                     while process_writer is None and time.monotonic() < deadline:
@@ -249,7 +265,7 @@ for path, colors in zip(sys.argv[1:], (
                     self.send_response(204)
                     self.end_headers()
                     return
-                if suite in ('fast-switch-unread', 'visible-unread') and self.path in (
+                if suite in ('fast-switch-unread', 'visible-unread', 'async-media') and self.path in (
                     '/project',
                     '/publish',
                 ):
@@ -273,7 +289,10 @@ for path, colors in zip(sys.argv[1:], (
                         temporary = index.with_suffix('.next')
                         temporary.write_bytes(snapshot)
                         temporary.replace(index)
-                    body = json.dumps([row[1] for row in projected['replies']]).encode()
+                    body = json.dumps(
+                        projected['media_candidates'] if suite == 'async-media'
+                        else [row[1] for row in projected['replies']]
+                    ).encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/json')
                     self.send_header('Content-Length', str(len(body)))
@@ -621,6 +640,35 @@ for path, colors in zip(sys.argv[1:], (
                 base = {'id': 'fixture-reply', 'created': 1, 'model': 'fixture-model'}
                 message = {'role': 'assistant', 'content': reply}
                 finish_reason = 'stop'
+                if suite == 'async-media':
+                    child = re.fullmatch(r'Produce fixture media (baseline|live|cold)', last_user)
+                    launch = re.search(r'Start fixture media (baseline|live|cold)$', last_user)
+                    completion = re.search(r'Fixture worker (baseline|live|cold) finished', last_user)
+                    if child:
+                        started, released = media_jobs[child[1]]
+                        started.set()
+                        if not released.wait(40):
+                            self.send_error(504, 'Browser did not release the media worker')
+                            return
+                        message['content'] = f'Fixture worker {child[1]} finished'
+                    elif launch and request['messages'][-1]['role'] == 'user':
+                        message = {'role': 'assistant', 'content': None, 'tool_calls': [{
+                            'id': 'call_media_fixture', 'type': 'function',
+                            'function': {'name': 'delegate_task', 'arguments': json.dumps({
+                                'goal': f'Produce fixture media {launch[1]}', 'background': True,
+                            })},
+                        }]}
+                        finish_reason = 'tool_calls'
+                    elif launch:
+                        message['content'] = 'The background worker is running.'
+                    elif completion or last_user.endswith('Show ordinary fixture media'):
+                        case = completion[1] if completion else 'ordinary'
+                        caption = '' if case == 'live' else f'{case.capitalize()} media is ready.\n\n'
+                        message['content'] = (
+                            f'{caption}MEDIA:{generated}/files/{case}.png\n'
+                            f'MEDIA:{generated}/files/{case}.txt\n'
+                            f'MEDIA:{profile}/cache/scratch/fixture.png'
+                        )
                 if tool_turn:
                     calls = [
                         ('terminal', {'command': 'printf steering-fixture'}),
@@ -1101,7 +1149,8 @@ server.run()'''
                 if restart_matched
                 else start_proxy('proxy', proxy_script)
             )
-            if restart_matched or suite == 'delivery-restart':
+            if restart_matched or suite in ('delivery-restart', 'async-media'):
+                # The matched media suite upgrades real #156 cursor caches in place.
                 restart_count = 0
 
                 def swap_proxy(_):
@@ -1172,7 +1221,7 @@ server.run()'''
                     'replies': inbox_fixture['replies'],
                 }))
                 staged.replace(index)
-            if suite in ('fast-switch-unread', 'visible-unread'):
+            if suite in ('fast-switch-unread', 'visible-unread', 'async-media'):
                 # Stock initially writes the enabled-platform directory; supply a
                 # synthetic empty Telegram directory without enabling Telegram.
                 (profile / 'channel_directory.json').write_text(
@@ -1326,6 +1375,8 @@ server.run()'''
                 )
             if suite == 'settings-stability':
                 browser_env['CHANNELS_SETTINGS_MATCHED'] = str(int(restart_matched))
+            if suite == 'async-media':
+                browser_env['CHANNELS_MEDIA_MATCHED'] = str(int(restart_matched))
             if suite == 'queued-follow-ups':
                 browser_env['CHANNELS_QUEUE_MATCHED'] = str(int(restart_matched))
             if suite == 'delivery-restart':
@@ -1404,6 +1455,7 @@ def main():
             'queued-follow-ups',
             'scheduled-context',
             'delivery-restart',
+            'async-media',
         )
         or not (previous_app / 'src/push-worker.js').is_file()
     ):

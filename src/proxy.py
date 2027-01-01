@@ -664,6 +664,8 @@ class ImageAttachments:
 
     def output_files(self, receipt, session, admission):
         result = receipt.get('result')
+        if isinstance(result, dict):
+            result.pop('channel_files', None)
         reference = receipt.get('ref')
         if (
             receipt.get('status') != 'terminal'
@@ -920,6 +922,7 @@ class MatrixIndex:
         self.rows = {}
         self.cron = ()
         self.replies = ()
+        self.media_candidates = {}
 
     def refresh(self):
         if self.path is None:
@@ -994,7 +997,6 @@ class MatrixIndex:
                     )
                 ):
                     return False
-                self.cron = cron
                 replies = data.get('replies', [])
                 if (
                     not isinstance(replies, list)
@@ -1011,8 +1013,33 @@ class MatrixIndex:
                     )
                 ):
                     return False
-                self.replies = replies
+                candidates = data.get('media_candidates', [])
+                media = {}
+                identities = set()
+                if not isinstance(candidates, list) or len(candidates) > 512:
+                    return False
+                for candidate in candidates:
+                    if (
+                        not isinstance(candidate, list) or len(candidate) != 4
+                        or not isinstance(candidate[0], str)
+                        or not LOCAL.fullmatch(candidate[0])
+                        or not isinstance(candidate[1], str)
+                        or not re.fullmatch(SUBMISSION, candidate[1])
+                        or type(candidate[2]) is not int
+                        or type(candidate[3]) is not int
+                        or not 0 < candidate[2] < candidate[3] < 2**53
+                        or candidate[1] in identities
+                    ):
+                        return False
+                    sid, admission, user, final = candidate
+                    session = media.setdefault(sid, {})
+                    if user in session:
+                        return False
+                    identities.add(admission)
+                    session[user] = (admission, final)
                 self.generated = float(data['generated_at'])
+                self.cron, self.replies = cron, replies
+                self.media_candidates = media
                 self.pins = pins
                 self.recent = recent
                 self.stamp, self.local, self.rows = stamp, local, rows
@@ -1455,12 +1482,42 @@ class Topics:
         )
 
     async def watch_unread(self):
+        previous_media = None
         while True:
-            self.refresh()
+            if self.refresh():
+                # Compare candidates, not timestamps: republication is not a
+                # reason to make clients reread an unchanged conversation.
+                media = self.matrix.media_candidates
+                if previous_media is not media:
+                    for sid, rows in media.items():
+                        old = previous_media.get(sid, {}) if previous_media else {}
+                        added = [
+                            hint[0] for user, hint in rows.items() if old.get(user) != hint
+                        ]
+                        if added:
+                            await self.media_published(sid, added)
+                    previous_media = media
             changed, self.unread_changes = self.unread_changes, set()
             for root in changed:
                 await self.changed(root)
             await asyncio.sleep(15)
+
+    async def media_published(self, sid, admissions):
+        peers = [
+            (peer, peer.children.get(sid, sid)) for peer in self.peers
+            if peer.profile == self.profile
+            and peer.children.get(sid, sid) in peer.listed
+        ]
+        await asyncio.gather(*(
+            peer.browser.send_json({
+                'jsonrpc': '2.0',
+                'method': 'topic.changed',
+                'params': {
+                    'session_id': root, 'media_session': sid, 'media_admissions': admissions,
+                },
+            })
+            for peer, root in peers
+        ), return_exceptions=True)
 
     async def changed(
         self, root, *, created=False, deleted=False, read_ack=False, target=None
@@ -2536,7 +2593,10 @@ class ChannelSocket:
             # to return a different session's snapshot or history.
             raise Refusal('binding_changed')
         if method == 'session.transcript':
-            self.project_transcript(result, root, sid)
+            self.project_transcript(
+                result, root, sid,
+                cursor=params.get('cursor') if params.get('order') == 'oldest' else None,
+            )
         elif method == 'session.resume' and resume_revision == self.resume_revision:
             self.remember_resumed_reply(sid, result)
         elif method == 'prompt.receipt':
@@ -2547,10 +2607,35 @@ class ChannelSocket:
                 await self.record_reply_receipt(sid, admission, result, fence, row)
         return result
 
-    def project_transcript(self, result, root, sid):
+    def project_transcript(self, result, root, sid, *, cursor=None):
         self.topics.images.project(result)
+        result.pop('channel_admissions', None)
+        # Metadata-only lookup keys. An empty continuation can still describe
+        # new proofs for the stock prefix the browser has already cached.
+        matrix = self.topics.matrix
+        candidates = (
+            matrix.media_candidates.get(sid, {})
+            if self.profile == self.topics.profile
+            and root in self.listed
+            and (sid == root or self.children.get(sid) == root)
+            and matrix.refresh()
+            else {}
+        )
+        if cursor and not result['rows'] and candidates:
+            result['channel_admissions'] = [
+                (user, admission, final) for user, (admission, final) in candidates.items()
+            ]
         for row in result['rows']:
             row.pop('channel_file_names', None)
+            row.pop('channel_admission', None)
+            if (
+                candidates and row.get('row_kind') == 'message'
+                and row.get('role') == 'user' and not row.get('truncated')
+                and row.get('display_kind') == 'async_delegation_complete'
+                and type(row.get('row_id')) is int
+                and (hint := candidates.get(row['row_id']))
+            ):
+                row['channel_admission'] = {'admission_id': hint[0], 'final_row_id': hint[1]}
             if (
                 row.get('role') != 'user'
                 or row.get('row_kind') != 'message'

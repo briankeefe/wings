@@ -40,7 +40,23 @@ Wings identifies imported topics by `(chat_id, thread_id)`. Refreshing the sourc
 
 `python3 -IB src/matrix_projection.py --dry-run /opt/data` prints counts and approved fallback samples. A source outage pauses new imports without hiding existing topics.
 
+Async MEDIA recovery uses the optional version 2 `media_candidates` field: at most 512 `(session_id, admission_id, user_row_id, final_assistant_row_id)` tuples from the latest 8192 admission sequence slots, newest first. The read-only projector checks complete row proofs in retained, completed admission results, with active async-delegation input and final assistant rows in the same session. Result bodies and admission payloads never leave SQLite.
+
+The proxy keeps the existing 1 MiB cap, exact profile check and 150-second freshness gate. Only listed/licensed current or archived sessions receive lookup hints, including on an unchanged transcript cursor. The index watcher notifies mounted conversations of newly published proofs so a missed live event can recover without a new message. Wings still obtains `prompt.receipt` and checks admission, profile, session and both row anchors before attaching proxy-signed output. Hints never authorize MEDIA paths. Missing or retired proofs, proofs beyond retention, and stale indices cannot recover a missed completion.
+
+Activate the app and projector from the same verified candidate. Keep the existing `c67bd6e5e66c0e95d247bad28ce4d353e393fc94/matrix_publisher.py` helper and its **60-second cadence**; retarget only its projector argument from `b1fbb181089938063dd4c22b4815d2473847abd4/matrix_projection.py` to the new release's `src/matrix_projection.py`. Preserve its UID, credentials, read-only isolation and mounts, worker image, and atomic output path. The CLI and required version 2 fields are unchanged. An app-only update leaves missed-completion recovery unavailable with the old projector. Before accepting activation, read back a fresh index and cold-reopen previews. Keep the previous app and projector pins for paired rollback; no Hermes or DB migration is needed.
+
+Use the opt-in paired deployment after the reviewed commit lands on `main`:
+
+```sh
+python3 -B scripts/deploy_poseidon.py --with-media-projector <verified-main-sha>
+```
+
+The command stages under `.release.lock`, saves the original effective drop-in, and briefly stops the coupled unit before an isolated worker preflight. It switches the app and projector together in one drop-in, then verifies two fresh atomic indices 60 seconds plus worker runtime apart. On failure it restores both pins together. For manual rollback use the saved original drop-in and verify the prior app and projector pins; never restore SQLite.
+
 ### Roll out the Poseidon publisher separately
+
+This is a separate operation, not part of the async MEDIA rollout above.
 
 The [versioned publisher](../scripts/matrix_publisher.py) waits 15 seconds after each projection, down from the legacy host helper's 60 seconds. It locks its output directory for its lifetime, runs at most one isolated Docker worker, and atomically replaces the version 2 index. The proxy checks every 15 seconds and a visible tab refreshes its listing every five seconds. For mounted Wings conversations, the proxy records the exact committed final row from a successful stock completion and immediately invalidates authenticated topic listings. If the completion lacks row proof, the proxy can use the authenticated receipt for that admission's committed reply. Opening Chat before the index catches up can recover the same row through its existing receipt read, when the authorized stock history still shows it as the active head. The index remains the fallback for unobserved activity, including closed clients and scheduled results, and remains the only Web Push source. The registry de-duplicates by event identity and stores no transcript text. Older aggregate-only unread counts have no exact predecessor identities and fall back to the latest on open.
 
@@ -50,7 +66,7 @@ The original `scheduled_unread` table remains compatible with the previous relea
 
 The app-only rollout does not repin `ExecStartPost`. After the verified app release is staged, take `.release.lock`, save the effective `50-channels-release.conf`, and retain the old helper, projector, and pinned Docker image for rollback. Verify no stale `wings-matrix-projection` container is holding the worker name. Before starting the versioned daemon, run the new publisher with `--once` and a disposable private `--store`, using the same installed immutable Docker image ID, and check only schema, freshness, and projected counts. The legacy helper does not take the output lock; never overlap it with the new helper against the serving index.
 
-Replace only the publisher helper in the existing `ExecStartPost` shell wrapper, preserving its background launch, projector pin, and other commands. At the observed Poseidon pin, that invocation is:
+Replace only the publisher helper in the existing `ExecStartPost` shell wrapper, preserving its background launch, current projector pin, and other commands. If the paired media rollout already changed the projector pin, keep that new pin instead of restoring the older one shown here. At the originally observed Poseidon pin, that invocation is:
 
 ```sh
 /usr/bin/python3 -IB /opt/channels-tailnet-8451/releases/<verified-sha>/scripts/matrix_publisher.py \

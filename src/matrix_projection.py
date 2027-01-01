@@ -21,6 +21,54 @@ MAX_DIRECTORY_BYTES = 2 << 20
 MAX_THREADS = 512
 MAX_ROUTES = 4096
 MAX_LOCAL = 2048  # bound the complete index (local IDs, pins and recency) below 1 MiB
+MAX_MEDIA_CANDIDATES = 512
+
+
+def _media_candidates(db, profile):
+    # Retain at most 512 proofs from the latest 8192 admissions. Only scalar
+    # identities leave SQLite; result bodies, messages and admission payloads do not.
+    rows = db.execute('''
+        WITH tail AS (
+            SELECT seq,admission_id,target_session_id,status,outcome FROM session_admissions
+            WHERE seq>(SELECT coalesce(max(seq),0)-8192 FROM session_admissions)
+            ORDER BY seq DESC LIMIT 8192
+        ), retained AS (
+            SELECT a.seq,a.admission_id,a.target_session_id AS sid,
+                CASE WHEN json_valid(m.value) THEN m.value ELSE '{}' END AS v
+            FROM tail a JOIN state_meta m
+                ON m.key='gateway.admission.result.v1.' || a.admission_id
+            WHERE a.status='terminal' AND a.outcome='completed'
+        ), proofs AS (
+            SELECT *,json_extract(v,'$.result.persisted_turn.user_row_id') AS u,
+                json_extract(v,'$.result.persisted_turn.final_assistant_row_id') AS f
+            FROM retained
+        )
+        SELECT p.sid,p.admission_id,p.u,p.f FROM proofs p
+        JOIN messages u ON u.id=p.u AND u.session_id=p.sid
+        JOIN messages f ON f.id=p.f AND f.session_id=p.sid
+        WHERE json_extract(v,'$.result.session_id')=p.sid
+            AND coalesce(json_extract(v,'$.result.profile_id'),:profile)=:profile
+            AND json_type(v,'$.result.completed')='true'
+            AND json_type(v,'$.result.persisted_turn.complete')='true'
+            AND json_type(v,'$.result.persisted_turn.user_row_id')='integer'
+            AND json_type(v,'$.result.persisted_turn.final_assistant_row_id')='integer'
+            AND p.u>0 AND p.u<p.f AND p.f<9007199254740992
+            AND json_type(v,'$.result.persisted_turn.row_ids')='array'
+            AND json_type(v,'$.result.persisted_turn.row_ids[0]')='integer'
+            AND json_type(v,'$.result.persisted_turn.row_ids[#-1]')='integer'
+            AND json_extract(v,'$.result.persisted_turn.row_ids[0]')=p.u
+            AND json_extract(v,'$.result.persisted_turn.row_ids[#-1]')=p.f
+            AND u.role='user' AND u.display_kind='async_delegation_complete'
+            AND f.role='assistant' AND u.active=1 AND f.active=1
+            AND NOT EXISTS (SELECT 1 FROM json_tree(v) WHERE key IS NOT NULL
+                            GROUP BY parent,key HAVING count(*)>1)
+        ORDER BY p.seq DESC LIMIT :limit
+    ''', {'profile': str(profile), 'limit': MAX_MEDIA_CANDIDATES})
+    return [
+        (sid, admission, user, final) for sid, admission, user, final in rows
+        if isinstance(sid, str) and LOCAL_ID.fullmatch(sid)
+        and isinstance(admission, str) and re.fullmatch(r'[a-f0-9]{32}', admission)
+    ]
 
 
 def _thread(value):
@@ -300,6 +348,7 @@ def _project(profile):
                     pins.append(sid)
         notes = _cron_notes(db)
         replies = _reply_activity(db, generated_at - 86400)
+        media = _media_candidates(db, profile)
     snapshot = {
         'version': 2,
         'profile_id': str(profile),
@@ -310,6 +359,7 @@ def _project(profile):
         'recent': recent,
         'cron': notes,
         'replies': replies,
+        'media_candidates': media,
         'generated_at': generated_at,
     }
     return snapshot, len(names), len(names.keys() - routes.keys())
