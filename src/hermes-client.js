@@ -168,6 +168,70 @@ function isCronNote(row) {
     }
   });
 }
+
+const possibleCronCarrier = row =>
+  row.role === 'user' &&
+  !row.display_kind &&
+  !row.display_metadata?.submission_id &&
+  rowId(row.row_id);
+
+function savedUserInputs(messages) {
+  const seen = new Set();
+  const recovery = new Set();
+  const byUid = new Map();
+  const merged = [];
+  for (const row of messages) {
+    if (row?.role !== 'user' || row._db_persisted !== true || !rowId(row.row_id))
+      continue;
+    if (row.display_kind === 'auto_continue') recovery.add(row.row_id);
+    const uid = row.message_uid;
+    if (!ADMISSION_ID.test(uid ?? '')) continue;
+    seen.add(row.row_id);
+    const submission = row.display_metadata?.submission_id;
+    const cron = isCronNote(row) &&
+      ADMISSION_ID.test(row.display_metadata.completion_admission ?? '');
+    const typed = !row.display_kind &&
+      ADMISSION_ID.test(row.message_id ?? '') &&
+      ADMISSION_ID.test(submission ?? '');
+    if (cron || typed) byUid.set(uid, byUid.has(uid) ? null : row);
+    if (
+      possibleCronCarrier(row) &&
+      !row.message_id &&
+      !row.display_metadata?.completion_note &&
+      Array.isArray(row._absorbed_message_uids) &&
+      row._absorbed_message_uids.length
+    ) {
+      merged.push(row);
+    }
+  }
+  const carriers = new Map();
+  for (const row of merged) {
+    // The stored merge witness selects every original, never its words.
+    // Require all constituents to survive and account for the whole body;
+    // Hermes can merge unstamped content, which has no UID to enumerate.
+    const uids = [row.message_uid, ...row._absorbed_message_uids];
+    if (new Set(uids).size !== uids.length) continue;
+    const originals = uids.map(uid => byUid.get(uid));
+    const typed = originals.at(-1);
+    const cron = originals.slice(0, -1);
+    if (
+      !typed ||
+      typed.display_kind ||
+      typed.row_id === row.row_id ||
+      !cron.every(original => original && isCronNote(original)) ||
+      !originals.every(original => typeof original.content === 'string') ||
+      originals.map(original => original.content).join('\n\n') !== row.content
+    )
+      continue;
+    carriers.set(row.row_id, {
+      cron: cron.map(original => original.row_id),
+      typed: typed.row_id,
+      submission: typed.display_metadata.submission_id
+    });
+  }
+  return {seen, recovery, merged: new Set(merged.map(row => row.row_id)), carriers};
+}
+
 function cronTimestamp({timestamp}) {
   // Stock emits Unix seconds; keep values representable by Date.
   if (Number.isFinite(timestamp) && timestamp > 0 && timestamp <= 8.64e12)
@@ -1135,6 +1199,8 @@ export class HermesClient {
     topic.epoch = snapshot.replay_epoch;
     topic.sequence = snapshot.last_sequence;
     topic.title = snapshot.info?.title;
+    mount.stockSubscription = snapshot.subscription_id;
+    mount.inputs = savedUserInputs(snapshot.messages);
     this.#state(topic, snapshot);
     if (topic.reply?.authority !== snapshot.authority_epoch)
       topic.reply = undefined;
@@ -1479,21 +1545,18 @@ export class HermesClient {
         : 0;
       pages = [start < 0 ? [] : page.rows.slice(start)];
     }
-    // Ambiguous recovery prompts require session.resume. Leave those to opens.
-    if (
-      pages.some(rows => rows.some(row => row.display_kind === 'auto_continue'))
-    )
-      return null;
-    const {messages, part} = await this.#messages(
+    const mounted = this.#topics.get(target)?.mount;
+    const inputs = mounted?.link === link ? mounted.inputs : undefined;
+    const {messages, part, unproven} = await this.#messages(
       link,
-      {tools: new Map(), admissions: []},
+      {tools: new Map(), admissions: new Map(), inputs},
       target,
       false,
       pages,
       undefined,
       history
     );
-    if (!canRead()) return;
+    if (!canRead() || unproven) return;
     const parts = segments.map((_, i) =>
       matches ? (saved.parts?.[i] ?? null) : null
     );
@@ -1632,7 +1695,7 @@ export class HermesClient {
     return {
       ...latest,
       messages,
-      history: cache && {
+      history: cache && !reads.some(read => read.unproven) && {
         target,
         segments,
         parts,
@@ -1742,14 +1805,59 @@ export class HermesClient {
   async #messages(link, topic, session_id, current, pages, signal, history) {
     signal?.throwIfAborted();
     pages ??= await this.#latestMessages(link, session_id, signal);
+    const mount = topic.mount;
+    let inputs = topic.inputs ?? mount?.inputs;
+    const needsProof = row =>
+      row.row_kind === 'message' &&
+      (possibleCronCarrier(row) || row.display_kind === 'auto_continue') &&
+      !inputs?.seen.has(row.row_id);
+    const missingProof = () =>
+      pages.some(page => page !== history?.prefix && page.some(needsProof));
+    if (
+      current && mount?.link === link && mount.stockSubscription && missingProof()
+    ) {
+      // Poll an existing foreground subscription, never attach from warming.
+      const snapshot = await this.#call(link, 'session.resume', {session_id}, signal);
+      signal?.throwIfAborted();
+      if (
+        snapshot.session_id !== session_id ||
+        snapshot.subscription_id !== mount.stockSubscription ||
+        topic.mount !== mount
+      )
+        throw new Error('Hermes changed the transcript subscription.');
+      inputs = mount.inputs = savedUserInputs(snapshot.messages);
+    }
+    const hidden = new Set();
+    if (inputs?.carriers.size) {
+      const byRow = new Map();
+      for (const page of pages)
+        for (const row of page)
+          if (row.row_kind === 'message' && row.role === 'user')
+            byRow.set(row.row_id, row);
+      for (const [id, proof] of inputs.carriers) {
+        if (
+          byRow.has(id) &&
+          possibleCronCarrier(byRow.get(id)) &&
+          byRow.get(proof.typed)?.display_metadata?.submission_id === proof.submission &&
+          proof.cron.every(id => byRow.has(id) && isCronNote(byRow.get(id)))
+        )
+          hidden.add(id);
+      }
+    }
+    // Without decisive evidence, leave the transcript as supplied. Do not let
+    // an unresolved carrier (or an uninspected row) enter a reusable preview.
+    const unproven =
+      missingProof() ||
+      pages.some(page =>
+        page.some(row => inputs?.merged.has(row.row_id) && !hidden.has(row.row_id))
+      );
     const rows = new Map();
     const messages = [];
     const traces = new Map();
-    const cachedRows = history?.cursor ? [] : null;
+    const cachedRows = history?.cursor && !unproven ? [] : null;
     let cacheable = Boolean(cachedRows);
     const tools = new Map();
     let savedGroups,
-      recoveryRows,
       turn,
       internalTurn = false,
       answer;
@@ -1777,7 +1885,7 @@ export class HermesClient {
           savedGroups = row.groups;
           continue;
         }
-        if (row.row_kind !== 'message') continue;
+        if (row.row_kind !== 'message' || hidden.has(row.row_id)) continue;
         if (row.role === 'tool' && present(row.tool_call_id)) {
           tools.set(row.tool_call_id, {
             name: toolName(row.name),
@@ -1805,32 +1913,11 @@ export class HermesClient {
         if (cachedRows)
           cachedRows.push(page === history.prefix ? row : cacheRow(row));
         if (row.role === 'user') {
-          // The display RPC also infers auto_continue from a legacy text prefix.
+          // Stock also infers auto_continue from text in the display RPC.
           // Only the raw kind on the same persisted row proves it was synthetic.
-          if (role === 'user' && row.display_kind === 'auto_continue') {
-            if (!recoveryRows) {
-              const snapshot = await this.#call(
-                link,
-                'session.resume',
-                {session_id},
-                signal
-              );
-              signal?.throwIfAborted();
-              if (snapshot.session_id !== session_id)
-                throw new Error('Hermes did not resume the requested binding.');
-              recoveryRows = new Set();
-              for (const raw of snapshot.messages)
-                if (
-                  raw.role === 'user' &&
-                  raw.display_kind === 'auto_continue' &&
-                  rowId(raw.row_id)
-                )
-                  recoveryRows.add(raw.row_id);
-            }
-          }
           if (
             (role === 'user' && isInternalInput(row)) ||
-            recoveryRows?.has(row.row_id)
+            inputs?.recovery.has(row.row_id)
           ) {
             // Keep the row anchor for receipts on substantive replies.
             rows.set(row.row_id, {row});
@@ -1874,7 +1961,7 @@ export class HermesClient {
       cacheable
         ? {cursor: history.cursor, rows: cachedRows, size: history.size}
         : null;
-    if (!topic.admissions.size) return {messages, part: part()};
+    if (!topic.admissions.size) return {messages, part: part(), unproven};
     const applyReceipt = (entry, proof) => {
       if (!proof) return;
       const input = rows.get(proof.user);
@@ -1933,7 +2020,7 @@ export class HermesClient {
       if (admission.proof === undefined) missing.push(entry);
       else applyReceipt(admission, admission.proof);
     }
-    if (!missing.length) return {messages, part: part()};
+    if (!missing.length) return {messages, part: part(), unproven};
     const hydrate = async () => {
       const receipts = [];
       const settle = async ([entry, pending]) => {
@@ -1951,7 +2038,7 @@ export class HermesClient {
       for (const receipt of receipts) await settle(receipt);
       return part();
     };
-    return {messages, hydrate};
+    return {messages, hydrate, unproven};
   }
 
   async #proof(link, session_id, admission_id, entry, signal) {
