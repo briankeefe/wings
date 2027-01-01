@@ -45,6 +45,8 @@ python3 -B tests/e2e/run.py /tmp/channels-e2e-hermes --artifacts "$(mktemp -d)/r
 
 Use the stock revision pinned in `tests/e2e/run.py`. If Chromium can't start because of missing system libraries, install the ones Playwright reports. Use `--suite native-timeline` (or another name from `tests/e2e/run.py --help`) and `--device phone|desktop` to limit the run.
 
+Use `--suite async-media --previous-app /path/to/wings-156` for matched phone and desktop captures and an in-place upgrade of real pre-publication cursor caches. The isolated browser suite runs stock delegation and the real read-only projector, checks automatic inline decode and byte-correct downloads, and exercises refresh, reconnect, cold recovery, and attachment boundaries. Without `--previous-app`, it runs the candidate scenarios only.
+
 For changes to the Chat reply comet, run `native-timeline` on phone and desktop. It measures horizontal motion along the header divider, compares idle and active control positions, and checks that reduced motion leaves a steady accent line. Run `active-steering` for continuity through Steer, live tools, and history refresh, plus recovery after a failed read. `accepted-history` distinguishes Send intake from a confirmed reply.
 
 For changes to Topics reply progress, run `--suite topic-running` on phone and desktop. It checks the 2px top-edge track, synchronized horizontal motion across independently running rows, and a steady line in reduced motion and forced colors. It also checks stable title and unread positions, accessible pin state, isolation, reconnect, completion, and Stop.

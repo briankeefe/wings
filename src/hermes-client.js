@@ -502,12 +502,31 @@ export function generatedFilesFromTurn(result, profile) {
   return [...files.values()];
 }
 
+function delegationRequest(id) {
+  if (id === undefined) return true;
+  if (typeof id !== 'string' || !id.startsWith('[')) return false;
+  try {
+    const key = JSON.parse(id);
+    return (
+      Array.isArray(key) &&
+      key.length === 3 &&
+      key[0] === 'async_delegation' &&
+      present(key[1]) &&
+      typeof key[2] === 'string'
+    );
+  } catch {
+    return false;
+  }
+}
+
 function remember(topic, admissionId, submissionId, user, reply) {
   if (typeof admissionId !== 'string' || !ADMISSION_ID.test(admissionId))
     return;
   let entry = topic.admissions.get(admissionId);
   if (!entry) topic.admissions.set(admissionId, (entry = {}));
-  if (present(submissionId)) entry.submissionId ??= submissionId;
+  // Stock pending input_id is the request identity, not necessarily a human submission.
+  if (typeof submissionId === 'string' && ADMISSION_ID.test(submissionId))
+    entry.submissionId ??= submissionId;
   if (rowId(user)) entry.user ??= user;
   if (rowId(reply)) entry.reply ??= reply;
   return entry;
@@ -838,6 +857,21 @@ export class HermesClient {
         history_target: target,
         deleted
       } = frame.params;
+      const {media_session: session, media_admissions: admissions} =
+        frame.params;
+      if (session !== undefined) {
+        const topic = this.#topics.get(session);
+        if (
+          topic?.root === id &&
+          topic.mount?.link === link &&
+          Array.isArray(admissions) &&
+          admissions.some(
+            admission => topic.admissions.get(admission)?.proof === undefined
+          )
+        )
+          this.#change(link, id);
+        return;
+      }
       if (
         deleted === true ||
         LOCAL_SESSION.test(target) ||
@@ -1282,7 +1316,11 @@ export class HermesClient {
         ADMISSION_ID.test(entry.admission_id ?? '')
     );
     for (const entry of topic.pending)
-      remember(topic, entry.admission_id, entry.input_id);
+      if (
+        typeof entry.input_id === 'string' &&
+        ADMISSION_ID.test(entry.input_id)
+      )
+        remember(topic, entry.admission_id, entry.input_id);
     return (
       previous?.length !== topic.pending.length ||
       topic.pending.some(
@@ -1297,20 +1335,25 @@ export class HermesClient {
     if (event.type === 'message.complete') {
       const exact = event.payload?.persisted_turn;
       const submission = topic.admissions.get(event.admission_id)?.submissionId;
+      const request = exact?.submission_id;
+      const ordinary = typeof request === 'string' && ADMISSION_ID.test(request);
       if (
-        ADMISSION_ID.test(exact?.submission_id ?? '') &&
-        (!submission || submission === exact.submission_id) &&
+        exact &&
+        event.payload.status === 'complete' &&
+        (ordinary ||
+          (topic.reply?.asyncDelegation && delegationRequest(request))) &&
+        (!submission || submission === request) &&
         rowId(exact.user_row_id) &&
         rowId(exact.final_assistant_row_id) &&
         exact.user_row_id < exact.final_assistant_row_id &&
         Array.isArray(exact.row_ids) &&
-        exact.row_ids.includes(exact.user_row_id) &&
-        exact.row_ids.includes(exact.final_assistant_row_id)
+        exact.row_ids[0] === exact.user_row_id &&
+        exact.row_ids.at(-1) === exact.final_assistant_row_id
       ) {
         remember(
           topic,
           event.admission_id,
-          exact.submission_id,
+          ordinary ? request : undefined,
           exact.user_row_id,
           exact.final_assistant_row_id
         );
@@ -1344,6 +1387,8 @@ export class HermesClient {
           generation,
           id: `stream:${topic.target}:${admission}:${generation}`,
           parts: [],
+          asyncDelegation:
+            payload?.display_kind === 'async_delegation_complete',
           muted: Boolean(
             payload?.display_kind || payload?.notification_category
           )
@@ -1784,9 +1829,20 @@ export class HermesClient {
           !pages.some(rows =>
             rows.some(row => row.display_kind === 'auto_continue')
           );
+        // The stock cursor covers rows, not the later publication of Wings hints.
+        let media;
+        if (Array.isArray(page.channel_admissions)) {
+          media = new Map();
+          for (const hint of page.channel_admissions) {
+            if (!Array.isArray(hint)) continue;
+            const [user, admission_id, final_row_id] = hint;
+            if (rowId(user)) media.set(user, {admission_id, final_row_id});
+          }
+        }
         return {
           pages,
           size,
+          media,
           prefix: held?.rows,
           cursor: cacheable ? page.next_cursor : undefined
         };
@@ -1951,6 +2007,22 @@ export class HermesClient {
           rows.has(row.row_id)
         )
           continue;
+        if (
+          mount &&
+          row.role === 'user' &&
+          row.display_kind === 'async_delegation_complete' &&
+          !row.truncated
+        ) {
+          const hint = history?.media?.get(row.row_id) ?? row.channel_admission;
+          if (rowId(hint?.final_row_id) && row.row_id < hint.final_row_id)
+            remember(
+              topic,
+              hint.admission_id,
+              undefined,
+              row.row_id,
+              hint.final_row_id
+            );
+        }
         const role = row.role === 'user' && isCronNote(row) ? 'cron' : row.role;
         const text = role === 'assistant' ? assistantText(row.text) : row.text;
         if (row.role === 'user') {
@@ -2020,8 +2092,9 @@ export class HermesClient {
       const reply = rows.get(proof.reply)?.message;
       if (
         user?.role !== 'user' ||
-        (entry.submissionId &&
-          user.display_metadata?.submission_id !== entry.submissionId) ||
+        (entry.submissionId
+          ? user.display_metadata?.submission_id !== entry.submissionId
+          : user.display_kind !== 'async_delegation_complete') ||
         reply?.role !== 'assistant'
       )
         return;
@@ -2126,18 +2199,21 @@ export class HermesClient {
       result?.session_id === session_id &&
       rowId(user) &&
       rowId(reply) &&
-      user !== reply &&
+      user < reply &&
       Array.isArray(exact.row_ids) &&
-      exact.row_ids.includes(user) &&
-      exact.row_ids.includes(reply) &&
+      exact.row_ids[0] === user &&
+      exact.row_ids.at(-1) === reply &&
+      (exact.submission_id === undefined ||
+        exact.submission_id === entry.submissionId) &&
       (!entry.user || entry.user === user) &&
       (!entry.reply || entry.reply === reply)
     ) {
       // Signed reply files need exact row anchors, not proof of the entire turn.
       const complete = exact.complete === true;
-      const files = complete
-        ? generatedFilesFromTurn(result, receipt.ref.profile_id)
-        : [];
+      const files =
+        complete && entry.submissionId
+          ? generatedFilesFromTurn(result, receipt.ref.profile_id)
+          : [];
       if (Array.isArray(result.channel_files))
         files.push(...result.channel_files);
       const calls = complete ? receiptTools(result) : [];

@@ -59,6 +59,7 @@ class FileAttachmentTest(TestCase):
             'ref': {'profile_id': '/profile', 'session_id': session},
             'result': result,
         }
+        result['channel_files'] = [{'url': '/untrusted'}]
         files.output_files(receipt, session, 'c' * 32)
         self.assertNotIn('channel_files', result)
         files.output_files(receipt, session, admission)
