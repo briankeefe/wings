@@ -256,7 +256,14 @@ function diskActivity(row, before) {
 }
 
 function diskEntry(id, {target, segments, parts, preview}) {
-  const entry = {id, target, segments, parts: [], preview: []};
+  const entry = {
+    id,
+    target,
+    segments,
+    parts: [],
+    preview: [],
+    scheduledContextChecked: true
+  };
   let size = serializedBytes(entry);
   let activitySize = 0;
   let hasText = false;
@@ -351,6 +358,13 @@ function diskEntry(id, {target, segments, parts, preview}) {
 
 function restoreParts(entry) {
   if (!entry) return;
+  // Legacy previews did not retain merge evidence. Recheck online before
+  // restoring a row that could contain Hermes' blank-line join.
+  if (
+    entry.scheduledContextChecked !== true &&
+    entry.preview.some(row => row.role === 'user' && row.text?.includes('\n\n'))
+  )
+    return;
   entry.parts = entry.parts.map(
     part =>
       part && {

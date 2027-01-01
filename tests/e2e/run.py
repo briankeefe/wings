@@ -51,6 +51,7 @@ SUITES += (
     'topic-running',
     'background-work',
     'internal-transcript',
+    'scheduled-context',
     'topic-cache',
     'persistent-topic-cache',
     'instant-resume',
@@ -192,7 +193,10 @@ for path, colors in zip(sys.argv[1:], (
                     self.send_response(204)
                     self.end_headers()
                     return
-                if suite != 'model-families' or self.path != '/model-requests':
+                if (
+                    suite not in ('model-families', 'scheduled-context')
+                    or self.path != '/model-requests'
+                ):
                     self.send_error(404)
                     return
                 body = json.dumps(model_requests).encode()
@@ -294,6 +298,8 @@ for path, colors in zip(sys.argv[1:], (
                             'authorization': self.headers.get('Authorization'),
                         }
                     )
+                if suite == 'scheduled-context':
+                    model_requests.append(request.get('messages', []))
                 if path == '/v1/responses':
                     item = {
                         'type': 'message',
@@ -894,6 +900,14 @@ server.run()'''
                 env={**stock_env, 'PYTHONPATH': str(hermes)},
                 check=True,
             )
+        if suite == 'scheduled-context':
+            fixture_topics = json.loads(
+                subprocess.check_output(
+                    [python, '-B', str(HERE / 'scheduled-context.seed.py')],
+                    cwd=hermes,
+                    env={**stock_env, 'PYTHONPATH': str(hermes)},
+                )
+            )
         if suite in ('topic-cache', 'persistent-topic-cache'):
             session_id = 'local-' + '9' * 64
             cache_env = {**stock_env, 'PYTHONPATH': str(hermes)}
@@ -1229,6 +1243,27 @@ server.run()'''
                                 'INSERT INTO segments VALUES (?,?,?)',
                                 (id, f'local-{i:064x}', time.time()),
                             )
+            if suite == 'scheduled-context':
+                with sqlite3.connect(home / 'topics.sqlite') as registry:
+                    # Keep the ordinary topic in the initial warming window.
+                    for topic in reversed(fixture_topics):
+                        root = topic['root']
+                        target = topic['target']
+                        registry.execute(
+                            'INSERT INTO topics(id,title,name_source,recent,empty_target) '
+                            "VALUES (?,?,'custom',?,?)",
+                            (root, topic['title'], time.time(), 'empty-' + root[6:]),
+                        )
+                        registry.execute(
+                            'INSERT INTO segments VALUES (?,?,?)',
+                            (root, target, time.time()),
+                        )
+                        if event := topic.get('unread'):
+                            registry.execute(
+                                'INSERT INTO scheduled_unread(topic,event,stamp,seen) '
+                                'VALUES (?,?,?,0)',
+                                (root, event, time.time()),
+                            )
             if suite in (
                 'keyboard',
                 'topic-running',
@@ -1292,6 +1327,14 @@ server.run()'''
                 )
             if suite in ('topic-delete', 'internal-transcript', 'visible-unread'):
                 browser_env['CHANNELS_TEST_FIXTURE'] = directory
+            if suite == 'scheduled-context':
+                browser_env.update(
+                    CHANNELS_SCHEDULED_TOPICS=json.dumps(fixture_topics),
+                    CHANNELS_CACHE_PROFILE=str(profile),
+                    CHANNELS_CACHE_PYTHON=str(python),
+                    CHANNELS_CACHE_HERMES=str(hermes),
+                    CHANNELS_TEST_FIXTURE=directory,
+                )
             if suite in ('topic-cache', 'persistent-topic-cache'):
                 browser_env.update(
                     CHANNELS_CACHE_PROFILE=str(profile),
@@ -1346,6 +1389,7 @@ def main():
             'incident-monitor',
             'settings-stability',
             'queued-follow-ups',
+            'scheduled-context',
         )
         or not (previous_app / 'src/push-worker.js').is_file()
     ):
