@@ -196,7 +196,8 @@ const topicSettings = $('#topic-settings'),
 const pin = $('#topic-pin'),
   review = $('#review-draft'),
   recoverDraft = $('#recover-draft'),
-  dismissSteer = $('#dismiss-steer');
+  dismissSteer = $('#dismiss-steer'),
+  copyDelivery = $('#copy-delivery');
 const effortLabels = {
   none: 'Off',
   low: 'Low',
@@ -576,6 +577,7 @@ function failDelivery(entry) {
   entry.state = 'failed';
   if (
     !drafts.has(entry.id) &&
+    !entry.textUnavailable &&
     !(current?.id === entry.id && (pickerOwner || photoConversion))
   )
     restoreSubmittedDraft(entry);
@@ -1000,19 +1002,20 @@ function saveTabDrafts(leaving = false) {
       time,
       draftFlags(composition)
     ];
-    const metadata = JSON.stringify([...fields, null]);
-    records.push({entry, metadata});
-    remaining -= metadata.length + 1;
+    const prefix = JSON.stringify(fields).slice(0, -1);
+    const suffix = entry.origin ? `,"${entry.origin}"]` : ']';
+    records.push({entry, prefix, suffix});
+    remaining -= prefix.length + suffix.length + 6; // comma, null, separator
   }
-  const deliveries = records.map(({entry, metadata}) => {
+  const deliveries = records.map(({entry, prefix, suffix}) => {
     const value = entry.textUnavailable ? null : entry.composition.value;
     const body = JSON.stringify(value);
     entry.localOnly = Boolean(
       value && (value.length > tabDraftTextLimit || body.length - 4 > remaining)
     );
-    if (entry.localOnly) return metadata;
+    if (entry.localOnly) return `${prefix},null${suffix}`;
     remaining -= body.length - 4;
-    return `${metadata.slice(0, -5)}${body}]`;
+    return `${prefix},${body}${suffix}`;
   });
   // ponytail: keep the newest bounded drafts; oversized text stays in memory.
   const active = [...drafts];
@@ -1114,8 +1117,17 @@ function loadTabDrafts() {
     }
     for (const entry of state[2] ?? []) {
       if (!Array.isArray(entry)) continue;
-      const [id, fence, submissionId, kind, admission, time, flags, value] =
-        entry;
+      const [
+        id,
+        fence,
+        submissionId,
+        kind,
+        admission,
+        time,
+        flags,
+        value,
+        origin
+      ] = entry;
       const queue = typeof kind === 'string' && kind.startsWith('queue:');
       const status = queue ? kind.slice(6) : kind;
       const steer = !queue && status === 'steer';
@@ -1143,6 +1155,7 @@ function loadTabDrafts() {
         fence,
         submissionId,
         admission,
+        origin: submissionPattern.test(origin ?? '') ? origin : undefined,
         time,
         composition,
         steer,
@@ -2096,6 +2109,9 @@ function controls() {
     busy ||
     delivery.fence !== fence ||
     !delivery.reviewed;
+  if (copyDelivery)
+    copyDelivery.hidden =
+      inVoice || $('#dismiss-delivery').hidden || !delivery?.composition.value;
   if (topic?.restoreDraftView === true && !draft.disabled && !inVoice) {
     // Let the browser settle the new route and composer layout before restoring.
     const frame = requestAnimationFrame(() => {
@@ -4790,20 +4806,35 @@ function reconcileDelivery(owner, target) {
         delivery.fence,
         delivery.submissionId,
         delivery.admission,
+        delivery.state === 'attempted' ? delivery.origin : undefined,
         check.signal
       )
       .then(receipt => {
-        if (!scoped()) return;
+        if (check.signal.aborted || !scoped()) return;
         const reviewed = delivery.reviewing;
         delivery.receiptChecked = true;
         delete delivery.reviewing;
-        if (receipt) {
+        if (
+          receipt?.notSubmitted &&
+          delivery.state === 'attempted' &&
+          !delivery.admission
+        ) {
+          failDelivery(delivery);
+          notices.set(operationKey(id), 'Not sent. Your draft is intact.');
+          renderTopicMessages(target, false);
+          return;
+        }
+        if (
+          receipt &&
+          ['queued', 'started', 'terminal'].includes(receipt.status)
+        ) {
           delivery.state = 'accepted';
           delivery.admission = receipt.admission_id;
           const exact = receipt.result?.persisted_turn;
           const user = exact?.user_row_id;
           if (
             receipt.status === 'terminal' &&
+            receipt.outcome === 'completed' &&
             Number.isSafeInteger(user) &&
             receipt.result?.session_id === delivery.fence &&
             user > 0 &&
@@ -4815,12 +4846,14 @@ function reconcileDelivery(owner, target) {
             delivery.savedRow = user;
           saveTabDrafts();
         }
-        delivery.reviewed =
-          reviewed && (!receipt || receipt.status === 'terminal');
+        delivery.reviewed = Boolean(
+          reviewed &&
+          (!receipt || ['terminal', 'unknown'].includes(receipt.status))
+        );
         renderTopicMessages(target, false);
       })
       .catch(() => {
-        if (scoped()) {
+        if (!check.signal.aborted && scoped()) {
           delete delivery.reviewing;
           notices.set(operationKey(id), 'Delivery check failed. Try again.');
         }
@@ -6201,10 +6234,11 @@ async function chatAction(action, voice) {
             }
             saveTabDrafts();
           },
-          onSubmit(fence, uploadedImages) {
+          onSubmit(fence, uploadedImages, origin) {
             if (deferred) delete view.cancelSend;
             if (uploadedImages) message.uploadedImages?.push(...uploadedImages);
             delivery.state = 'attempted';
+            delivery.origin = origin;
             if (voiceCall)
               voiceCall.subscription = execution(view)?.subscription;
             delivery.abortAck = () => ack.abort();
@@ -6941,6 +6975,23 @@ $('#resume-sending').onclick = () => {
   delivery.reviewed = false;
   refreshCurrent();
 };
+copyDelivery?.addEventListener('click', async () => {
+  if (!current || copyDelivery.hidden) return;
+  const view = current;
+  const delivery = marker(view.id);
+  if (!delivery?.reviewed || !delivery.composition.value) return;
+  let notice;
+  try {
+    await navigator.clipboard.writeText(delivery.composition.value);
+    notice = 'Copied. Check the conversation before sending this text again.';
+  } catch {
+    notice = 'Could not copy the message text.';
+  }
+  if (current === view && marker(view.id) === delivery) {
+    notices.set(operationKey(view.id), notice);
+    controls();
+  }
+});
 $('#dismiss-delivery').onclick = () => {
   if (!current || $('#dismiss-delivery').hidden) return;
   const delivery = marker(current.id);

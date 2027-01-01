@@ -191,6 +191,7 @@ RPC = {
         'text',
     },
     'topic.history': {'session_id'},
+    'topic.delivery-check': {'session_id', 'target', 'submission_id', 'origin'},
     'topic.read': {'session_id', 'event'},
     'topic.fresh': {'session_id', 'expected_target'},
     'topic.initialize': {'session_id', 'expected_target'},
@@ -1081,6 +1082,9 @@ class Topics:
                 topic TEXT NOT NULL, session TEXT NOT NULL, submission TEXT NOT NULL, note TEXT,
                 PRIMARY KEY(topic, session, submission)
             );
+            CREATE TABLE IF NOT EXISTS retired_delivery_origins (
+                origin TEXT PRIMARY KEY NOT NULL, retired REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS topic_instruction_submissions (
                 topic TEXT NOT NULL, session TEXT NOT NULL, submission TEXT NOT NULL,
                 body_offset INTEGER NOT NULL, wrapped_length INTEGER NOT NULL,
@@ -1137,6 +1141,8 @@ class Topics:
         self.unread_changes = set()
         self.refresh()
         self.lock = asyncio.Lock()
+        self.delivery_origin = uuid4().hex
+        self.retiring = False
         self.peers = set()
         self.reply_checks = {}  # (session, admission) -> whether the check is in flight
 
@@ -1486,6 +1492,25 @@ class Topics:
         await asyncio.gather(
             *(p.browser.send_json(frame) for p in peers), return_exceptions=True
         )
+
+    def retire_deliveries(self):
+        # Fence forwarding synchronously, before aiohttp waits for open sockets.
+        # Any submit that already reached stock had to commit its journal first.
+        self.retiring = True
+        if self.db.in_transaction:
+            return  # Don't certify retirement inside an unrelated transaction.
+        now = time.time()
+        with self.db:
+            self.db.execute(
+                'INSERT INTO retired_delivery_origins VALUES (?,?)',
+                (self.delivery_origin, now),
+            )
+            self.db.execute(
+                'DELETE FROM retired_delivery_origins WHERE retired < ? OR origin IN '
+                '(SELECT origin FROM retired_delivery_origins ORDER BY retired DESC '
+                'LIMIT -1 OFFSET 128)',
+                (now - 86400,),
+            )
 
     def close(self):
         self.db.close()
@@ -2110,6 +2135,8 @@ class ChannelSocket:
                     result = await self.add_segment(root, active)
             else:
                 if method == 'prompt.submit':
+                    if topics.retiring:
+                        raise Refusal('proxy_retiring')
                     require_idle = params.pop('require_idle', False)
                     if type(require_idle) is not bool:
                         raise Refusal('invalid_params')
@@ -2274,6 +2301,10 @@ class ChannelSocket:
                             or any(p['status'] != 'terminal' for p in state['pending'])
                         ):
                             raise Refusal('topic_busy')
+                    # A socket already preparing attachments or checking idle can
+                    # resume after shutdown began. It must not forward then.
+                    if topics.retiring:
+                        raise Refusal('proxy_retiring')
                 result = await self.call(method, params)
                 if method == 'prompt.submit':
                     with db:
@@ -2333,6 +2364,8 @@ class ChannelSocket:
         if method == 'runtime.describe':
             result = await self.call(method, params)
             self.profile = result.get('profile_id')
+            if self.profile == self.topics.profile:
+                result['wings_delivery_origin'] = self.topics.delivery_origin
             return result
         if self.profile is None:
             self.profile = (await self.call('runtime.describe', {})).get('profile_id')
@@ -2455,6 +2488,36 @@ class ChannelSocket:
             except ValueError:
                 raise Refusal('invalid_params') from None
             return {}
+        if method == 'topic.delivery-check':
+            target, submission, origin = (
+                params.get(key) for key in ('target', 'submission_id', 'origin')
+            )
+            if (
+                not isinstance(target, str)
+                or not LOCAL.fullmatch(target)
+                or not isinstance(submission, str)
+                or not re.fullmatch(SUBMISSION, submission)
+                or not isinstance(origin, str)
+                or not re.fullmatch(SUBMISSION, origin)
+            ):
+                raise Refusal('invalid_params')
+            topics = self.topics
+            async with topics.lock:
+                not_submitted = (
+                    origin != topics.delivery_origin
+                    and root in self.listed
+                    and topics.current(root) == target
+                    and topics.db.execute(
+                        'SELECT 1 FROM retired_delivery_origins WHERE origin=? AND retired>=?',
+                        (origin, time.time() - 86400),
+                    ).fetchone() is not None
+                    and topics.db.execute(
+                        'SELECT 1 FROM image_guidance_submissions '
+                        'WHERE topic=? AND session=? AND submission=?',
+                        (root, target, submission),
+                    ).fetchone() is None
+                )
+            return {'not_submitted': not_submitted}
         if method == 'topic.history':
             segments = self.topics.history(root)
             self.children.update((child, root) for child in segments if child != root)
@@ -3102,6 +3165,14 @@ def application(
 
     client = topics = notifications = monitor = None
     app.cleanup_ctx.append(clients)
+
+    async def retire_deliveries(_):
+        try:
+            topics.retire_deliveries()
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning('Could not verify Wings delivery retirement')
+
+    app.on_shutdown.append(retire_deliveries)
 
     async def serve(req):
         path = req.rel_url.raw_path
