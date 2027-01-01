@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import {
   attachmentPicker,
   button,
-  checkBlockedReturn,
   createTopic,
   draft,
   eventually,
@@ -142,7 +141,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   assert.equal(await page.locator('#composer button[type=submit]').count(), 1);
   assert.equal(
     await steer.getAttribute('title'),
-    'Steer this reply (text only)'
+    'Steer this reply (text only); hold or right-click to queue'
   );
   const ax = await page.context().newCDPSession(page);
   const {root} = await ax.send('DOM.getDocument');
@@ -156,7 +155,10 @@ await run('active-steering', async ({context, page, screenshot}) => {
     nodeId,
     fetchRelatives: false
   });
-  assert.equal(steerNode.description?.value, 'Text only.');
+  assert.match(
+    steerNode.description?.value ?? '',
+    /Text only.*Shift\+F10 for Queue/
+  );
   await ax.detach();
   assert.equal(await notice.textContent(), '');
   assert.equal(await steer.isEnabled(), false, 'Steer needs draft text');
@@ -167,21 +169,13 @@ await run('active-steering', async ({context, page, screenshot}) => {
     mimeType: 'text/plain',
     buffer: Buffer.from('fixture')
   });
-  assert.equal(
-    await steer.isEnabled(),
-    false,
-    'Steer must not send or drop attached files'
-  );
-  await checkBlockedReturn(page);
+  assert.equal(await steer.count(), 0, 'Steer cannot accept attached files');
+  assert.equal(await button(page, 'Queue').isEnabled(), true);
   await page.locator('#draft-images button').click();
   assert.equal(await steer.isEnabled(), true);
   await screenshot('steer-available');
   assert.deepEqual(submits, ['Steering tool turn']);
-  assert.equal(
-    steers.length,
-    0,
-    'Enter must not steer while attachments are selected'
-  );
+  assert.equal(steers.length, 0, 'Staging a file must not steer');
 
   for (const refusal of ['topic', 'generation']) {
     fault = refusal;
@@ -202,7 +196,8 @@ await run('active-steering', async ({context, page, screenshot}) => {
   assert.deepEqual(replies, ['stale_topic', 'stale_generation']);
   await screenshot('steer-refused');
   fault = undefined;
-  await message.press('Enter');
+  if (phone) await steer.tap();
+  else await message.press('Enter');
   const guidance = user.getByText('Change the tool turn answer', {exact: true});
   await guidance.waitFor();
   assert.equal(await message.inputValue(), '');

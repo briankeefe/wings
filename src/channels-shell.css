@@ -326,8 +326,9 @@
   }
 }
 #send:not([data-action='steer']) .steer-arrow,
-#send[data-action='steer'] .send-arrow,
-#send[data-sending] :is(.send-arrow, .steer-arrow),
+#send:not([data-action='queue']) .queue-icon,
+#send:is([data-action='steer'], [data-action='queue']) .send-arrow,
+#send[data-sending] :is(.send-arrow, .steer-arrow, .queue-icon),
 #send:not([data-sending]) .send-spinner {
   display: none;
 }
@@ -417,6 +418,13 @@
   background: var(--panel);
   color: var(--text);
   box-shadow: 0 8px 24px #0005;
+}
+#queue-options {
+  transform: translate(-100%, -100%);
+}
+#send[data-action='steer'] {
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 :is(.message-actions-popup, .message-actions-inline) button {
   display: flex;

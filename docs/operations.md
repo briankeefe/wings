@@ -334,13 +334,14 @@ text and submit explicitly. A connection is required for delivery.
 
 ### Delivery recovery
 
-The same tab retains up to 12 deliberate Sends for up to 24 hours, in the same
-128 KiB budget as drafts. The outbox keeps submission and admission IDs, the
-exact topic binding, and bounded operator text. It stores neither credentials
-nor attachment bytes, filenames, or quote text. If the caption or attachment
-cannot be recovered after reload, Wings says so. In-memory recovery still
-works if storage is unavailable. Leaving a topic cancels a deferred Send that
-is still waiting for authorization, not one already uploading or submitted.
+The same tab retains up to 12 deliberate Sends and Queue submissions for up to
+24 hours, in the same 128 KiB budget as drafts. The outbox keeps submission
+and admission IDs, the exact topic binding, and bounded operator text. It
+stores neither credentials nor attachment bytes, filenames, or quote text.
+If the caption or attachment cannot be recovered after reload, Wings says so.
+In-memory recovery still works if storage is unavailable. Leaving a topic
+cancels a deferred Send that is still waiting for authorization, not one
+already uploading or submitted.
 
 Reconnect and **Check delivery** only read the authorized binding, transcript,
 and applicable receipt. A lost admission acknowledgement does not mean the
@@ -358,6 +359,11 @@ records; browsers that deny storage access can only clear the in-memory copy.
 Wings checks the idle state and topic binding under the registry lock
 before each guarded Send. This serializes Wings clients. Stock Hermes can
 still queue a prompt if a non-Wings writer races the check and stock admission.
+
+Explicit Queue uses the same authenticated current binding without the idle
+guard. Stock owns the FIFO; Wings only tracks local delivery evidence. A
+confirmed queued message runs even when the tab closes. Reconnect never
+drains or replays queued messages. Voice retains the idle guard.
 
 ### Session rotation and media
 

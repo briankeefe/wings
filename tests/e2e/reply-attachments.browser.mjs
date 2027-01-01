@@ -61,12 +61,13 @@ await run('reply-attachments', async ({context, page, screenshot}) => {
     await status(page, 'Ready');
     return answer;
   };
+  const lastUserText = page
+    .getByRole('article', {name: 'User', exact: true})
+    .last()
+    .locator(':scope > p:not(.file-note)');
 
   await send('Hello from the fixture', 'Hello! How can I help?');
-  assert.equal(
-    await page.getByRole('article', {name: 'User'}).last().innerText(),
-    'Hello from the fixture'
-  );
+  assert.equal(await lastUserText.innerText(), 'Hello from the fixture');
   assert.ok(firstSubmit && firstReceipt, 'Missing the original admission');
   // A lost response can be retried on a newly authenticated socket after the
   // first turn has already written its note to replay.
@@ -141,10 +142,7 @@ await run('reply-attachments', async ({context, page, screenshot}) => {
     'Show the full-resolution PNG',
     'Full-resolution PNG.'
   );
-  assert.equal(
-    await page.getByRole('article', {name: 'User'}).last().innerText(),
-    'Show the full-resolution PNG'
-  );
+  assert.equal(await lastUserText.innerText(), 'Show the full-resolution PNG');
 
   // A separate signed-in sender introduces a real stock reply and receipt
   // while this Chat remains mounted with its hydrated image.
@@ -214,10 +212,7 @@ await run('reply-attachments', async ({context, page, screenshot}) => {
   }
   const jpeg = await send('Show the reply JPEGs', 'Full-resolution JPEGs.');
   const product = await send('Show me the product photo', 'Product photo.');
-  assert.equal(
-    await page.getByRole('article', {name: 'User'}).last().innerText(),
-    'Show me the product photo'
-  );
+  assert.equal(await lastUserText.innerText(), 'Show me the product photo');
   const other = await send('Show the other attachments', 'Other attachments.');
   const view = (reply, name) => reply.getByRole('img', {name, exact: true});
   const decoded = image =>
