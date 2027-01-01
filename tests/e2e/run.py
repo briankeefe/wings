@@ -193,7 +193,10 @@ for path, colors in zip(sys.argv[1:], (
                     self.send_response(204)
                     self.end_headers()
                     return
-                if suite not in ('model-families', 'scheduled-context') or self.path != '/model-requests':
+                if (
+                    suite not in ('model-families', 'scheduled-context')
+                    or self.path != '/model-requests'
+                ):
                     self.send_error(404)
                     return
                 body = json.dumps(model_requests).encode()
@@ -898,13 +901,13 @@ server.run()'''
                 check=True,
             )
         if suite == 'scheduled-context':
-            fixture_seed = [
-                python, '-B', str(HERE / 'scheduled-context.seed.py'),
-            ]
-            fixture_env = {**stock_env, 'PYTHONPATH': str(hermes)}
-            fixture_topics = json.loads(subprocess.check_output(
-                fixture_seed, cwd=hermes, env=fixture_env,
-            ))
+            fixture_topics = json.loads(
+                subprocess.check_output(
+                    [python, '-B', str(HERE / 'scheduled-context.seed.py')],
+                    cwd=hermes,
+                    env={**stock_env, 'PYTHONPATH': str(hermes)},
+                )
+            )
         if suite in ('topic-cache', 'persistent-topic-cache'):
             session_id = 'local-' + '9' * 64
             cache_env = {**stock_env, 'PYTHONPATH': str(hermes)}
@@ -1242,18 +1245,24 @@ server.run()'''
                             )
             if suite == 'scheduled-context':
                 with sqlite3.connect(home / 'topics.sqlite') as registry:
-                    for topic in fixture_topics:
-                        root, title, target = topic['root'], topic['title'], topic['target']
+                    # Keep the ordinary topic in the initial warming window.
+                    for topic in reversed(fixture_topics):
+                        root = topic['root']
+                        target = topic['target']
                         registry.execute(
                             'INSERT INTO topics(id,title,name_source,recent,empty_target) '
                             "VALUES (?,?,'custom',?,?)",
-                            (root, title, time.time(), 'empty-' + root[6:]),
+                            (root, topic['title'], time.time(), 'empty-' + root[6:]),
                         )
-                        registry.execute('INSERT INTO segments VALUES (?,?,?)', (root, target, time.time()))
-                        if topic.get('cron'):
+                        registry.execute(
+                            'INSERT INTO segments VALUES (?,?,?)',
+                            (root, target, time.time()),
+                        )
+                        if event := topic.get('unread'):
                             registry.execute(
-                                'INSERT INTO scheduled_unread(topic,event,stamp,seen) VALUES (?,?,?,0)',
-                                (root, topic['cron'][0], time.time()),
+                                'INSERT INTO scheduled_unread(topic,event,stamp,seen) '
+                                'VALUES (?,?,?,0)',
+                                (root, event, time.time()),
                             )
             if suite in (
                 'keyboard',

@@ -257,7 +257,12 @@ function diskActivity(row, before) {
 
 function diskEntry(id, {target, segments, parts, preview}) {
   const entry = {
-    id, target, segments, parts: [], preview: [], scheduledContextChecked: true
+    id,
+    target,
+    segments,
+    parts: [],
+    preview: [],
+    scheduledContextChecked: true
   };
   let size = serializedBytes(entry);
   let activitySize = 0;

@@ -97,7 +97,10 @@ await run('offline-reading', async ({context, page}) => {
   for (const number of [2, 1]) {
     await page.goto(bookmark(number));
     await status(page, 'Ready');
-    await page.locator('#thread').getByText(`Fixture answer ${number}`, {exact: true}).waitFor();
+    await page
+      .locator('#thread')
+      .getByText(`Fixture answer ${number}`, {exact: true})
+      .waitFor();
   }
   await eventually(async () => {
     const {entries = []} = (await recent()) ?? {};

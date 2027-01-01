@@ -181,16 +181,22 @@ function savedUserInputs(messages) {
   const byUid = new Map();
   const merged = [];
   for (const row of messages) {
-    if (row?.role !== 'user' || row._db_persisted !== true || !rowId(row.row_id))
+    if (
+      row?.role !== 'user' ||
+      row._db_persisted !== true ||
+      !rowId(row.row_id)
+    )
       continue;
     if (row.display_kind === 'auto_continue') recovery.add(row.row_id);
     const uid = row.message_uid;
     if (!ADMISSION_ID.test(uid ?? '')) continue;
     seen.add(row.row_id);
     const submission = row.display_metadata?.submission_id;
-    const cron = isCronNote(row) &&
+    const cron =
+      isCronNote(row) &&
       ADMISSION_ID.test(row.display_metadata.completion_admission ?? '');
-    const typed = !row.display_kind &&
+    const typed =
+      !row.display_kind &&
       ADMISSION_ID.test(row.message_id ?? '') &&
       ADMISSION_ID.test(submission ?? '');
     if (cron || typed) byUid.set(uid, byUid.has(uid) ? null : row);
@@ -229,7 +235,12 @@ function savedUserInputs(messages) {
       submission: typed.display_metadata.submission_id
     });
   }
-  return {seen, recovery, merged: new Set(merged.map(row => row.row_id)), carriers};
+  return {
+    seen,
+    recovery,
+    merged: new Set(merged.map(row => row.row_id)),
+    carriers
+  };
 }
 
 function cronTimestamp({timestamp}) {
@@ -1695,12 +1706,13 @@ export class HermesClient {
     return {
       ...latest,
       messages,
-      history: cache && !reads.some(read => read.unproven) && {
-        target,
-        segments,
-        parts,
-        preview: historyPreview(messages)
-      }
+      history: cache &&
+        !reads.some(read => read.unproven) && {
+          target,
+          segments,
+          parts,
+          preview: historyPreview(messages)
+        }
     };
   }
 
@@ -1809,23 +1821,42 @@ export class HermesClient {
     let inputs = topic.inputs ?? mount?.inputs;
     const needsProof = row =>
       row.row_kind === 'message' &&
-      (possibleCronCarrier(row) || row.display_kind === 'auto_continue') &&
-      !inputs?.seen.has(row.row_id);
-    const missingProof = () =>
-      pages.some(page => page !== history?.prefix && page.some(needsProof));
-    if (
-      current && mount?.link === link && mount.stockSubscription && missingProof()
-    ) {
-      // Poll an existing foreground subscription, never attach from warming.
-      const snapshot = await this.#call(link, 'session.resume', {session_id}, signal);
-      signal?.throwIfAborted();
-      if (
-        snapshot.session_id !== session_id ||
-        snapshot.subscription_id !== mount.stockSubscription ||
-        topic.mount !== mount
-      )
-        throw new Error('Hermes changed the transcript subscription.');
-      inputs = mount.inputs = savedUserInputs(snapshot.messages);
+      !inputs?.seen.has(row.row_id) &&
+      (row.display_kind === 'auto_continue' ||
+        // A whole message without the separator cannot be a carrier.
+        // This only gates reads and caching; hiding still requires stock UIDs.
+        (possibleCronCarrier(row) &&
+          (row.truncated ||
+            (typeof row.text === 'string' && row.text.includes('\n\n')))));
+    const candidates = pages.filter(page => page !== history?.prefix);
+    if (current && mount?.link === link && mount.stockSubscription) {
+      const unchecked = [];
+      for (const page of candidates)
+        for (const row of page)
+          if (needsProof(row) && !mount.unavailableInputs?.has(row.row_id))
+            unchecked.push(row.row_id);
+      if (unchecked.length) {
+        // Poll an existing foreground subscription, never attach from warming.
+        const snapshot = await this.#call(
+          link,
+          'session.resume',
+          {session_id},
+          signal
+        );
+        signal?.throwIfAborted();
+        if (
+          snapshot.session_id !== session_id ||
+          snapshot.subscription_id !== mount.stockSubscription ||
+          topic.mount !== mount
+        )
+          throw new Error('Hermes changed the transcript subscription.');
+        inputs = mount.inputs = savedUserInputs(snapshot.messages);
+        // Older archived rows can fall outside the stock resume budget.
+        // An attempted lookup is not proof and expires with the mount.
+        for (const id of unchecked)
+          if (!inputs.seen.has(id))
+            (mount.unavailableInputs ??= new Set()).add(id);
+      }
     }
     const hidden = new Set();
     if (inputs?.carriers.size) {
@@ -1838,7 +1869,8 @@ export class HermesClient {
         if (
           byRow.has(id) &&
           possibleCronCarrier(byRow.get(id)) &&
-          byRow.get(proof.typed)?.display_metadata?.submission_id === proof.submission &&
+          byRow.get(proof.typed)?.display_metadata?.submission_id ===
+            proof.submission &&
           proof.cron.every(id => byRow.has(id) && isCronNote(byRow.get(id)))
         )
           hidden.add(id);
@@ -1847,9 +1879,11 @@ export class HermesClient {
     // Without decisive evidence, leave the transcript as supplied. Do not let
     // an unresolved carrier (or an uninspected row) enter a reusable preview.
     const unproven =
-      missingProof() ||
+      candidates.some(page => page.some(needsProof)) ||
       pages.some(page =>
-        page.some(row => inputs?.merged.has(row.row_id) && !hidden.has(row.row_id))
+        page.some(
+          row => inputs?.merged.has(row.row_id) && !hidden.has(row.row_id)
+        )
       );
     const rows = new Map();
     const messages = [];
