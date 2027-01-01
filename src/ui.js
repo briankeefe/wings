@@ -196,7 +196,8 @@ const topicSettings = $('#topic-settings'),
 const pin = $('#topic-pin'),
   review = $('#review-draft'),
   recoverDraft = $('#recover-draft'),
-  dismissSteer = $('#dismiss-steer');
+  dismissSteer = $('#dismiss-steer'),
+  copyDelivery = $('#copy-delivery');
 const effortLabels = {
   none: 'Off',
   low: 'Low',
@@ -576,6 +577,7 @@ function failDelivery(entry) {
   entry.state = 'failed';
   if (
     !drafts.has(entry.id) &&
+    !entry.textUnavailable &&
     !(current?.id === entry.id && (pickerOwner || photoConversion))
   )
     restoreSubmittedDraft(entry);
@@ -1000,19 +1002,20 @@ function saveTabDrafts(leaving = false) {
       time,
       draftFlags(composition)
     ];
-    const metadata = JSON.stringify([...fields, null]);
-    records.push({entry, metadata});
-    remaining -= metadata.length + 1;
+    const prefix = JSON.stringify(fields).slice(0, -1);
+    const suffix = entry.origin ? `,"${entry.origin}"]` : ']';
+    records.push({entry, prefix, suffix});
+    remaining -= prefix.length + suffix.length + 6; // comma, null, separator
   }
-  const deliveries = records.map(({entry, metadata}) => {
+  const deliveries = records.map(({entry, prefix, suffix}) => {
     const value = entry.textUnavailable ? null : entry.composition.value;
     const body = JSON.stringify(value);
     entry.localOnly = Boolean(
       value && (value.length > tabDraftTextLimit || body.length - 4 > remaining)
     );
-    if (entry.localOnly) return metadata;
+    if (entry.localOnly) return `${prefix},null${suffix}`;
     remaining -= body.length - 4;
-    return `${metadata.slice(0, -5)}${body}]`;
+    return `${prefix},${body}${suffix}`;
   });
   // ponytail: keep the newest bounded drafts; oversized text stays in memory.
   const active = [...drafts];
@@ -1114,8 +1117,17 @@ function loadTabDrafts() {
     }
     for (const entry of state[2] ?? []) {
       if (!Array.isArray(entry)) continue;
-      const [id, fence, submissionId, kind, admission, time, flags, value] =
-        entry;
+      const [
+        id,
+        fence,
+        submissionId,
+        kind,
+        admission,
+        time,
+        flags,
+        value,
+        origin
+      ] = entry;
       const queue = typeof kind === 'string' && kind.startsWith('queue:');
       const status = queue ? kind.slice(6) : kind;
       const steer = !queue && status === 'steer';
@@ -1143,6 +1155,7 @@ function loadTabDrafts() {
         fence,
         submissionId,
         admission,
+        origin: submissionPattern.test(origin ?? '') ? origin : undefined,
         time,
         composition,
         steer,
@@ -1164,7 +1177,7 @@ function loadTabDrafts() {
         !drafts.has(id)
       ) {
         restoreSubmittedDraft(delivery);
-        notices.set(operationKey(id), 'Not sent. Your draft is intact.');
+        notices.set(operationKey(id), 'Not sent.');
       }
     }
     saveTabDrafts();
@@ -1650,11 +1663,25 @@ function controls() {
     stopRequested.delete(key);
   const delivery = topic && marker(topic.id);
   const admitted = delivery?.state === 'accepted';
-  const awaitingHistory = admitted && delivery.checks < historyChecks.length;
+  const awaitingHistory =
+    admitted &&
+    !delivery.receiptChecked &&
+    delivery.checks < historyChecks.length;
+  const deliveryHere =
+    ready &&
+    !op &&
+    delivery &&
+    delivery.state !== 'prepared' &&
+    delivery.fence === topic.topic.historyTarget;
+  const checkingDelivery =
+    deliveryHere &&
+    !busy &&
+    (topic.deliveryCheck ||
+      (!topic.readFailed &&
+        (!delivery.receiptChecked || delivery.reviewing === topic)));
   const starting = phase === 'connecting';
   const pendingStop = stopRequested.has(key);
-  const unresolved =
-    delivery && op !== 'send' && !awaitingHistory && (!delivery.queue || !busy);
+  const unresolved = deliveryHere && !busy && !checkingDelivery;
   const composition = topic && drafts.get(topic.id);
   const cannotSteer =
     composition?.reply || composition?.sendOnly || composition?.images.length;
@@ -1962,7 +1989,9 @@ function controls() {
                       : 'Loading thread…'
                     : awaitingHistory
                       ? 'Waiting for history…'
-                      : 'Ready';
+                      : checkingDelivery
+                        ? 'Checking delivery…'
+                        : 'Ready';
   text(
     $('#chat-status'),
     ready && photoConversion ? 'Preparing photos…' : label
@@ -1976,7 +2005,7 @@ function controls() {
       : [
           queued && `${queued} queued`,
           pendingQueue && 'Queueing…',
-          unconfirmedQueue && busy && 'Queue delivery wasn’t confirmed.'
+          unconfirmedQueue && busy && 'Waiting to check queue delivery…'
         ]
           .filter(Boolean)
           .join(' · ')
@@ -2006,7 +2035,7 @@ function controls() {
       ? 'Hermes accepted the message, but it isn’t in history yet.'
       : 'Delivery wasn’t confirmed.'
     : '';
-  const deliveryCopy = delivery?.queue && !unresolved ? undefined : delivery;
+  const deliveryCopy = unresolved ? delivery : undefined;
   const earlierDraft = topic && recoverableDraft(topic.id);
   const uncertainSteer =
     earlierDraft?.steer && earlierDraft.state === 'unconfirmed';
@@ -2019,6 +2048,11 @@ function controls() {
           : key && notices.get(key)),
       topic?.messageUnavailable && 'That message is no longer available.',
       deliveryNotice,
+      unresolved &&
+        !topic.readFailed &&
+        delivery.checkFailed &&
+        'Could not check delivery. Try again.',
+      unresolved && delivery.copyNotice,
       unresolved &&
         (delivery.reviewed
           ? 'Dismissing removes this local copy, including any attachments. Nothing will be resent.'
@@ -2037,6 +2071,9 @@ function controls() {
         (uncertainSteer
           ? 'Guidance text wasn’t saved.'
           : 'An earlier message was not sent. Its text wasn’t saved on this device.'),
+      !uncertainSteer &&
+        earlierDraft?.composition.omitted &&
+        `${omittedDraftParts[earlierDraft.composition.omitted]} not restored.`,
       earlierDraft?.localOnly &&
         'This text can only be recovered in this open tab.',
       earlierDraft &&
@@ -2045,7 +2082,6 @@ function controls() {
       composition
         ? 'Send or clear the current draft to recover the earlier text.'
         : '',
-      delivery?.reviewing && 'Checking delivery…',
       outbox.size >= outboxLimit &&
         'Wait for an earlier message or check delivery before sending more.',
       reply && busy && !op && !queueing
@@ -2084,18 +2120,11 @@ function controls() {
         : 'Recover unsent draft'
   );
   recoverDraft.ariaLabel = uncertainSteer ? 'Recover unconfirmed guidance' : null;
-  $('#resume-sending').hidden =
-    !ready ||
-    !unresolved ||
-    busy ||
-    delivery.fence !== fence ||
-    Boolean(delivery.reviewing);
-  $('#dismiss-delivery').hidden =
-    !confirmed ||
-    !unresolved ||
-    busy ||
-    delivery.fence !== fence ||
-    !delivery.reviewed;
+  $('#resume-sending').hidden = !unresolved;
+  $('#dismiss-delivery').hidden = !unresolved || !delivery.reviewed;
+  if (copyDelivery)
+    copyDelivery.hidden =
+      inVoice || $('#dismiss-delivery').hidden || !delivery?.composition.value;
   if (topic?.restoreDraftView === true && !draft.disabled && !inVoice) {
     // Let the browser settle the new route and composer layout before restoring.
     const frame = requestAnimationFrame(() => {
@@ -3142,6 +3171,9 @@ function showRoute(
   current?.finishSendCheck?.();
   clearTimeout(current?.historyCheck);
   current?.deliveryCheck?.abort();
+  const previousDelivery = current && marker(previous);
+  if (current && previousDelivery?.reviewing === current)
+    delete previousDelivery.reviewing;
   current?.cancelSend?.();
   finishForegroundUnread(current);
   current = topic
@@ -4351,9 +4383,16 @@ async function readCurrent(owner) {
       invalidateTopicHistory(target);
     target.fresh = false;
     target.readFailed = !target.dirty;
-    if (target.readFailed) finishForegroundUnread(target);
-    if (target.readFailed) delete target.recentJump;
-    if (target.readFailed && target.snapshot) target.snapshot.running = false;
+    if (target.readFailed) {
+      finishForegroundUnread(target);
+      clearTimeout(target.historyCheck);
+      target.historyCheck = undefined;
+      const delivery = marker(target.id);
+      if (delivery && delivery.state !== 'prepared')
+        deliveryCheckFailed(delivery, target);
+      delete target.recentJump;
+      if (target.snapshot) target.snapshot.running = false;
+    }
   } finally {
     if (owner.reading === read) {
       owner.reading = undefined;
@@ -4755,6 +4794,14 @@ function reconcileSavedRows(id, fence, rows) {
   return removed;
 }
 
+function deliveryCheckFailed(delivery, target) {
+  delivery.receiptChecked = delivery.checkFailed = true;
+  if (delivery.reviewing === target) {
+    delete delivery.reviewing;
+    delivery.reviewed = true; // The explicit check failed; only local actions are safe.
+  }
+}
+
 function reconcileDelivery(owner, target) {
   const {id, snapshot} = target;
   reconcileSavedRows(id, snapshot.fence, snapshot.messages);
@@ -4775,14 +4822,18 @@ function reconcileDelivery(owner, target) {
     current === target &&
     marker(id) === delivery &&
     composerFence(target) === delivery.fence;
-  if (delivery.checks < historyChecks.length) {
+  if (
+    delivery.reviewing !== target &&
+    !delivery.receiptChecked &&
+    delivery.checks < historyChecks.length
+  ) {
     target.historyCheck = setTimeout(() => {
       target.historyCheck = undefined;
       if (!scoped() || !target.fresh) return;
       delivery.checks++;
       refreshCurrent();
     }, historyChecks[delivery.checks]);
-  } else if (delivery.reviewing || !delivery.receiptChecked) {
+  } else if (delivery.reviewing === target || !delivery.receiptChecked) {
     const check = (target.deliveryCheck = new AbortController());
     void owner.client
       .deliveryReceipt(
@@ -4790,20 +4841,36 @@ function reconcileDelivery(owner, target) {
         delivery.fence,
         delivery.submissionId,
         delivery.admission,
-        check.signal
+        delivery.state === 'attempted' ? delivery.origin : undefined,
+        AbortSignal.any([check.signal, AbortSignal.timeout(10_000)])
       )
       .then(receipt => {
-        if (!scoped()) return;
-        const reviewed = delivery.reviewing;
+        if (check.signal.aborted || !scoped()) return;
+        const reviewed = delivery.reviewing === target;
         delivery.receiptChecked = true;
-        delete delivery.reviewing;
-        if (receipt) {
+        delete delivery.checkFailed;
+        if (reviewed) delete delivery.reviewing;
+        if (
+          receipt?.notSubmitted &&
+          delivery.state === 'attempted' &&
+          !delivery.admission
+        ) {
+          failDelivery(delivery);
+          notices.set(operationKey(id), 'Not sent.');
+          renderTopicMessages(target, false);
+          return;
+        }
+        if (
+          receipt &&
+          ['queued', 'started', 'terminal'].includes(receipt.status)
+        ) {
           delivery.state = 'accepted';
           delivery.admission = receipt.admission_id;
           const exact = receipt.result?.persisted_turn;
           const user = exact?.user_row_id;
           if (
             receipt.status === 'terminal' &&
+            receipt.outcome === 'completed' &&
             Number.isSafeInteger(user) &&
             receipt.result?.session_id === delivery.fence &&
             user > 0 &&
@@ -4815,18 +4882,18 @@ function reconcileDelivery(owner, target) {
             delivery.savedRow = user;
           saveTabDrafts();
         }
-        delivery.reviewed =
-          reviewed && (!receipt || receipt.status === 'terminal');
+        delivery.reviewed = Boolean(
+          reviewed &&
+          (!receipt || ['terminal', 'unknown'].includes(receipt.status))
+        );
         renderTopicMessages(target, false);
       })
       .catch(() => {
-        if (scoped()) {
-          delete delivery.reviewing;
-          notices.set(operationKey(id), 'Delivery check failed. Try again.');
-        }
+        if (!check.signal.aborted && scoped())
+          deliveryCheckFailed(delivery, target);
       })
       .finally(() => {
-        delete delivery.reviewing;
+        if (delivery.reviewing === target) delete delivery.reviewing;
         if (target.deliveryCheck === check) delete target.deliveryCheck;
         if (current === target) controls();
       });
@@ -5120,6 +5187,9 @@ async function connect(manual = false) {
     for (const entry of outbox.values()) {
       entry.checks = 0;
       entry.receiptChecked = entry.reviewed = false;
+      delete entry.checkFailed;
+      delete entry.copyNotice;
+      delete entry.reviewing;
     }
     topicsNote = '';
     owner.topicJobsVerified = true;
@@ -6201,10 +6271,11 @@ async function chatAction(action, voice) {
             }
             saveTabDrafts();
           },
-          onSubmit(fence, uploadedImages) {
+          onSubmit(fence, uploadedImages, origin) {
             if (deferred) delete view.cancelSend;
             if (uploadedImages) message.uploadedImages?.push(...uploadedImages);
             delivery.state = 'attempted';
+            delivery.origin = origin;
             if (voiceCall)
               voiceCall.subscription = execution(view)?.subscription;
             delivery.abortAck = () => ack.abort();
@@ -6937,10 +7008,29 @@ $('#resume-sending').onclick = () => {
   if (!current || $('#resume-sending').hidden) return;
   const delivery = marker(current.id);
   if (!delivery) return;
-  delivery.reviewing = true;
+  delivery.reviewing = current;
+  delete delivery.checkFailed;
+  delete delivery.copyNotice;
   delivery.reviewed = false;
   refreshCurrent();
 };
+copyDelivery?.addEventListener('click', async () => {
+  if (!current || copyDelivery.hidden) return;
+  const view = current;
+  const delivery = marker(view.id);
+  if (!delivery?.reviewed || !delivery.composition.value) return;
+  let notice;
+  try {
+    await navigator.clipboard.writeText(delivery.composition.value);
+    notice = 'Copied. Check the conversation before sending this text again.';
+  } catch {
+    notice = 'Could not copy the message text.';
+  }
+  if (current === view && marker(view.id) === delivery) {
+    delivery.copyNotice = notice;
+    controls();
+  }
+});
 $('#dismiss-delivery').onclick = () => {
   if (!current || $('#dismiss-delivery').hidden) return;
   const delivery = marker(current.id);

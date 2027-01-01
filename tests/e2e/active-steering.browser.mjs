@@ -620,7 +620,7 @@ await run('active-steering', async ({context, page, screenshot}) => {
   assert.equal(await dismissSend.isVisible(), false);
   const deliveryTexts = await page.evaluate(() =>
     JSON.parse(sessionStorage.getItem('channels.webapp.drafts.v1'))[2].map(
-      row => row.at(-1)
+      row => row[7]
     )
   );
   assert.deepEqual(

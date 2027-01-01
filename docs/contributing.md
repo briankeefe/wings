@@ -86,6 +86,12 @@ fixture measures time from the first delta to visible text and from the
 terminal frame to the next enabled Send, submits an explicit follow-up before
 history is released, and verifies that the saved reply reuses its mounted row.
 
+Use `--suite delivery-restart --previous-app /path/to/wings-at-72eb4d6` for
+matched phone and desktop checks. It stops and restarts Wings with SIGTERM
+around real stock admission using the same disposable Hermes and registry.
+It checks one submission, never-forwarded Send and Queue recovery, accepted
+outbox recovery, a live-socket delayed frame, and Copy for older unknowns.
+
 Use `--suite send-diagnostics` to measure controlled preparation, acknowledgement, first text and Chat rendering delays on stock Hermes on both layouts. It also checks early reply ordering, background and incomplete attempts, privacy, storage isolation and retention, and clearing saved timings.
 
 Use `--suite settings-stability` on phone and desktop for App settings. It holds real stock model and scheduled-job responses to check intermediate frames, fast and slow first opens, saved family and effort on reopen, input focus, fresh and stale refresh errors, and the disclosures. Pass `--previous-app /path/to/unchanged-wings` for matched screenshots and frame receipts.

@@ -584,7 +584,7 @@ export class HermesClient {
     };
   }
 
-  async deliveryReceipt(id, fence, submissionId, admissionId, signal) {
+  async deliveryReceipt(id, fence, submissionId, admissionId, origin, signal) {
     const link = await this.#connected();
     const {target} = await this.#binding(link, id, signal);
     if (target !== fence) return;
@@ -596,7 +596,19 @@ export class HermesClient {
           key = admission;
           break;
         }
-    if (!key || !ADMISSION_ID.test(key)) return;
+    if (!key) {
+      if (!origin || !link.deliveryOrigin || origin === link.deliveryOrigin)
+        return;
+      const result = await this.#call(
+        link,
+        'topic.delivery-check',
+        {session_id: id, target: fence, submission_id: submissionId, origin},
+        signal
+      );
+      if (result?.not_submitted === true) return {notSubmitted: true};
+      return;
+    }
+    if (!ADMISSION_ID.test(key)) return;
     try {
       const receipt = await this.#call(
         link,
@@ -699,7 +711,8 @@ export class HermesClient {
       reportIncident('socket-disconnected', 'socket', link.trace);
       throw new Error('Hermes did not negotiate the gateway protocol.');
     }
-    const {profile_id: profile} = await this.#call(link, 'runtime.describe');
+    const {profile_id: profile, wings_delivery_origin: deliveryOrigin} =
+      await this.#call(link, 'runtime.describe');
     if (typeof profile !== 'string' || !profile.startsWith('/'))
       throw new Error('Unexpected Hermes profile.');
     if (this.#profile && this.#profile !== profile)
@@ -707,6 +720,8 @@ export class HermesClient {
         reason: 'profile_changed'
       });
     this.#profile = profile;
+    if (typeof deliveryOrigin === 'string' && ADMISSION_ID.test(deliveryOrigin))
+      link.deliveryOrigin = deliveryOrigin;
     link.ready = true;
     // The UI reloads previous views on this fresh socket; each view reattaches on demand.
     for (const [id, topic] of this.#topics)
@@ -750,7 +765,7 @@ export class HermesClient {
     return link;
   }
 
-  #call(link, method, params = {}, signal, diagnostic) {
+  #call(link, method, params = {}, signal, diagnostic, onDispatch) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.#link !== link || link.socket?.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Hermes disconnected.'));
@@ -781,6 +796,7 @@ export class HermesClient {
       link.calls.set(id, {resolve, reject, cleanup, method});
       try {
         link.socket.send(JSON.stringify({jsonrpc: '2.0', id, method, params}));
+        onDispatch?.();
         if (diagnostic) {
           diagnostic.timing.mark('dispatch');
           (link.diagnosticTopics ??= new WeakSet()).add(diagnostic.topic);
@@ -892,6 +908,7 @@ export class HermesClient {
       error.notSubmitted = [
         'stale_topic',
         'topic_not_listed',
+        'proxy_retiring',
         'topic_busy',
         'invalid_images'
       ].includes(error.reason);
@@ -2180,12 +2197,8 @@ export class HermesClient {
       throw error;
     }
     const session_id = topic.target;
-    // The projected input keeps the exact stock filename from the upload receipt.
-    onSubmit(
-      fence,
-      uploads?.images?.map(upload => upload.split('/')[1])
-    );
-    let receipt;
+    let receipt,
+      dispatched = false;
     try {
       receipt = await this.#call(
         link,
@@ -2206,9 +2219,19 @@ export class HermesClient {
           ...uploads
         },
         ack,
-        timing && {topic, timing}
+        timing && {topic, timing},
+        () => {
+          dispatched = true;
+          // Journal an attempt only after the browser accepted the frame.
+          onSubmit(
+            fence,
+            uploads?.images?.map(upload => upload.split('/')[1]),
+            link.deliveryOrigin
+          );
+        }
       );
     } catch (error) {
+      if (!dispatched) error.notSubmitted = true;
       if (
         error.reason === 'topic_model_unavailable' ||
         error.reason === 'model_options_unavailable'

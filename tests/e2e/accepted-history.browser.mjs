@@ -402,7 +402,8 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     {dropAck: true}
   );
   await resume.waitFor();
-  assert.match(await notice.textContent(), /Delivery wasn’t confirmed/);
+  // An exact receipt can prove admission even though the original ACK was lost.
+  assert.match(await notice.textContent(), /Check delivery before dismissing/);
   assert.equal(await draft(page).inputValue(), '');
   assert.equal(await send.isEnabled(), false);
   const uncertainProof = await evidence(uncertain);
@@ -468,11 +469,12 @@ await run('accepted-history', async ({context, page, screenshot}) => {
     .waitFor();
   await send.click();
   await resume.waitFor();
+  assert.match(await notice.textContent(), /Delivery wasn’t confirmed/);
   assert.equal(attempts.length, 3);
   await page.reload();
   await pending.waitFor();
-  assert.match(await notice.textContent(), /Attached files were not restored/);
   await resume.waitFor();
+  assert.match(await notice.textContent(), /Attached files were not restored/);
   await resume.click();
   await dismiss.waitFor();
   assert.equal(await draft(page).inputValue(), '');

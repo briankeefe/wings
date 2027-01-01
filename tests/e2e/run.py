@@ -27,6 +27,7 @@ HERMES_REVISION = '8fc0374447313e276f6b9a2764bfc750190c966a'
 SUITES = (
     'native-timeline',
     'accepted-history',
+    'delivery-restart',
     'active-steering',
     'queued-follow-ups',
     'topic-emoji',
@@ -151,6 +152,7 @@ for path, colors in zip(sys.argv[1:], (
             'inbox',
             'settings-stability',
             'queued-follow-ups',
+            'delivery-restart',
         )
         swap_proxy = None
         rotate_fixture_account = None
@@ -183,7 +185,10 @@ for path, colors in zip(sys.argv[1:], (
                     self.send_response(204)
                     self.end_headers()
                     return
-                if restart_matched and self.path == '/wings-release/candidate':
+                if (
+                    (restart_matched or suite == 'delivery-restart')
+                    and self.path == '/wings-release/candidate'
+                ):
                     swap_proxy('candidate')
                     self.send_response(204)
                     self.end_headers()
@@ -1091,20 +1096,26 @@ server.run()'''
                     ROOT,
                 )
 
-            if restart_matched:
-                proxy = start_proxy('proxy-baseline', previous_app / 'src/proxy.py')
+            proxy = (
+                start_proxy('proxy-baseline', previous_app / 'src/proxy.py')
+                if restart_matched
+                else start_proxy('proxy', proxy_script)
+            )
+            if restart_matched or suite == 'delivery-restart':
+                restart_count = 0
 
                 def swap_proxy(_):
-                    nonlocal proxy
+                    nonlocal proxy, restart_count
                     proxy.terminate()
                     try:
-                        proxy.wait(timeout=3)
+                        proxy.wait(timeout=10 if suite == 'delivery-restart' else 3)
                     except subprocess.TimeoutExpired:
                         proxy.kill()
                         proxy.wait()
-                    proxy = start_proxy('proxy-candidate', proxy_script)
-            else:
-                proxy = start_proxy('proxy', proxy_script)
+                    restart_count += 1
+                    proxy = start_proxy(
+                        f'proxy-candidate-{restart_count}', proxy_script
+                    )
         try:
             deadline = time.monotonic() + 30
             while True:
@@ -1317,6 +1328,8 @@ server.run()'''
                 browser_env['CHANNELS_SETTINGS_MATCHED'] = str(int(restart_matched))
             if suite == 'queued-follow-ups':
                 browser_env['CHANNELS_QUEUE_MATCHED'] = str(int(restart_matched))
+            if suite == 'delivery-restart':
+                browser_env['CHANNELS_DELIVERY_MATCHED'] = str(int(restart_matched))
             if suite == 'inbox':
                 browser_env.update(
                     CHANNELS_INBOX_MATCHED=str(int(restart_matched)),
@@ -1390,6 +1403,7 @@ def main():
             'settings-stability',
             'queued-follow-ups',
             'scheduled-context',
+            'delivery-restart',
         )
         or not (previous_app / 'src/push-worker.js').is_file()
     ):

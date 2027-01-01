@@ -336,21 +336,30 @@ text and submit explicitly. A connection is required for delivery.
 
 The same tab retains up to 12 deliberate Sends and Queue submissions for up to
 24 hours, in the same 128 KiB budget as drafts. The outbox keeps submission
-and admission IDs, the exact topic binding, and bounded operator text. It
-stores neither credentials nor attachment bytes, filenames, or quote text.
+and admission IDs, the exact topic binding, the Wings instance connected when
+the browser queued the frame, if known, and bounded operator text. It stores
+neither credentials nor attachment bytes, filenames, or quote text.
 If the caption or attachment cannot be recovered after reload, Wings says so.
 In-memory recovery still works if storage is unavailable. Leaving a topic
 cancels a deferred Send that is still waiting for authorization, not one
 already uploading or submitted.
 
 Reconnect and **Check delivery** only read the authorized binding, transcript,
-and applicable receipt. A lost admission acknowledgement does not mean the
-message wasn't sent. Stock deduplicates only within the same principal,
-execution binding, request ID, and equivalent payload. Wings cannot guarantee
-the identical stock payload after a reload or a settings change, and stock
-does not expose a receipt lookup by submission ID alone. Wings never replays
-an uncertain Send or makes it an editable draft. An unresolved copy can be
-dismissed explicitly after checking, without cancelling or resending it.
+applicable receipt, and Wings' existing pre-forward journal. After a graceful
+Wings shutdown, the same registry can prove a submission never reached stock
+if the sending Wings instance is recorded as retired, the binding still
+matches, and there is no exact pre-forward journal entry. These proofs expire
+after 24 hours and do not require another request when sending. A browser that
+could not dispatch, or a check that proves the message did not reach stock,
+restores the draft without replacing a newer composition.
+
+A missing acknowledgement is not proof a message wasn't sent. Journal presence
+is not proof stock received it. Attempts from an older tab, a still-active or
+abruptly killed instance, or a registry without that retirement record remain
+unconfirmed unless stock supplies exact evidence. Wings never replays an
+uncertain Send or makes it an editable draft. After checking, **Copy unconfirmed
+text** copies only the available text; **Dismiss unconfirmed message** removes
+only the local copy. Neither cancels or resends.
 A matching committed row from authenticated completion or background
 prefetch frees the outbox slot without marking the topic read.
 Deletion, Start fresh, and account or profile invalidation purge the affected
