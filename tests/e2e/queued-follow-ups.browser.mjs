@@ -85,6 +85,11 @@ await run('queued-follow-ups', async ({context, page, screenshot}) => {
   const send = button(page, 'Send');
   const queue = button(page, 'Queue');
   const steer = button(page, 'Steer');
+  async function onlyGlyph(action, glyph) {
+    const visible = action.locator('svg path:visible');
+    assert.equal(await visible.count(), 1, `Only ${glyph} should be visible`);
+    assert.equal(await visible.and(action.locator(glyph)).isVisible(), true);
+  }
   const queueMenu = page.getByRole('group', {name: 'Send options'});
   const queueMessage = button(queueMenu, 'Queue message');
   const touch = phone ? await context.newCDPSession(page) : undefined;
@@ -166,6 +171,7 @@ await run('queued-follow-ups', async ({context, page, screenshot}) => {
   await createTopic(page, 'Survey follow-ups');
   const topic = page.url();
   await message.fill('Earlier example');
+  await onlyGlyph(send, '.send-arrow');
   await send.click();
   const original = assistant.filter({hasText: 'Verified list item'}).first();
   await original.waitFor();
@@ -202,6 +208,7 @@ await run('queued-follow-ups', async ({context, page, screenshot}) => {
   }
   assert.equal(await steer.isEnabled(), true);
   assert.equal(await queue.isVisible(), false);
+  await onlyGlyph(steer, '.steer-arrow');
   await steer.click({button: 'right'});
   await menuIsFocused();
   await screenshot('after-menu');
@@ -281,6 +288,7 @@ await run('queued-follow-ups', async ({context, page, screenshot}) => {
     true,
     'Quote and file offer Queue directly'
   );
+  await onlyGlyph(queue, '.queue-icon');
   fault = 'drop';
   if (phone) await queue.tap();
   else await message.press('Meta+Enter');
@@ -385,7 +393,13 @@ await run('queued-follow-ups', async ({context, page, screenshot}) => {
     () => starts.has(firstReceipt.admission_id),
     'Stock started the first confirmed admission'
   );
-  await user.filter({hasText: first}).waitFor({timeout: 20_000});
+  // A running admission can still be a local echo until stock saves its turn.
+  const firstMessage = user.filter({hasText: first});
+  const echo = page
+    .getByRole('article', {name: 'Unconfirmed user message', exact: true})
+    .and(page.locator(`[data-id="pending:${plain.submission_id}"]`))
+    .filter({hasText: first});
+  await firstMessage.or(echo).waitFor({timeout: 20_000});
   await page.locator('#reply-comet').waitFor();
   assert.equal(starts.has(secondReceipt.admission_id), false);
   assert.equal(await user.filter({hasText: second}).count(), 0);
@@ -431,6 +445,9 @@ await run('queued-follow-ups', async ({context, page, screenshot}) => {
       turns[1].reply < turns[2].user &&
       turns[2].user < turns[2].reply
   );
+  assert.equal(await firstMessage.count(), 1);
+  assert.equal(await firstMessage.getAttribute('data-id'), String(turns[1].user));
+  assert.equal(await echo.count(), 0);
   const attachedMessage = user.filter({hasText: second});
   assert.equal(await attachedMessage.count(), 1);
   assert.equal(

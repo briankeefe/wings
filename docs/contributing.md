@@ -166,6 +166,9 @@ a real binding refusal, lost acknowledgement, topic switching, reload, and
 generation-fenced Stop. It also checks hold, right-click, keyboard access,
 gesture cancellation and explicit queue shortcuts. Run `composer-keys` for
 physical and onscreen Enter and `active-steering` for default Steer and recovery.
+On both layouts, `queued-follow-ups` checks that only the intended glyph is
+visible for Send, Steer and direct Queue. `accepted-history` checks that only
+the spinner is visible during held Send intake.
 
 Use `--suite fast-switch-unread` to hold stock replies, switch before and after the send acknowledgement, and control when the real metadata projection is published. A verified reply seen before publication must not flash an unread badge after a follow-up or topic switch. A reply first rendered offscreen, in Search or Files, or behind a menu stays unread until revealed. Neither prefetch nor repeated projection should mark or count an event twice.
 
