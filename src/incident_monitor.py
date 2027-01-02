@@ -15,6 +15,8 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from turn_timing import write_timings
+
 ROUTE = '/api/diagnostics'
 TRACE_HEADER = 'X-Wings-Trace'
 BUILD_HEADER = 'X-Wings-Build'
@@ -66,6 +68,7 @@ class IncidentMonitor:
         self.refused = OrderedDict()
         self.rate = OrderedDict()
         self.queue = deque()
+        self.timings = deque(maxlen=256)
         self.requests = asyncio.Semaphore(8)
 
     def mac(self, domain, value):
@@ -280,12 +283,18 @@ class IncidentMonitor:
         next_cleanup = 0
         while True:
             now = time.time()
-            if self.queue or now >= next_cleanup:
-                batch = list(self.queue)
+            cleanup = now >= next_cleanup
+            if self.queue or self.timings or cleanup:
+                batch, timings = list(self.queue), list(self.timings)
                 self.queue.clear()
-                next_cleanup = now + 60
+                self.timings.clear()
+                if cleanup:
+                    next_cleanup = now + 60
                 try:
-                    await asyncio.to_thread(self.write, batch, now)
+                    if batch or cleanup:
+                        await asyncio.to_thread(self.write, batch, now)
+                    if timings or cleanup:
+                        await asyncio.to_thread(write_timings, self.db, timings, now - DAYS)
                 except (OSError, sqlite3.Error):
                     if now >= getattr(self, 'warn_after', 0):
                         self.warn_after = now + 60

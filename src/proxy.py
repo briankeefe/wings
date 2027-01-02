@@ -42,6 +42,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))  # Trusted release, including when Python runs with -I.
 from inbox_preview import excerpt as inbox_excerpt
 from incident_monitor import BUILD_HEADER, ROUTE, TRACE_HEADER, IncidentMonitor, trace_id
+from turn_timing import TurnTiming
 
 ICONS = {
     'channels-icon.svg',
@@ -1608,6 +1609,8 @@ class ChannelSocket:
         self.stock_id = None
         self.stock_step = None
         self.admissions = {}
+        self.timing = TurnTiming(self.timing_owner, monitor.timings) if context else None
+        self.submitted = None
         self.listed = set()
         self.children = {}
         self.seq = 0
@@ -1621,6 +1624,10 @@ class ChannelSocket:
         self.profile = None
         self.guided_context = None
         self.guidance_revision = 0
+
+    def timing_owner(self):
+        if self.profile == self.topics.profile:
+            return self.monitor.cached(self.monitor.sessions, self.context[0])
 
     def incident(self, source, kind, step=None):
         if not self.context or self.profile not in (None, self.topics.profile):
@@ -1640,6 +1647,8 @@ class ChannelSocket:
                 event = frame.get('params', {})
                 sid = event.get('session_id')
                 kind = event.get('type')
+                if self.timing and frame['method'] == 'event':
+                    self.timing.event(event)
                 if (
                     frame['method'] == 'event'
                     and kind == 'message.complete'
@@ -1715,6 +1724,7 @@ class ChannelSocket:
                 and frame.get('id') == self.stock_id
             ):
                 if self.stock_step == 'prompt.submit' and self.request and self.context:
+                    self.timing.receipt(frame, self.profile)
                     result = frame.get('result')
                     admission = result.get('admission_id') if isinstance(result, dict) else None
                     owner = self.monitor.cached(self.monitor.sessions, self.context[0])
@@ -1914,6 +1924,8 @@ class ChannelSocket:
         trace = self.request[1] if self.request else None
         self.stock_id = f'{trace}:{self.seq}' if trace else str(self.seq)
         self.stock_step = method if method in STOCK_STEPS else None
+        if method == 'prompt.submit' and self.submitted is not None:
+            self.timing.begin(params['session_id'], self.submitted)
         try:
             await self.stock.send_json(
                 {'jsonrpc': '2.0', 'id': self.stock_id, 'method': method, 'params': params}
@@ -1926,6 +1938,8 @@ class ChannelSocket:
             self.incident('hermes', 'stock-disconnected', self.stock_step)
             raise
         finally:
+            if method == 'prompt.submit' and self.timing:
+                self.timing.abort()
             self.stock_step = None
         if 'error' in frame:
             exc = Refusal('stock_refused')
@@ -2796,6 +2810,10 @@ class ChannelSocket:
         method = frame['method']
         if self.context and method in RPC:
             self.request = (method, trace_id(frame['id']) or str(uuid4()))
+            params = frame.get('params')
+            if (method == 'prompt.submit' and isinstance(params, dict)
+                    and 'voice_turn' not in params and 'surface' not in params):
+                self.submitted = time.monotonic()
         try:
             answer['result'] = await self.dispatch(method, frame.get('params', {}))
         except Refusal as exc:
@@ -2807,6 +2825,7 @@ class ChannelSocket:
             raise
         finally:
             self.request = None
+            self.submitted = None
         await self.browser.send_json(answer)
 
     async def read_browser(self):
@@ -2931,6 +2950,8 @@ async def bridge_socket(request, client, upstream, headers, topics, ws, protocol
             for task in pumps:
                 task.cancel()
             await asyncio.gather(*pumps, return_exceptions=True)
+            if peer.timing:
+                peer.timing.close()
             await ws.close(code=code)
         return ws
 
