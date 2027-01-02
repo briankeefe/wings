@@ -1657,6 +1657,91 @@ function showCachedHistory(view, entry) {
   renderTopicMessages(view, false);
 }
 
+let displayedQuestion;
+function showQuestion(view, fence, prompt) {
+  if (displayedQuestion === prompt) return;
+  displayedQuestion = prompt;
+  const region = $('#clarification');
+  region.replaceChildren();
+  if (!prompt) return;
+
+  const form = document.createElement('form');
+  const fields = document.createElement('fieldset');
+  const legend = document.createElement('legend');
+  legend.textContent = prompt.question;
+  fields.append(legend);
+  for (const choice of prompt.choices) {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = prompt.multi_select ? 'checkbox' : 'radio';
+    input.name = 'choice';
+    input.value = choice;
+    label.append(input, choice);
+    fields.append(label);
+  }
+  const row = document.createElement('div');
+  row.className = 'answer';
+  const text = document.createElement('input');
+  text.type = 'text';
+  text.maxLength = 16384;
+  text.placeholder = prompt.choices.length ? 'Other answer' : 'Your answer';
+  text.setAttribute('aria-label', text.placeholder);
+  const submit = document.createElement('button');
+  submit.className = 'primary';
+  submit.textContent = 'Answer';
+  submit.disabled = true;
+  const error = document.createElement('div');
+  error.setAttribute('role', 'alert');
+  row.append(text, submit);
+  fields.append(row, error);
+  form.append(fields);
+  region.append(form);
+  region.scrollTop = 0;
+
+  function answer() {
+    const values = new FormData(form).getAll('choice');
+    if (text.value.trim()) values.push(text.value.trim());
+    if (!values.length) return '';
+    return prompt.multi_select ? JSON.stringify(values) : values[0];
+  }
+  form.oninput = event => {
+    if (!prompt.multi_select) {
+      if (event.target !== text) text.value = '';
+      else if (text.value.trim()) {
+        const selected = form.querySelector(':checked');
+        if (selected) selected.checked = false;
+      }
+    }
+    const value = answer();
+    error.textContent = value.length > 16384 ? 'Shorten your answer.' : '';
+    submit.disabled = !value || value.length > 16384;
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (
+      fields.disabled ||
+      submit.disabled ||
+      displayedQuestion !== prompt ||
+      current?.id !== view.id ||
+      composerFence(current) !== fence ||
+      execution(current)?.clarification !== prompt
+    )
+      return;
+    const value = answer();
+    fields.disabled = true;
+    submit.textContent = 'Answering…';
+    try {
+      await connection.client.answer(view.id, fence, prompt, value);
+    } catch {
+      fields.disabled = false;
+      submit.textContent = 'Answer';
+      error.textContent =
+        'Couldn’t confirm your answer. Check the question and try again.';
+    }
+    controls();
+  };
+}
+
 function controls() {
   const ready = phase === 'ready';
   const topic = current;
@@ -1694,6 +1779,13 @@ function controls() {
   const cannotSteer =
     composition?.reply || composition?.sendOnly || composition?.images.length;
   const fence = composerFence(topic);
+  showQuestion(
+    topic,
+    fence,
+    !pendingStop && op !== 'stop' && fence === topic?.topic.historyTarget
+      ? active?.clarification
+      : undefined
+  );
   const staleDraft = composition && fence && composition.fence !== fence;
   const omitted = composition?.omitted;
   const action =

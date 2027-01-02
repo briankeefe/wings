@@ -178,6 +178,14 @@ RPC = {
         'voice_context',
     },
     'prompt.receipt': {'session_id', 'admission_id', 'include_result'},
+    'clarify.respond': {
+        'topic_id',
+        'expected_target',
+        'session_id',
+        'execution_generation',
+        'prompt_id',
+        'answer',
+    },
     'session.interrupt': {
         'topic_id',
         'expected_target',
@@ -198,7 +206,9 @@ RPC = {
     'topic.initialize': {'session_id', 'expected_target'},
     'topic.metadata': {'session_id', 'expected_target', 'operation', 'payload'},
 }
-ACTIVE_BINDING_WRITES = {'prompt.submit', 'session.interrupt', 'session.steer'}
+ACTIVE_BINDING_WRITES = {
+    'prompt.submit', 'session.interrupt', 'session.steer', 'clarify.respond'
+}
 STOCK_STEPS = {
     *RPC, 'model.options', 'session.active_list', 'session.info', 'session.stats',
     'session.create', 'subagent.roster', 'file.attach',
@@ -2499,6 +2509,17 @@ class ChannelSocket:
             await self.topics.changed(row['session_id'], created=True)
             return row
         sid = params.get('session_id')
+        if method == 'clarify.respond' and (
+            params.keys() != RPC[method]
+            or type(params['execution_generation']) is not int
+            or params['execution_generation'] < 0
+            or not isinstance(params['prompt_id'], str)
+            or not 0 < len(params['prompt_id']) <= 256
+            or not isinstance(params['answer'], str)
+            or not params['answer'].strip()
+            or len(params['answer']) > 16384
+        ):
+            raise Refusal('invalid_params')
         if 'session_id' in RPC[method] and (
             not isinstance(sid, str)
             or not (

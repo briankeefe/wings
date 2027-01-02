@@ -82,6 +82,8 @@ cache migration and confirms that the carrier remains in the model input.
 
 Use `--suite live-reply` to gate three real model chunks and completion independently on stock Hermes. It checks Markdown safety, reconnect replay, topic isolation, Stop, sent-message anchoring, and manual scrolling on both layouts. The Chat header comet stays active as text streams, goes quiet during disconnect or Stop, and returns on reconnect only if the topic is still replying.
 
+Use `--suite clarification` to exercise the stock clarify tool on phone and desktop. The fixture checks choice and text answers, invalid bindings, stale responses, lost acknowledgement, reconnect, draft isolation, expiry and Stop. Its shorter wait applies only to the disposable profile.
+
 Use `--suite weak-link-delivery` to delay inbound stock frames by 800 ms on
 both layouts and additionally hold transcript and receipt responses. The
 fixture measures time from the first delta to visible text and from the
