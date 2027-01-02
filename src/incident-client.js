@@ -12,6 +12,7 @@ const allowedSources = new Set([
 ]);
 const pending = [];
 let lease, flushTimer, flushing, checking, epoch = 0, pendingSince;
+let counts, woke = -Infinity;
 
 export const incidentId = () => crypto.randomUUID?.();
 
@@ -28,14 +29,46 @@ function request(action, fields) {
 }
 
 function schedule(delay = 1200) {
-  if (flushTimer === undefined && pending.length)
+  if (flushTimer === undefined && (pending.length || counts))
     flushTimer = setTimeout(flush, delay);
+}
+
+export function attempt(name) {
+  const generation = epoch;
+  return outcome => {
+    if (generation !== epoch || typeof window === 'undefined' || !navigator.onLine) return;
+    if (!counts && !pending.length) pendingSince = performance.now();
+    const results = ((counts ??= {})[name] ??= {});
+    results[outcome] = Math.min(65535, (results[outcome] ?? 0) + 1);
+    schedule(30000);
+  };
+}
+
+export function reportDrop(trace, code, calls) {
+  const state = document.hidden ? 'hidden' :
+    performance.now() - woke < 15000 ? 'recent-wake' : 'active';
+  const affected = {};
+  for (const {method} of calls.values())
+    affected[method] = Math.min(255, (affected[method] ?? 0) + 1);
+  reportIncident('socket-disconnected', 'socket', trace, {
+    state, code: code >= 1000 && code <= 1015 ? code : 0, affected
+  });
+  for (const [id, {method}] of calls) {
+    if (method === 'prompt.submit') {
+      reportIncident('rpc-disconnected', method, id);
+      break;
+    }
+  }
 }
 
 export function reportIncident(kind, operation, trace, frames) {
   if (!navigator.onLine || (operation !== 'script' && !trace)) return;
   if (pending.length === 16) return;
-  if (!pending.length) pendingSince = performance.now();
+  if (!pending.length) {
+    pendingSince = performance.now();
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
   pending.push({kind, operation, trace, frames});
   schedule();
 }
@@ -46,6 +79,7 @@ export function resetIncidents() {
   clearTimeout(flushTimer);
   flushTimer = undefined;
   pending.length = 0;
+  counts = undefined;
 }
 
 function check() {
@@ -63,7 +97,7 @@ function check() {
       if (response.ok) {
         const result = await response.json();
         if (generation === epoch) {
-          if (lease && result.lease !== lease) pending.length = 0;
+          if (lease && result.lease !== lease) resetIncidents();
           lease = result.lease;
         }
       }
@@ -78,9 +112,10 @@ function check() {
 
 async function flush() {
   flushTimer = undefined;
-  if (flushing || !pending.length) return;
+  if (flushing || (!pending.length && !counts)) return;
   if (performance.now() - pendingSince > 120000) {
     pending.length = 0;
+    counts = undefined;
     return;
   }
   if (!navigator.onLine) return; // The next online event schedules another attempt.
@@ -89,13 +124,17 @@ async function flush() {
   let retry = false;
   try {
     if (!lease) await check();
-    if (generation !== epoch || !pending.length) return;
+    if (generation !== epoch || (!pending.length && !counts)) return;
     if (!lease) {
       retry = true;
       return;
     }
-    const events = pending.slice(0, 8);
-    const response = await request('report', {lease, events});
+    // Never retry counters after ambiguous delivery. Keep incident retries
+    // trace-deduplicated and leave room for grouped socket metadata.
+    const events = pending.slice(0, 4);
+    const batch = counts;
+    counts = undefined;
+    const response = await request('report', {lease, events, counts: batch});
     if (generation !== epoch || pending[0] !== events[0]) return;
     if (response.status === 401 || response.status === 403) resetIncidents();
     else if (response.status >= 500) retry = true;
@@ -109,16 +148,20 @@ async function flush() {
 }
 
 export function incidentFetch(operation, input, options, trace) {
+  const finish = operation === 'identity' ? attempt('identity') : undefined;
   trace ??= incidentId();
   const headers = new Headers(options.headers);
   if (trace) headers.set('X-Wings-Trace', trace);
   if (version) headers.set('X-Wings-Build', build);
   return fetch(input, {...options, headers}).then(response => {
+    finish?.(response.ok ? 'ok' : 'failed');
     if (response.status >= 500 && !(operation === 'voice-session' && response.status === 503))
       reportIncident('http-failed', operation, trace);
     return response;
   }, error => {
     const reason = options.signal?.aborted ? options.signal.reason : undefined;
+    finish?.(reason?.name === 'TimeoutError' || error?.name === 'TimeoutError'
+      ? 'timeout' : options.signal?.aborted || error?.name === 'AbortError' ? 'cancelled' : 'network');
     if (reason?.name === 'TimeoutError' || error?.name === 'TimeoutError')
       reportIncident('http-timeout', operation, trace);
     else if (!options.signal?.aborted && error?.name !== 'AbortError')
@@ -171,6 +214,12 @@ if (typeof window !== 'undefined') {
   window.addEventListener('online', recheck);
   window.addEventListener('pageshow', recheck);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) recheck();
+    if (!document.hidden) {
+      woke = performance.now();
+      recheck();
+    } else if (counts && lease) {
+      clearTimeout(flushTimer);
+      void flush();
+    }
   });
 }

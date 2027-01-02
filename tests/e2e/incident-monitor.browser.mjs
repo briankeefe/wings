@@ -312,8 +312,9 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   const rpcTrace = rpcRequest.id.split(':')[0];
   assert.match(rpcTrace, uuid);
   assert.ok(rpc.some(event => event[4] === rpcTrace && event[7] === 'session.active_list'));
-  await traced(rpcTrace, 'rpc-disconnected');
-  await incidents('socket-disconnected');
+  await eventually(() => ledger().some(row => row[2] === 'socket-disconnected' &&
+    JSON.parse(row[6]).affected?.['topic.list']), 'Missing affected listing');
+  assert.ok(!ledger().some(row => row[2] === 'rpc-disconnected' && row[4] === rpcTrace));
   await eventually(() => successfulListings > beforeFault, 'Topic listing did not recover after RPC timeout');
 
   const priorRPC = (await readRows('stock-boundary.jsonl')).filter(x => x.method === 'session.active_list').length;
@@ -455,9 +456,12 @@ await run('incident-monitor', async ({context, page, screenshot}) => {
   assert.equal((await traced(unknownHTTP.id, 'proxy-http-error'))[5], null);
   await jobs.click();
   const priorSocket = (await readRows('stock-boundary.jsonl')).filter(x => x.method === 'session.active_list').length;
+  const priorDrops = ledger().filter(row => row[2] === 'socket-disconnected').length;
   await fault('rpc-disconnect');
   const unknownRPC = await boundary('session.active_list', priorSocket);
-  assert.equal((await traced(unknownRPC.id.split(':')[0], 'rpc-disconnected'))[5], null);
+  const [drop] = await incidents('socket-disconnected', priorDrops + 1);
+  assert.equal(drop[5], null);
+  assert.ok(JSON.parse(drop[6]).affected['topic.list']);
   assert.equal((await traced(unknownRPC.id.split(':')[0], 'stock-disconnected'))[5], null);
 
   // Roll back the code only. Deploying again must not require resetting any state.

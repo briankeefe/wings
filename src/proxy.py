@@ -1622,12 +1622,15 @@ class ChannelSocket:
         self.guided_context = None
         self.guidance_revision = 0
 
+    def incident_owner(self):
+        if self.context and self.context[0] and self.profile in (None, self.topics.profile):
+            return self.context[0].owner
+
     def incident(self, source, kind, step=None):
-        if not self.context or self.profile not in (None, self.topics.profile):
-            return
-        key, connection, version = self.context
-        operation, trace = self.request or ('socket', connection)
-        self.monitor.server(key, source, kind, operation, trace, version, step)
+        if owner := self.incident_owner():
+            _, connection, version = self.context
+            operation, trace = self.request or ('socket', connection)
+            self.monitor.enqueue(owner, source, kind, operation, trace, version, step=step)
 
     async def read_stock(self):
         async for msg in self.stock:
@@ -1649,6 +1652,7 @@ class ChannelSocket:
                         trace, owner = observed
                         payload = event.get('payload')
                         if (
+                            owner == self.incident_owner() and
                             isinstance(payload, dict) and payload.get('status') == 'error'
                             and payload.get('failure_reason') != 'content_policy_blocked'
                         ):
@@ -1717,7 +1721,7 @@ class ChannelSocket:
                 if self.stock_step == 'prompt.submit' and self.request and self.context:
                     result = frame.get('result')
                     admission = result.get('admission_id') if isinstance(result, dict) else None
-                    owner = self.monitor.cached(self.monitor.sessions, self.context[0])
+                    owner = self.incident_owner()
                     if owner and isinstance(admission, str) and re.fullmatch(SUBMISSION, admission):
                         if len(self.admissions) == 32:
                             self.admissions.pop(next(iter(self.admissions)))
@@ -2885,10 +2889,10 @@ async def websocket(request, client, upstream, headers, topics, monitor=None):
         if context:
             if isinstance(error, WSServerHandshakeError) and error.status < 500:
                 monitor.refuse_socket(context)
-            else:
-                key, trace, version = context
-                monitor.server(
-                    key, 'hermes', 'stock-timeout' if isinstance(error, TimeoutError)
+            elif context[0] and context[0].owner:
+                grant, trace, version = context
+                monitor.enqueue(
+                    grant.owner, 'hermes', 'stock-timeout' if isinstance(error, TimeoutError)
                     else 'stock-upgrade-failed', 'socket', trace, version,
                 )
         raise

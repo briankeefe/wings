@@ -1,5 +1,5 @@
 import {recentTopicMessages, topicCacheRows} from './topic-cache.js';
-import {incidentFetch, incidentId, reportIncident} from './incident-client.js';
+import {attempt, incidentFetch, incidentId, reportDrop, reportIncident} from './incident-client.js';
 
 const PROTOCOL = 'hermes-gateway-v1';
 const TIMEOUT = 30_000;
@@ -661,7 +661,9 @@ export class HermesClient {
       id: 0
     };
     this.#link = link;
-    link.connected = this.#connect(link).catch(error => {
+    const finish = attempt('connect');
+    link.connected = this.#connect(link).then(() => finish('ok'), error => {
+      finish(link.deliberate ? 'cancelled' : error.name === 'TimeoutError' ? 'timeout' : 'failed');
       this.#drop(link, error);
       throw error;
     });
@@ -708,7 +710,7 @@ export class HermesClient {
     );
     socket.addEventListener('close', event => {
       const unexpected = ![1000, 1001, 1008, 4401, 4403].includes(event.code);
-      this.#drop(link, new Error('Hermes disconnected.'), false, unexpected);
+      this.#drop(link, new Error('Hermes disconnected.'), false, unexpected ? event.code : undefined);
     });
     await new Promise((resolve, reject) => {
       const abort = () => {
@@ -747,14 +749,14 @@ export class HermesClient {
       if (topic.epoch) this.#change(link, id);
   }
 
-  #drop(link, error, deliberate = false, unexpected = false) {
+  #drop(link, error, deliberate = false, code) {
     if (this.#link !== link) return;
     this.#link = undefined;
+    link.deliberate = deliberate;
     link.abort.abort(error);
-    if (unexpected) reportIncident('socket-disconnected', 'socket', link.trace);
-    for (const [id, call] of link.calls) {
-      if (unexpected) reportIncident('rpc-disconnected', call.method, id);
-      call.cleanup();
+    if (code !== undefined) reportDrop(link.trace, code, link.calls);
+    for (const call of link.calls.values()) {
+      call.cleanup(deliberate ? 'cancelled' : 'disconnected');
       call.reject(error);
     }
     link.calls.clear();
@@ -793,14 +795,18 @@ export class HermesClient {
     return new Promise((resolve, reject) => {
       // An optional Inbox read owns only its read slot. It must not time out
       // the authenticated socket or cause a second read behind the first.
+      const finish = attempt('rpc');
       const timeout =
         method === 'topic.previews'
           ? undefined
           : setTimeout(() => {
               reportIncident('rpc-timeout', method, id);
+              cleanup('timeout');
+              reject(new Error(`Hermes ${method} timed out.`));
               this.#drop(link, new Error(`Hermes ${method} timed out.`));
             }, TIMEOUT);
-      const cleanup = () => {
+      const cleanup = outcome => {
+        finish(outcome);
         clearTimeout(timeout);
         signal?.removeEventListener('abort', abort);
         link.calls.delete(id);
@@ -808,7 +814,7 @@ export class HermesClient {
       const abort = () => {
         if (signal.reason?.name === 'TimeoutError')
           reportIncident('rpc-timeout', method, id);
-        cleanup();
+        cleanup(signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled');
         reject(signal.reason);
       };
       signal?.addEventListener('abort', abort, {once: true});
@@ -832,7 +838,7 @@ export class HermesClient {
           }
         }
       } catch (error) {
-        cleanup();
+        cleanup('failed');
         reject(error);
       }
     });
@@ -932,7 +938,7 @@ export class HermesClient {
     }
     const call = link.calls.get(frame.id);
     if (!call) return;
-    call.cleanup();
+    call.cleanup(frame.error ? 'failed' : 'ok');
     if (frame.error) {
       if (frame.error.code === -32603)
         reportIncident('rpc-failed', call.method, frame.id);

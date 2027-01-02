@@ -5,13 +5,15 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from incident_monitor import BUILD_COOLDOWN, DAYS, OWNER_LIMIT, TOTAL_LIMIT, IncidentMonitor
-from proxy import application
+from proxy import ChannelSocket, application
 
 
 def ledger(path, owner=None):
@@ -32,6 +34,36 @@ async def wait_for_ledger(path, count):
             await asyncio.sleep(.05)
 
 class IncidentStorageTest(unittest.TestCase):
+    def test_socket_grant_outlives_http_but_not_account_change_or_logout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'index.html').touch()
+            monitor = IncidentMonitor(root / 'ledger', root, set(), set(), b'k' * 32, '/profile')
+            req = make_mocked_request('GET', '/', headers={'Cookie': 'test=cookie'})
+
+            def connect(account):
+                key, owner = monitor.remember(req, account)
+                monitor.ticket(req, 'ticket')
+                context = monitor.socket_context(req, 'ticket')
+                return key, owner, ChannelSocket(None, None, SimpleNamespace(profile='/profile'), monitor, context)
+
+            with patch('incident_monitor.time.monotonic', return_value=1):
+                key, owner, peer = connect('one')
+            with patch('incident_monitor.time.monotonic', return_value=302):
+                peer.profile = '/profile'
+                peer.incident('hermes', 'stock-disconnected')
+                monitor.server(key, 'hermes', 'stock-timeout', 'identity', str(uuid4()), None)
+                self.assertEqual(monitor.counts, {('', 'identity', 'stock-timeout'): 1})
+                peer.profile = '/wrong'
+                self.assertIsNone(peer.incident_owner())
+                peer.profile = '/profile'
+                _, second, another = connect('two')
+                self.assertIsNone(peer.incident_owner())
+                self.assertEqual(another.incident_owner(), second)
+                monitor.forget(req, revoke=True)
+            self.assertIsNone(another.incident_owner())
+            self.assertEqual([row[0] for row in monitor.queue], [owner])
+
     def test_correlation_dedup_retention_and_signed_version(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -139,6 +171,23 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
     async def request(self, action, owner='account-one', **fields):
         return await self.app.post('/api/diagnostics', headers=self.headers(owner),
                                    json={'action': action, 'build': self.build, **fields})
+
+    async def test_grouped_drop_and_counts_require_lease_and_fixed_schema(self):
+        lease = (await (await self.request('check')).json())['lease']
+        counts = {'rpc': {'ok': 5, 'disconnected': 2}}
+        frames = {'code': 1006, 'state': 'hidden', 'affected': {'topic.list': 2}}
+        drop = {'kind': 'socket-disconnected', 'operation': 'socket', 'trace': str(uuid4()), 'frames': frames}
+        for bad in ({'code': 4999}, {'state': 'private'}, {'affected': {'secret': 1}}):
+            event = {**drop, 'frames': {**frames, **bad}}
+            self.assertEqual((await self.request('report', lease=lease, events=[event])).status, 400)
+        for bad in ({'rpc': {'ok': True}}, {'identity': {'private': 1}}, {'rpc': {'ok': 65536}}):
+            self.assertEqual((await self.request('report', lease=lease, counts=bad, events=[])).status, 400)
+        self.assertEqual((await self.request('report', 'account-two', lease=lease, counts=counts, events=[])).status, 403)
+        self.assertEqual((await self.request('report', lease=lease, counts=counts, events=[drop])).status, 200)
+        path = self.folder / 'topics.sqlite.diagnostics'
+        self.assertEqual(len(await wait_for_ledger(path, 1)), 1)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(dict(db.execute('SELECT outcome,total FROM attempts')), counts['rpc'])
 
     async def test_account_fence_strict_schema_rate_and_real_http_boundary(self):
         self.assertEqual((await self.request('check', 'signed-out')).status, 401)
