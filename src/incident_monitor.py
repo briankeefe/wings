@@ -16,6 +16,8 @@ from weakref import WeakValueDictionary
 
 from aiohttp import web
 
+from turn_timing import write_timings
+
 ROUTE = '/api/diagnostics'
 TRACE_HEADER = 'X-Wings-Trace'
 BUILD_HEADER = 'X-Wings-Build'
@@ -74,6 +76,7 @@ class IncidentMonitor:
         self.refused = OrderedDict()
         self.rate = OrderedDict()
         self.queue = deque()
+        self.timings = deque(maxlen=256)
         self.requests = asyncio.Semaphore(8)
 
     def mac(self, domain, value):

@@ -176,6 +176,36 @@ Already-open old tabs stop receiving attention state after their next successful
 
 No service, publisher, network, Hermes or profile configuration changes are needed. Old clients can keep sending capture reports. Code rollback leaves the topic registry, legacy alert tables and sidecar intact; retired rows get no new writes. Rolling back to incident-alerting code also restores that code's viewer and delivery behavior. The ledger is not a chat store or a backup requirement.
 
+### Typed turn timing
+
+`turn_timings` in the same private sidecar is separate from incidents (seven days, 512 rows per verified account/profile, 4,096 total). No browser timing is uploaded. `ack_ms` measures Wings handling a typed `prompt.submit` through arrival of the stock admission receipt, including proxy preparation. Only attempts forwarded to stock are sampled. The other monotonic milliseconds are relative to that receipt: first nonempty `message.delta.payload.text`, first observed `tool.start` or `tool.complete`, and `message.complete`. Negative means observed before ack; NULL means unobserved. Reasoning, segment boundaries and final-only replies do not count as text deltas. None of these measures browser paint.
+
+Stock normally acknowledges even idle turns as `queued`; queue wait is included, not evidence of a hold. Nonfresh receipts (including already started or terminal retries), refusals and unconfirmed attempts are not fresh latency samples. Socket closure or eviction leaves partial phases; reconnect never reconstructs them. Counts are observations, not unique logical sends. Unverified ownership, storage failure, shutdown and overload can drop samples (32 active and 32 early admissions per socket, 256 pending writes). No transcript lookup, per-turn identifiers, additional RPCs or polling.
+
+Read the latest 100 observations per owner separately, without printing owner keys. Set `SINCE` to the start of the comparison window (Unix seconds). Counts include all outcomes; phase distributions use only completed turns with that measurement, nearest-rank p95.
+
+```sh
+SINCE=0 python3 - /path/to/topics.sqlite.diagnostics <<'PY'
+import collections, math, os, pathlib, sqlite3, statistics, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True)
+groups = collections.defaultdict(list)
+for owner, *row in db.execute('''SELECT owner,outcome,ack_ms,text_ms,tool_ms,complete_ms
+    FROM turn_timings WHERE stamp >= ? ORDER BY stamp DESC,id DESC''', (float(os.environ['SINCE']),)):
+    if len(groups[owner]) < 100:
+        groups[owner].append(row)
+for rows in groups.values():
+    print('partition', len(rows), dict(collections.Counter(r[0] for r in rows)))
+    ok = [r for r in rows if r[0] == 'completed']
+    for i, phase in enumerate(('ack', 'text', 'tool', 'complete'), 1):
+        xs = sorted(r[i] for r in ok if r[i] is not None)
+        print(phase, 'n', len(xs), 'missing', len(ok)-len(xs), 'pre-ack', sum(x < 0 for x in xs))
+        if xs:
+            print('median/p95 ms', round(statistics.median(xs), 2), round(xs[math.ceil(.95*len(xs))-1], 2))
+PY
+```
+
+After 50–100 future turns compare equal time windows with separate Hermes aggregate counts for holds, compression, tool use and API attempts. Compare like workloads; report incomplete and missing-text counts alongside median/p95. There is no per-turn join or hold attribution. The prior week had 129 held out of 327 log matches; the unheld single-API subset (95) measured 3.66 s median / 7.2 s p95 **to final**, not first text or necessarily the same start boundary. Establish a new first-text baseline before drawing conclusions.
+
 ## Provider coverage and limits
 
 Wings queries stock `model.options` with `explicit_only: true`. It shows families from authenticated native provider rows and picks the first matching model Hermes doesn't mark unavailable. A listed model can still fail because of account access, quota, or network errors. Wings sends `prompt.submit.model_override` for the turn without changing the profile default.
