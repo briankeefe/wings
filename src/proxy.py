@@ -2872,7 +2872,7 @@ async def websocket(request, client, upstream, headers, topics, monitor=None):
     )
     if len(protocols) != 2 or PROTOCOL not in protocols or not ticket:
         raise web.HTTPForbidden()
-    ws = web.WebSocketResponse(protocols=[PROTOCOL], max_msg_size=1 << 20)
+    ws = web.WebSocketResponse(protocols=[PROTOCOL], max_msg_size=1 << 20, heartbeat=30)
     if not ws.can_prepare(request).ok:
         raise web.HTTPBadRequest()
     # The credential is presented upstream, never selected downstream or recorded in a log.
