@@ -140,12 +140,15 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
         self.folder = Path(temp.name)
         self.origin = 'http://wings.test'
         self.stock_headers = []
+        self.missing_user = False
         stock = web.Application()
 
         async def auth(request):
             who = request.cookies.get('fixture-auth')
             if who not in ('account-one', 'account-two'):
                 raise web.HTTPUnauthorized()
+            if self.missing_user:
+                return web.json_response({})
             return web.json_response({'provider': 'test', 'org_id': 'private-org', 'user_id': who})
 
         async def jobs(request):
@@ -171,6 +174,22 @@ class IncidentRouteTest(unittest.IsolatedAsyncioTestCase):
     async def request(self, action, owner='account-one', **fields):
         return await self.app.post('/api/diagnostics', headers=self.headers(owner),
                                    json={'action': action, 'build': self.build, **fields})
+
+    async def test_rejected_identity_clears_verified_http_attribution(self):
+        for path in ('/api/auth/me', '/api/diagnostics'):
+            self.missing_user = False
+            self.assertEqual((await self.request('check')).status, 200)
+            self.missing_user = True
+            if path == '/api/auth/me':
+                self.assertEqual(await (await self.app.get(path, headers=self.headers())).json(), {})
+            else:
+                self.assertEqual((await self.request('check')).status, 401)
+            await self.app.get('/api/scheduled-jobs', headers=self.headers())
+        self.missing_user = False
+        lease = (await (await self.request('check')).json())['lease']
+        await self.request('report', lease=lease, events=[{'kind': 'js-exception', 'operation': 'script'}])
+        rows = await wait_for_ledger(self.folder / 'topics.sqlite.diagnostics', 1)
+        self.assertEqual([row[2] for row in rows], ['js-exception'])
 
     async def test_grouped_drop_and_counts_require_lease_and_fixed_schema(self):
         lease = (await (await self.request('check')).json())['lease']

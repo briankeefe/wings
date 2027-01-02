@@ -3318,7 +3318,13 @@ def application(
                     raise web.HTTPBadGateway()
                 try:
                     return verified_account(await auth.json())
+                except web.HTTPUnauthorized:
+                    if monitor:
+                        monitor.forget(req)
+                    raise
                 except (ValueError, AttributeError):
+                    if monitor:
+                        monitor.forget(req)
                     raise web.HTTPBadGateway() from None
 
         try:
@@ -3454,8 +3460,9 @@ def application(
                         else:
                             monitor.ticket(req, identity.get('ticket'))
                     except (ValueError, AttributeError, RecursionError, web.HTTPUnauthorized):
-                        pass
-                elif monitor and stock.status in (401, 403) and path == '/api/auth/me':
+                        if path == '/api/auth/me':
+                            monitor.forget(req)
+                elif monitor and stock.status in (200, 401, 403) and path == '/api/auth/me':
                     monitor.forget(req)
                 await response.write_eof()
                 return response

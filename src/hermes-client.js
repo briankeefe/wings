@@ -662,8 +662,10 @@ export class HermesClient {
     };
     this.#link = link;
     const finish = attempt('connect');
+    link.closed = attempt('socket');
     link.connected = this.#connect(link).then(() => finish('ok'), error => {
-      finish(link.deliberate ? 'cancelled' : error.name === 'TimeoutError' ? 'timeout' : 'failed');
+      finish(link.deliberate ? 'cancelled' :
+        link.timedOut || error.name === 'TimeoutError' ? 'timeout' : 'failed');
       this.#drop(link, error);
       throw error;
     });
@@ -694,6 +696,7 @@ export class HermesClient {
       AbortSignal.timeout(TIMEOUT)
     ]);
     const ticket = await this.#ticket(signal, link.trace).catch(() => {
+      link.timedOut = signal.reason?.name === 'TimeoutError';
       throw Object.assign(new Error('Could not verify sign-in.'), {
         reason: 'ticket_failed'
       });
@@ -751,6 +754,7 @@ export class HermesClient {
 
   #drop(link, error, deliberate = false, code) {
     if (this.#link !== link) return;
+    if (link.ready && code !== undefined) link.closed('disconnected');
     this.#link = undefined;
     link.deliberate = deliberate;
     link.abort.abort(error);
@@ -801,9 +805,11 @@ export class HermesClient {
           ? undefined
           : setTimeout(() => {
               reportIncident('rpc-timeout', method, id);
+              if (!link.ready) link.timedOut = true;
               cleanup('timeout');
-              reject(new Error(`Hermes ${method} timed out.`));
-              this.#drop(link, new Error(`Hermes ${method} timed out.`));
+              const error = new Error(`Hermes ${method} timed out.`);
+              reject(error);
+              this.#drop(link, error);
             }, TIMEOUT);
       const cleanup = outcome => {
         finish(outcome);

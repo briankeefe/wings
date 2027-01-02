@@ -240,7 +240,9 @@ class IncidentMonitor:
             if action == 'report' and body.keys() - {'counts'} == {'action', 'build', 'lease', 'events'}:
                 counts = body.get('counts', {})
                 if not isinstance(counts, dict) or any(
-                    name not in {'connect', 'rpc', 'identity'} or not isinstance(results, dict)
+                    name not in {'connect', 'rpc', 'identity', 'socket'}
+                    or not isinstance(results, dict)
+                    or (name == 'socket' and results.keys() != {'disconnected'})
                     or not results or any(
                         outcome not in {'ok', 'failed', 'timeout', 'network', 'disconnected', 'cancelled'}
                         or type(n) is not int or not 1 <= n <= 65535
