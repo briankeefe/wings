@@ -176,6 +176,26 @@ Already-open old tabs stop receiving attention state after their next successful
 
 No service, publisher, network, Hermes or profile configuration changes are needed. Old clients can keep sending capture reports. Code rollback leaves the topic registry, legacy alert tables and sidecar intact; retired rows get no new writes. Rolling back to incident-alerting code also restores that code's viewer and delivery behavior. The ledger is not a chat store or a backup requirement.
 
+### Browser socket heartbeat
+
+After roughly 30 seconds without inbound traffic, aiohttp pings the browser.
+With no response for another ~15 seconds it closes the transport, which
+releases the stock bridge. Browsers pong without application messages.
+Idle radio wakeups can cost battery; suspended phones, stalled networks or
+slow readers can miss the deadline and incur extra authenticated reconnects.
+The heartbeat neither retries submissions nor proves stale sockets caused drops.
+
+Compare 48–72 hour windows excluding the restart. Use hourly browser
+aggregates, where available, for unexpected established socket drops per
+100 successful connections. Without a matching denominator (including
+before instrumentation), report counts only. Never add related RPC drops.
+Compare identity network failures, timeouts and HTTP failures per identity
+attempt separately. Keep server observations separate to avoid double
+counting. Note retention gaps and changes in traffic.
+
+Investigate increased reconnect volume or identity failures even if the
+disconnect rate falls. Share only aggregates.
+
 ### Typed turn timing
 
 `turn_timings` in the same private sidecar is separate from incidents (seven days, 512 rows per verified account/profile, 4,096 total). No browser timing is uploaded. `ack_ms` measures Wings handling a typed `prompt.submit` through arrival of the stock admission receipt, including proxy preparation. Only attempts forwarded to stock are sampled. The other monotonic milliseconds are relative to that receipt: first nonempty `message.delta.payload.text`, first observed `tool.start` or `tool.complete`, and `message.complete`. Negative means observed before ack; NULL means unobserved. Reasoning, segment boundaries and final-only replies do not count as text deltas. None of these measures browser paint.

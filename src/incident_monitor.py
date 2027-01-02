@@ -348,13 +348,19 @@ class IncidentMonitor:
         next_cleanup = 0
         while True:
             now = time.time()
-            if self.queue or self.counts or now >= next_cleanup:
-                batch = list(self.queue)
+            cleanup = now >= next_cleanup
+            if self.queue or self.counts or self.timings or cleanup:
+                batch, timings = list(self.queue), list(self.timings)
+                self.timings.clear()
                 self.queue.clear()
                 counts, self.counts = self.counts, {}
-                next_cleanup = now + 60
+                if cleanup:
+                    next_cleanup = now + 60
                 try:
-                    await asyncio.to_thread(self.write, batch, now, counts)
+                    if batch or counts or cleanup:
+                        await asyncio.to_thread(self.write, batch, now, counts)
+                    if timings or cleanup:
+                        await asyncio.to_thread(write_timings, self.db, timings, now - DAYS)
                 except (OSError, sqlite3.Error):
                     if now >= getattr(self, 'warn_after', 0):
                         self.warn_after = now + 60

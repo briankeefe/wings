@@ -1619,7 +1619,7 @@ class ChannelSocket:
         self.stock_id = None
         self.stock_step = None
         self.admissions = {}
-        self.timing = TurnTiming(self.timing_owner, monitor.timings) if context else None
+        self.timing = TurnTiming(self.incident_owner, monitor.timings) if context else None
         self.submitted = None
         self.listed = set()
         self.children = {}

@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from aiohttp.test_utils import make_mocked_request
+
 from incident_monitor import IncidentMonitor
 from proxy import ChannelSocket, ROOT
 from turn_timing import write_timings
@@ -14,8 +16,12 @@ class TimingTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.monitor = IncidentMonitor(Path(tmp.name) / 'sidecar', ROOT, (), {}, b'k' * 32, 'profile')
         self.owner = self.monitor.owner('private-account')
-        self.monitor.cache(self.monitor.sessions, 'cookie', self.owner, 300)
-        self.peer = ChannelSocket(None, None, self.monitor, self.monitor, ('cookie', None, None))
+        self.req = make_mocked_request('GET', '/', headers={'Cookie': 'test=cookie'})
+        self.monitor.remember(self.req, 'private-account')
+        self.monitor.ticket(self.req, 'ticket')
+        context = self.monitor.socket_context(self.req, 'ticket')
+        self.peer = ChannelSocket(None, None, self.monitor, self.monitor, context)
+        self.monitor.sessions.clear()  # HTTP verification expired before submission.
         self.peer.profile = 'profile'
         self.timer = self.peer.timing
         self.rows = self.monitor.timings
@@ -72,7 +78,7 @@ class TimingTest(unittest.TestCase):
         self.ack(status='terminal')
         self.timer.begin('private-session', 0)
         self.ack()
-        self.monitor.cache(self.monitor.sessions, 'cookie', self.monitor.owner('other'), 300)
+        self.monitor.remember(self.req, 'other')
         self.event('message.complete', status='complete', outcome='completed')
         self.peer.profile = 'other'
         self.timer.begin('private-session', 0)
