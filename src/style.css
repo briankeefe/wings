@@ -544,6 +544,51 @@ dialog {
   outline-offset: 3px;
   scroll-margin: 8px;
 }
+#clarification:not(:empty) {
+  flex: none;
+  max-height: 36dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-block: 10px;
+  border-top: 1px solid var(--divider);
+  overflow-wrap: anywhere;
+}
+#clarification fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+#clarification legend {
+  max-width: 100%;
+  white-space: pre-wrap;
+  font-weight: 600;
+}
+#clarification label,
+#clarification .answer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  accent-color: var(--accent);
+}
+#clarification .answer {
+  margin-top: 6px;
+}
+#clarification input[type='text'] {
+  min-width: 0;
+  flex: 1;
+  height: 44px;
+  padding-inline: 10px;
+  font-size: 1rem;
+  background: var(--field);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+}
+#clarification button {
+  padding-inline: 14px;
+  border-radius: 8px;
+}
 .composer {
   flex: none;
   padding: 0 0 max(16px, env(safe-area-inset-bottom));

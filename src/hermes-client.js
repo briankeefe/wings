@@ -30,6 +30,8 @@ export const IMAGE_LIMIT = 3;
 export const IMAGE_BYTES = 5 * 1024 * 1024;
 export const FILE_BYTES = 16 * 1024 * 1024;
 const RELEVANT = new Set([
+  'clarify.request',
+  'clarify.settled',
   'message.start',
   'message.delta',
   'message.interim',
@@ -41,6 +43,17 @@ const RELEVANT = new Set([
   'tool.start',
   'tool.complete'
 ]);
+function isClarification(prompt, generation) {
+  return (
+    prompt?.kind === 'clarify' &&
+    Number.isSafeInteger(generation) &&
+    present(prompt.prompt_id) &&
+    prompt.execution_generation === generation &&
+    present(prompt.question) &&
+    Array.isArray(prompt.choices) &&
+    prompt.choices.every(present)
+  );
+}
 const rowId = id => Number.isSafeInteger(id) && id > 0;
 const present = value => typeof value === 'string' && value.length > 0;
 // Stock can persist expanded inputs. Only reuse ordinary plain text, never a
@@ -573,6 +586,7 @@ export class HermesClient {
       busy: topic.busy,
       running,
       runningGeneration: running ? topic.generation : null,
+      clarification: running ? topic.clarification : undefined,
       pending: topic.pending,
       subscription: topic.mount.subscription
     };
@@ -1264,6 +1278,10 @@ export class HermesClient {
     mount.stockSubscription = snapshot.subscription_id;
     mount.inputs = savedUserInputs(snapshot.messages);
     this.#state(topic, snapshot);
+    // Replayed questions may have expired while detached. Resume owns the watermark.
+    topic.clarification = snapshot.prompts?.find(prompt =>
+      isClarification(prompt, topic.generation)
+    );
     if (topic.reply?.authority !== snapshot.authority_epoch)
       topic.reply = undefined;
     // Canonical typed admissions persist their admission_id as the raw user message_id.
@@ -1300,6 +1318,12 @@ export class HermesClient {
       authority_epoch: authority
     }
   ) {
+    if (
+      !running ||
+      topic.generation !== generation ||
+      topic.authority !== authority
+    )
+      topic.clarification = undefined;
     if (topic.authority !== authority) {
       topic.authority = authority;
       if (topic.reply?.authority !== authority) topic.reply = undefined;
@@ -1516,14 +1540,35 @@ export class HermesClient {
       return streamed ? 'reply' : false;
     if (this.#toolEvent(topic, event)) return true;
     switch (event.type) {
+      case 'clarify.request':
+      case 'clarify.settled': {
+        const prompt = event.payload;
+        if (
+          !topic.running ||
+          event.authority_epoch !== topic.authority ||
+          event.execution_generation !== topic.generation ||
+          prompt?.execution_generation !== topic.generation
+        )
+          return false;
+        if (event.type === 'clarify.settled') {
+          if (topic.clarification?.prompt_id !== prompt.prompt_id) return false;
+          topic.clarification = undefined;
+        } else {
+          if (!isClarification(prompt, topic.generation)) return false;
+          topic.clarification = prompt;
+        }
+        return 'reply';
+      }
       case 'message.start':
         topic.tools.clear();
+        topic.clarification = undefined;
         topic.historyRevision = (topic.historyRevision ?? 0) + 1;
         topic.busy = topic.running = true;
         if (Number.isSafeInteger(event.execution_generation))
           topic.generation = event.execution_generation;
         return true;
       case 'message.complete':
+        topic.clarification = undefined;
         topic.historyRevision = (topic.historyRevision ?? 0) + 1;
         return true;
       case 'session.info': {
@@ -2341,6 +2386,43 @@ export class HermesClient {
     if (!attachments.length && plainPrompt(text)) entry.editText = text;
     this.#onReply?.(id);
     return receipt.admission_id;
+  }
+
+  async answer(id, fence, prompt, answer) {
+    const topic = this.#mounted(id, fence);
+    if (
+      !topic ||
+      topic.answering === prompt ||
+      this.execution(id, fence)?.clarification !== prompt
+    )
+      throw new Error('Question no longer pending.');
+    // A topic switch can recreate the form while the same request is in flight.
+    topic.answering = prompt;
+    try {
+      const result = await this.#call(topic.mount.link, 'clarify.respond', {
+        session_id: fence,
+        topic_id: id,
+        expected_target: fence,
+        execution_generation: prompt.execution_generation,
+        prompt_id: prompt.prompt_id,
+        answer
+      });
+      if (
+        result?.prompt_id !== prompt.prompt_id ||
+        !['resolved', 'already_resolved'].includes(result.status)
+      )
+        throw new Error('Unexpected Hermes clarification response.');
+    } catch (error) {
+      if (
+        !['stale_generation', 'stale_topic', 'topic_not_listed', 'not_found'].includes(
+          error.reason
+        )
+      )
+        throw error;
+    } finally {
+      if (topic.answering === prompt) topic.answering = undefined;
+    }
+    if (topic.clarification === prompt) topic.clarification = undefined;
   }
 
   async steer(id, fence, generation, text) {
