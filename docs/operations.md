@@ -162,11 +162,69 @@ Use `AND trace = '<opaque request ID>'` before `ORDER BY` to correlate observati
 
 Wings keeps up to 240 records per account and 2,000 per instance, split evenly between browser and trusted server observations. Records expire after seven days with background cleanup. Same-origin ingestion requires verified stock authentication and a lease bound to the account and session cookie. The endpoint accepts at most eight entries per request and 24 per minute per account. Reports never store messages, prompts, drafts, raw error text or stacks, arbitrary URLs, file paths, credentials, or subscription data. Only fixed categories and operations, timestamps, trace IDs, verified build versions, bounded HTTP status, and allowlisted source coordinates are recorded.
 
+For unexpected disconnects `frames` holds the standard close code (0 for nonstandard), `hidden`, `recent-wake` (visible again within 15 seconds) or `active`, and affected RPC counts by method (255 maximum each). One socket row replaces the cascade; the first pending `prompt.submit` also keeps its RPC trace for uncertain delivery. Neither the code nor visibility establishes a cause. No close reasons are collected.
+
+`attempts` is a separate 2,000-row, seven-day hourly aggregate. For a given owner and interval, group by operation and outcome and sum `total`. Divide each outcome by the sum across outcomes for that operation. `connect` counts new connection attempts through runtime negotiation, `rpc` counts individual calls and `identity` counts browser identity fetches (HTTP outcome, not parsed identity). Cancellations are separate. Counts are advisory, batched on activity, charged one report entry, not retried on ambiguous delivery and not a census of offline or closed tabs. Don't divide capped incident rows by these totals.
+
+For drops per 100 established connections use `100 * socket.disconnected / connect.ok` over the same interval and owner, not the incident row count. This counts unexpected closes after negotiation; connections can span interval boundaries.
+
+Verified tickets retain attribution on the authenticated socket beyond the five-minute HTTP window. Logout, rejected identity or account replacement invalidates that binding. Stock HTTP timeouts without recent verification increment only `attempts` with empty owner and outcome `stock-timeout`, never a browser-supplied outcome. These anonymous totals have no trace, build or user and are not browser attempts.
+
 Monitoring is best effort. Known sign-in refusals, normal closes, deliberate cancellations and offline browser reports are not incidents. HTTP coverage is Wings' own app requests and proxy media boundary, not asset loads or navigation. A proxy with no recently verified cookie cannot assign an outage to an operator. A failed reply can be correlated when an active socket observes its Hermes admission and completion; monitoring does not replay or search transcripts. Browser reports stay briefly in memory if delivery fails. Ingestion and worker errors never feed the ledger. Storage outages can drop records without blocking Send or affecting connectivity.
 
 Already-open old tabs stop receiving attention state after their next successful check; Wings does not forcibly refresh them or remove traces they already rendered. The former `/diagnostics` path returns 404 and its old hash falls back to Topics. Retired viewer, acknowledgment and push actions return 410, including authorization for older workers with queued push. No new incident push is sent to existing subscriptions; cards already delivered to a device may remain there. Reply, scheduled-result and preview preferences are unchanged.
 
 No service, publisher, network, Hermes or profile configuration changes are needed. Old clients can keep sending capture reports. Code rollback leaves the topic registry, legacy alert tables and sidecar intact; retired rows get no new writes. Rolling back to incident-alerting code also restores that code's viewer and delivery behavior. The ledger is not a chat store or a backup requirement.
+
+### Browser socket heartbeat
+
+After roughly 30 seconds without inbound traffic, aiohttp pings the browser.
+With no response for another ~15 seconds it closes the transport, which
+releases the stock bridge. Browsers pong without application messages.
+Idle radio wakeups can cost battery; suspended phones, stalled networks or
+slow readers can miss the deadline and incur extra authenticated reconnects.
+The heartbeat neither retries submissions nor proves stale sockets caused drops.
+
+Compare 48–72 hour windows excluding the restart. Use hourly browser
+aggregates, where available, for unexpected established socket drops per
+100 successful connections. Without a matching denominator (including
+before instrumentation), report counts only. Never add related RPC drops.
+Compare identity network failures, timeouts and HTTP failures per identity
+attempt separately. Keep server observations separate to avoid double
+counting. Note retention gaps and changes in traffic.
+
+Investigate increased reconnect volume or identity failures even if the
+disconnect rate falls. Share only aggregates.
+
+### Typed turn timing
+
+`turn_timings` in the same private sidecar is separate from incidents (seven days, 512 rows per verified account/profile, 4,096 total). No browser timing is uploaded. `ack_ms` measures Wings handling a typed `prompt.submit` through arrival of the stock admission receipt, including proxy preparation. Only attempts forwarded to stock are sampled. The other monotonic milliseconds are relative to that receipt: first nonempty `message.delta.payload.text`, first observed `tool.start` or `tool.complete`, and `message.complete`. Negative means observed before ack; NULL means unobserved. Reasoning, segment boundaries and final-only replies do not count as text deltas. None of these measures browser paint.
+
+Stock normally acknowledges even idle turns as `queued`; queue wait is included, not evidence of a hold. Nonfresh receipts (including already started or terminal retries), refusals and unconfirmed attempts are not fresh latency samples. Socket closure or eviction leaves partial phases; reconnect never reconstructs them. Counts are observations, not unique logical sends. Unverified ownership, storage failure, shutdown and overload can drop samples (32 active and 32 early admissions per socket, 256 pending writes). No transcript lookup, per-turn identifiers, additional RPCs or polling.
+
+Read the latest 100 observations per owner separately, without printing owner keys. Set `SINCE` to the start of the comparison window (Unix seconds). Counts include all outcomes; phase distributions use only completed turns with that measurement, nearest-rank p95.
+
+```sh
+SINCE=0 python3 - /path/to/topics.sqlite.diagnostics <<'PY'
+import collections, math, os, pathlib, sqlite3, statistics, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True)
+groups = collections.defaultdict(list)
+for owner, *row in db.execute('''SELECT owner,outcome,ack_ms,text_ms,tool_ms,complete_ms
+    FROM turn_timings WHERE stamp >= ? ORDER BY stamp DESC,id DESC''', (float(os.environ['SINCE']),)):
+    if len(groups[owner]) < 100:
+        groups[owner].append(row)
+for rows in groups.values():
+    print('partition', len(rows), dict(collections.Counter(r[0] for r in rows)))
+    ok = [r for r in rows if r[0] == 'completed']
+    for i, phase in enumerate(('ack', 'text', 'tool', 'complete'), 1):
+        xs = sorted(r[i] for r in ok if r[i] is not None)
+        print(phase, 'n', len(xs), 'missing', len(ok)-len(xs), 'pre-ack', sum(x < 0 for x in xs))
+        if xs:
+            print('median/p95 ms', round(statistics.median(xs), 2), round(xs[math.ceil(.95*len(xs))-1], 2))
+PY
+```
+
+After 50–100 future turns compare equal time windows with separate Hermes aggregate counts for holds, compression, tool use and API attempts. Compare like workloads; report incomplete and missing-text counts alongside median/p95. There is no per-turn join or hold attribution. The prior week had 129 held out of 327 log matches; the unheld single-API subset (95) measured 3.66 s median / 7.2 s p95 **to final**, not first text or necessarily the same start boundary. Establish a new first-text baseline before drawing conclusions.
 
 ## Provider coverage and limits
 

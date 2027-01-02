@@ -42,6 +42,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))  # Trusted release, including when Python runs with -I.
 from inbox_preview import excerpt as inbox_excerpt
 from incident_monitor import BUILD_HEADER, ROUTE, TRACE_HEADER, IncidentMonitor, trace_id
+from turn_timing import TurnTiming
 
 ICONS = {
     'channels-icon.svg',
@@ -177,6 +178,14 @@ RPC = {
         'voice_context',
     },
     'prompt.receipt': {'session_id', 'admission_id', 'include_result'},
+    'clarify.respond': {
+        'topic_id',
+        'expected_target',
+        'session_id',
+        'execution_generation',
+        'prompt_id',
+        'answer',
+    },
     'session.interrupt': {
         'topic_id',
         'expected_target',
@@ -197,7 +206,9 @@ RPC = {
     'topic.initialize': {'session_id', 'expected_target'},
     'topic.metadata': {'session_id', 'expected_target', 'operation', 'payload'},
 }
-ACTIVE_BINDING_WRITES = {'prompt.submit', 'session.interrupt', 'session.steer'}
+ACTIVE_BINDING_WRITES = {
+    'prompt.submit', 'session.interrupt', 'session.steer', 'clarify.respond'
+}
 STOCK_STEPS = {
     *RPC, 'model.options', 'session.active_list', 'session.info', 'session.stats',
     'session.create', 'subagent.roster', 'file.attach',
@@ -1608,6 +1619,8 @@ class ChannelSocket:
         self.stock_id = None
         self.stock_step = None
         self.admissions = {}
+        self.timing = TurnTiming(self.incident_owner, monitor.timings) if context else None
+        self.submitted = None
         self.listed = set()
         self.children = {}
         self.seq = 0
@@ -1622,12 +1635,15 @@ class ChannelSocket:
         self.guided_context = None
         self.guidance_revision = 0
 
+    def incident_owner(self):
+        if self.context and self.context[0] and self.profile in (None, self.topics.profile):
+            return self.context[0].owner
+
     def incident(self, source, kind, step=None):
-        if not self.context or self.profile not in (None, self.topics.profile):
-            return
-        key, connection, version = self.context
-        operation, trace = self.request or ('socket', connection)
-        self.monitor.server(key, source, kind, operation, trace, version, step)
+        if owner := self.incident_owner():
+            _, connection, version = self.context
+            operation, trace = self.request or ('socket', connection)
+            self.monitor.enqueue(owner, source, kind, operation, trace, version, step=step)
 
     async def read_stock(self):
         async for msg in self.stock:
@@ -1640,6 +1656,8 @@ class ChannelSocket:
                 event = frame.get('params', {})
                 sid = event.get('session_id')
                 kind = event.get('type')
+                if self.timing and frame['method'] == 'event':
+                    self.timing.event(event)
                 if (
                     frame['method'] == 'event'
                     and kind == 'message.complete'
@@ -1649,6 +1667,7 @@ class ChannelSocket:
                         trace, owner = observed
                         payload = event.get('payload')
                         if (
+                            owner == self.incident_owner() and
                             isinstance(payload, dict) and payload.get('status') == 'error'
                             and payload.get('failure_reason') != 'content_policy_blocked'
                         ):
@@ -1715,9 +1734,10 @@ class ChannelSocket:
                 and frame.get('id') == self.stock_id
             ):
                 if self.stock_step == 'prompt.submit' and self.request and self.context:
+                    self.timing.receipt(frame, self.profile)
                     result = frame.get('result')
                     admission = result.get('admission_id') if isinstance(result, dict) else None
-                    owner = self.monitor.cached(self.monitor.sessions, self.context[0])
+                    owner = self.incident_owner()
                     if owner and isinstance(admission, str) and re.fullmatch(SUBMISSION, admission):
                         if len(self.admissions) == 32:
                             self.admissions.pop(next(iter(self.admissions)))
@@ -1914,6 +1934,8 @@ class ChannelSocket:
         trace = self.request[1] if self.request else None
         self.stock_id = f'{trace}:{self.seq}' if trace else str(self.seq)
         self.stock_step = method if method in STOCK_STEPS else None
+        if method == 'prompt.submit' and self.submitted is not None:
+            self.timing.begin(params['session_id'], self.submitted)
         try:
             await self.stock.send_json(
                 {'jsonrpc': '2.0', 'id': self.stock_id, 'method': method, 'params': params}
@@ -1926,6 +1948,8 @@ class ChannelSocket:
             self.incident('hermes', 'stock-disconnected', self.stock_step)
             raise
         finally:
+            if method == 'prompt.submit' and self.timing:
+                self.timing.abort()
             self.stock_step = None
         if 'error' in frame:
             exc = Refusal('stock_refused')
@@ -2485,6 +2509,17 @@ class ChannelSocket:
             await self.topics.changed(row['session_id'], created=True)
             return row
         sid = params.get('session_id')
+        if method == 'clarify.respond' and (
+            params.keys() != RPC[method]
+            or type(params['execution_generation']) is not int
+            or params['execution_generation'] < 0
+            or not isinstance(params['prompt_id'], str)
+            or not 0 < len(params['prompt_id']) <= 256
+            or not isinstance(params['answer'], str)
+            or not params['answer'].strip()
+            or len(params['answer']) > 16384
+        ):
+            raise Refusal('invalid_params')
         if 'session_id' in RPC[method] and (
             not isinstance(sid, str)
             or not (
@@ -2796,6 +2831,10 @@ class ChannelSocket:
         method = frame['method']
         if self.context and method in RPC:
             self.request = (method, trace_id(frame['id']) or str(uuid4()))
+            params = frame.get('params')
+            if (method == 'prompt.submit' and isinstance(params, dict)
+                    and 'voice_turn' not in params and 'surface' not in params):
+                self.submitted = time.monotonic()
         try:
             answer['result'] = await self.dispatch(method, frame.get('params', {}))
         except Refusal as exc:
@@ -2807,6 +2846,7 @@ class ChannelSocket:
             raise
         finally:
             self.request = None
+            self.submitted = None
         await self.browser.send_json(answer)
 
     async def read_browser(self):
@@ -2872,7 +2912,7 @@ async def websocket(request, client, upstream, headers, topics, monitor=None):
     )
     if len(protocols) != 2 or PROTOCOL not in protocols or not ticket:
         raise web.HTTPForbidden()
-    ws = web.WebSocketResponse(protocols=[PROTOCOL], max_msg_size=1 << 20)
+    ws = web.WebSocketResponse(protocols=[PROTOCOL], max_msg_size=1 << 20, heartbeat=30)
     if not ws.can_prepare(request).ok:
         raise web.HTTPBadRequest()
     # The credential is presented upstream, never selected downstream or recorded in a log.
@@ -2885,10 +2925,10 @@ async def websocket(request, client, upstream, headers, topics, monitor=None):
         if context:
             if isinstance(error, WSServerHandshakeError) and error.status < 500:
                 monitor.refuse_socket(context)
-            else:
-                key, trace, version = context
-                monitor.server(
-                    key, 'hermes', 'stock-timeout' if isinstance(error, TimeoutError)
+            elif context[0] and context[0].owner:
+                grant, trace, version = context
+                monitor.enqueue(
+                    grant.owner, 'hermes', 'stock-timeout' if isinstance(error, TimeoutError)
                     else 'stock-upgrade-failed', 'socket', trace, version,
                 )
         raise
@@ -2931,6 +2971,8 @@ async def bridge_socket(request, client, upstream, headers, topics, ws, protocol
             for task in pumps:
                 task.cancel()
             await asyncio.gather(*pumps, return_exceptions=True)
+            if peer.timing:
+                peer.timing.close()
             await ws.close(code=code)
         return ws
 
@@ -3314,7 +3356,13 @@ def application(
                     raise web.HTTPBadGateway()
                 try:
                     return verified_account(await auth.json())
+                except web.HTTPUnauthorized:
+                    if monitor:
+                        monitor.forget(req)
+                    raise
                 except (ValueError, AttributeError):
+                    if monitor:
+                        monitor.forget(req)
                     raise web.HTTPBadGateway() from None
 
         try:
@@ -3450,8 +3498,9 @@ def application(
                         else:
                             monitor.ticket(req, identity.get('ticket'))
                     except (ValueError, AttributeError, RecursionError, web.HTTPUnauthorized):
-                        pass
-                elif monitor and stock.status in (401, 403) and path == '/api/auth/me':
+                        if path == '/api/auth/me':
+                            monitor.forget(req)
+                elif monitor and stock.status in (200, 401, 403) and path == '/api/auth/me':
                     monitor.forget(req)
                 await response.write_eof()
                 return response

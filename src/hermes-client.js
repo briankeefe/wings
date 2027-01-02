@@ -1,5 +1,5 @@
 import {recentTopicMessages, topicCacheRows} from './topic-cache.js';
-import {incidentFetch, incidentId, reportIncident} from './incident-client.js';
+import {attempt, incidentFetch, incidentId, reportDrop, reportIncident} from './incident-client.js';
 
 const PROTOCOL = 'hermes-gateway-v1';
 const TIMEOUT = 30_000;
@@ -30,6 +30,8 @@ export const IMAGE_LIMIT = 3;
 export const IMAGE_BYTES = 5 * 1024 * 1024;
 export const FILE_BYTES = 16 * 1024 * 1024;
 const RELEVANT = new Set([
+  'clarify.request',
+  'clarify.settled',
   'message.start',
   'message.delta',
   'message.interim',
@@ -41,6 +43,17 @@ const RELEVANT = new Set([
   'tool.start',
   'tool.complete'
 ]);
+function isClarification(prompt, generation) {
+  return (
+    prompt?.kind === 'clarify' &&
+    Number.isSafeInteger(generation) &&
+    present(prompt.prompt_id) &&
+    prompt.execution_generation === generation &&
+    present(prompt.question) &&
+    Array.isArray(prompt.choices) &&
+    prompt.choices.every(present)
+  );
+}
 const rowId = id => Number.isSafeInteger(id) && id > 0;
 const present = value => typeof value === 'string' && value.length > 0;
 // Stock can persist expanded inputs. Only reuse ordinary plain text, never a
@@ -573,6 +586,7 @@ export class HermesClient {
       busy: topic.busy,
       running,
       runningGeneration: running ? topic.generation : null,
+      clarification: running ? topic.clarification : undefined,
       pending: topic.pending,
       subscription: topic.mount.subscription
     };
@@ -661,7 +675,11 @@ export class HermesClient {
       id: 0
     };
     this.#link = link;
-    link.connected = this.#connect(link).catch(error => {
+    const finish = attempt('connect');
+    link.closed = attempt('socket');
+    link.connected = this.#connect(link).then(() => finish('ok'), error => {
+      finish(link.deliberate ? 'cancelled' :
+        link.timedOut || error.name === 'TimeoutError' ? 'timeout' : 'failed');
       this.#drop(link, error);
       throw error;
     });
@@ -692,6 +710,7 @@ export class HermesClient {
       AbortSignal.timeout(TIMEOUT)
     ]);
     const ticket = await this.#ticket(signal, link.trace).catch(() => {
+      link.timedOut = signal.reason?.name === 'TimeoutError';
       throw Object.assign(new Error('Could not verify sign-in.'), {
         reason: 'ticket_failed'
       });
@@ -708,7 +727,7 @@ export class HermesClient {
     );
     socket.addEventListener('close', event => {
       const unexpected = ![1000, 1001, 1008, 4401, 4403].includes(event.code);
-      this.#drop(link, new Error('Hermes disconnected.'), false, unexpected);
+      this.#drop(link, new Error('Hermes disconnected.'), false, unexpected ? event.code : undefined);
     });
     await new Promise((resolve, reject) => {
       const abort = () => {
@@ -747,14 +766,15 @@ export class HermesClient {
       if (topic.epoch) this.#change(link, id);
   }
 
-  #drop(link, error, deliberate = false, unexpected = false) {
+  #drop(link, error, deliberate = false, code) {
     if (this.#link !== link) return;
+    if (link.ready && code !== undefined) link.closed('disconnected');
     this.#link = undefined;
+    link.deliberate = deliberate;
     link.abort.abort(error);
-    if (unexpected) reportIncident('socket-disconnected', 'socket', link.trace);
-    for (const [id, call] of link.calls) {
-      if (unexpected) reportIncident('rpc-disconnected', call.method, id);
-      call.cleanup();
+    if (code !== undefined) reportDrop(link.trace, code, link.calls);
+    for (const call of link.calls.values()) {
+      call.cleanup(deliberate ? 'cancelled' : 'disconnected');
       call.reject(error);
     }
     link.calls.clear();
@@ -793,14 +813,20 @@ export class HermesClient {
     return new Promise((resolve, reject) => {
       // An optional Inbox read owns only its read slot. It must not time out
       // the authenticated socket or cause a second read behind the first.
+      const finish = attempt('rpc');
       const timeout =
         method === 'topic.previews'
           ? undefined
           : setTimeout(() => {
               reportIncident('rpc-timeout', method, id);
-              this.#drop(link, new Error(`Hermes ${method} timed out.`));
+              if (!link.ready) link.timedOut = true;
+              cleanup('timeout');
+              const error = new Error(`Hermes ${method} timed out.`);
+              reject(error);
+              this.#drop(link, error);
             }, TIMEOUT);
-      const cleanup = () => {
+      const cleanup = outcome => {
+        finish(outcome);
         clearTimeout(timeout);
         signal?.removeEventListener('abort', abort);
         link.calls.delete(id);
@@ -808,7 +834,7 @@ export class HermesClient {
       const abort = () => {
         if (signal.reason?.name === 'TimeoutError')
           reportIncident('rpc-timeout', method, id);
-        cleanup();
+        cleanup(signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled');
         reject(signal.reason);
       };
       signal?.addEventListener('abort', abort, {once: true});
@@ -832,7 +858,7 @@ export class HermesClient {
           }
         }
       } catch (error) {
-        cleanup();
+        cleanup('failed');
         reject(error);
       }
     });
@@ -932,7 +958,7 @@ export class HermesClient {
     }
     const call = link.calls.get(frame.id);
     if (!call) return;
-    call.cleanup();
+    call.cleanup(frame.error ? 'failed' : 'ok');
     if (frame.error) {
       if (frame.error.code === -32603)
         reportIncident('rpc-failed', call.method, frame.id);
@@ -1264,6 +1290,10 @@ export class HermesClient {
     mount.stockSubscription = snapshot.subscription_id;
     mount.inputs = savedUserInputs(snapshot.messages);
     this.#state(topic, snapshot);
+    // Replayed questions may have expired while detached. Resume owns the watermark.
+    topic.clarification = snapshot.prompts?.find(prompt =>
+      isClarification(prompt, topic.generation)
+    );
     if (topic.reply?.authority !== snapshot.authority_epoch)
       topic.reply = undefined;
     // Canonical typed admissions persist their admission_id as the raw user message_id.
@@ -1300,6 +1330,12 @@ export class HermesClient {
       authority_epoch: authority
     }
   ) {
+    if (
+      !running ||
+      topic.generation !== generation ||
+      topic.authority !== authority
+    )
+      topic.clarification = undefined;
     if (topic.authority !== authority) {
       topic.authority = authority;
       if (topic.reply?.authority !== authority) topic.reply = undefined;
@@ -1516,14 +1552,35 @@ export class HermesClient {
       return streamed ? 'reply' : false;
     if (this.#toolEvent(topic, event)) return true;
     switch (event.type) {
+      case 'clarify.request':
+      case 'clarify.settled': {
+        const prompt = event.payload;
+        if (
+          !topic.running ||
+          event.authority_epoch !== topic.authority ||
+          event.execution_generation !== topic.generation ||
+          prompt?.execution_generation !== topic.generation
+        )
+          return false;
+        if (event.type === 'clarify.settled') {
+          if (topic.clarification?.prompt_id !== prompt.prompt_id) return false;
+          topic.clarification = undefined;
+        } else {
+          if (!isClarification(prompt, topic.generation)) return false;
+          topic.clarification = prompt;
+        }
+        return 'reply';
+      }
       case 'message.start':
         topic.tools.clear();
+        topic.clarification = undefined;
         topic.historyRevision = (topic.historyRevision ?? 0) + 1;
         topic.busy = topic.running = true;
         if (Number.isSafeInteger(event.execution_generation))
           topic.generation = event.execution_generation;
         return true;
       case 'message.complete':
+        topic.clarification = undefined;
         topic.historyRevision = (topic.historyRevision ?? 0) + 1;
         return true;
       case 'session.info': {
@@ -2341,6 +2398,43 @@ export class HermesClient {
     if (!attachments.length && plainPrompt(text)) entry.editText = text;
     this.#onReply?.(id);
     return receipt.admission_id;
+  }
+
+  async answer(id, fence, prompt, answer) {
+    const topic = this.#mounted(id, fence);
+    if (
+      !topic ||
+      topic.answering === prompt ||
+      this.execution(id, fence)?.clarification !== prompt
+    )
+      throw new Error('Question no longer pending.');
+    // A topic switch can recreate the form while the same request is in flight.
+    topic.answering = prompt;
+    try {
+      const result = await this.#call(topic.mount.link, 'clarify.respond', {
+        session_id: fence,
+        topic_id: id,
+        expected_target: fence,
+        execution_generation: prompt.execution_generation,
+        prompt_id: prompt.prompt_id,
+        answer
+      });
+      if (
+        result?.prompt_id !== prompt.prompt_id ||
+        !['resolved', 'already_resolved'].includes(result.status)
+      )
+        throw new Error('Unexpected Hermes clarification response.');
+    } catch (error) {
+      if (
+        !['stale_generation', 'stale_topic', 'topic_not_listed', 'not_found'].includes(
+          error.reason
+        )
+      )
+        throw error;
+    } finally {
+      if (topic.answering === prompt) topic.answering = undefined;
+    }
+    if (topic.clarification === prompt) topic.clarification = undefined;
   }
 
   async steer(id, fence, generation, text) {

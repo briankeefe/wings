@@ -29,6 +29,7 @@ SUITES = (
     'accepted-history',
     'delivery-restart',
     'active-steering',
+    'clarification',
     'queued-follow-ups',
     'topic-emoji',
     'topic-loading',
@@ -640,6 +641,35 @@ for path, colors in zip(sys.argv[1:], (
                 base = {'id': 'fixture-reply', 'created': 1, 'model': 'fixture-model'}
                 message = {'role': 'assistant', 'content': reply}
                 finish_reason = 'stop'
+                if suite == 'clarification':
+                    if request['messages'][-1]['role'] == 'user':
+                        questions = [
+                            {'question': 'Select a size', 'choices': ['Small', 'Large']},
+                            {'question': 'Select colors', 'choices': ['Red', 'Blue'],
+                             'multi_select': True},
+                            {'question': 'Add a note'},
+                        ]
+                        message = {
+                            'role': 'assistant',
+                            'content': None,
+                            'tool_calls': [{
+                                'id': 'call_clarification',
+                                'type': 'function',
+                                'function': {
+                                    'name': 'clarify',
+                                    'arguments': json.dumps({'questions': questions}),
+                                },
+                            }],
+                        }
+                        finish_reason = 'tool_calls'
+                    else:
+                        result = json.loads(request['messages'][-1]['content'])
+                        answers = [r['user_response'] for r in result.get('responses', [])]
+                        message['content'] = (
+                            'Selections received.'
+                            if answers == ['Large', ['Red', 'Blue'], 'Ready']
+                            else 'Incomplete selection.'
+                        )
                 if suite == 'async-media':
                     child = re.fullmatch(r'Produce fixture media (baseline|live|cold)', last_user)
                     launch = re.search(r'Start fixture media (baseline|live|cold)$', last_user)
@@ -923,6 +953,7 @@ server.run()'''
                     **mcp_config,
                     'gateway': {'multiplex_profiles': False},
                     'model': model_config,
+                    **({'agent': {'clarify_timeout': 12}} if suite == 'clarification' else {}),
                     'auxiliary': {'title_generation': {'enabled': False}},
                     'webapp': {
                         'enabled': True,
